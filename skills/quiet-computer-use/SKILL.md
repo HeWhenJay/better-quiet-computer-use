@@ -23,7 +23,7 @@ description: Zero-intrusion silent macOS Computer Use and virtual-display GUI/br
 - `menu(pid, click_path?)`：不传 `click_path` 时列出目标 App 顶部菜单栏完整路径；传入如 `"File > Save"` 或 `"文件 > 导出…"` 时直接在后台触发菜单命令，无需前置窗口或发送快捷键！
 - `scroll(ref, to?, direction?, axis?)`：直接修改后台纵向/横向滚动条 `AXValue`，或传 `direction: "visible"` 触发 `AXScrollToVisible`。
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静默截取单个后台/虚拟屏窗口（`screencapture -x -o -l <wid>`）。支持 `ocr: true` 返回纯文本，或 `ocr_boxes: true` 返回带屏幕坐标的 OCR 框。
-- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, idle_timeout?)`：控制原生专属 AI 视觉光标与顶部状态胶囊（`quiet-cursor`），支持双击 `ESC` 全局急停与一键点击急停。
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, layer_mode?, idle_timeout?)`：控制原生专属 AI 视觉光标与顶部状态胶囊（`quiet-cursor`），默认 `layer_mode: "window"`（目标窗口夹层 + 被遮挡自动隐藏，绝不浮在用户当前工作窗上；可选 `"visible_only"` / `"always_top"`），支持双击 `ESC` 全局急停与一键点击急停。
 - `control(action?, reason?, target?)`：查看安全控制状态、触发/恢复跨进程急停（`abort`/`resume`）、管理敏感应用保护白/黑名单（`allow_app`/`block_app`）。
 
 ### 2. `quiet-display`（右下对角防误入虚拟显示器 + 任意 App 静默沙盒）

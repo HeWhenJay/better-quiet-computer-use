@@ -244,7 +244,7 @@ final class CursorBridge {
         return false
     }
 
-    func emit(kind: String, rect: CGRect?, point: CGPoint? = nil, label: String, app: String) {
+    func emit(kind: String, rect: CGRect?, point: CGPoint? = nil, label: String, app: String, pid: pid_t = 0, wid: CGWindowID = 0) {
         guard enabled else { return }
         guard rect != nil || point != nil else { return }
         var payload: [String: Any] = [
@@ -253,6 +253,8 @@ final class CursorBridge {
             "label": clamp(oneLine(label), 42),
             "app": app,
         ]
+        if pid > 0 { payload["pid"] = Int(pid) }
+        if wid > 0 { payload["wid"] = Int(wid) }
         if let r = rect {
             payload["rect"] = [Double(r.origin.x), Double(r.origin.y), Double(r.size.width), Double(r.size.height)]
         }
@@ -400,21 +402,24 @@ final class SafetyControl {
 var refEls: [String: AXUIElement] = [:]
 var refDescs: [String: String] = [:]
 var refPids: [String: pid_t] = [:]
+var refWids: [String: CGWindowID] = [:]
 var refSeq = 0
 
 func resetRefs() {
     refEls.removeAll()
     refDescs.removeAll()
     refPids.removeAll()
+    refWids.removeAll()
     refSeq = 0
 }
 
-func registerRef(_ el: AXUIElement, desc: String, pid: pid_t) -> String {
+func registerRef(_ el: AXUIElement, desc: String, pid: pid_t, wid: CGWindowID = 0) -> String {
     refSeq += 1
     let ref = "a\(refSeq)"
     refEls[ref] = el
     refDescs[ref] = desc
     refPids[ref] = pid
+    if wid > 0 { refWids[ref] = wid }
     return ref
 }
 
@@ -458,7 +463,7 @@ func describe(_ el: AXUIElement) -> (text: String, interesting: Bool) {
     return (parts.joined(separator: " "), interesting)
 }
 
-func walk(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
+func walk(_ el: AXUIElement, pid: pid_t, wid: CGWindowID, depth: Int, maxDepth: Int,
           budget: inout Int, out: inout [String], includeBounds: Bool = false) {
     if budget <= 0 { return }
     budget -= 1
@@ -470,7 +475,7 @@ func walk(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
     let skip = !d.interesting && kids.count == 1 && role != (kAXWindowRole as String)
 
     if !skip {
-        let ref = registerRef(el, desc: d.text, pid: pid)
+        let ref = registerRef(el, desc: d.text, pid: pid, wid: wid)
         let pad = String(repeating: "  ", count: depth)
         let more = kids.count > 0 ? " (\(kids.count))" : ""
         let bStr = includeBounds ? formatFrameBrief(axFrame(el)) : ""
@@ -484,7 +489,7 @@ func walk(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
         return
     }
     for k in kids {
-        walk(k, pid: pid, depth: skip ? depth : depth + 1,
+        walk(k, pid: pid, wid: wid, depth: skip ? depth : depth + 1,
              maxDepth: maxDepth, budget: &budget, out: &out, includeBounds: includeBounds)
         if budget <= 0 { break }
     }
@@ -505,7 +510,7 @@ func normalizeRoleFilter(_ raw: String) -> String {
     return t.hasPrefix("ax") ? t : "ax" + t
 }
 
-func walkFind(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
+func walkFind(_ el: AXUIElement, pid: pid_t, wid: CGWindowID, depth: Int, maxDepth: Int,
               queryLower: String, roleFilter: String, actionableOnly: Bool,
               nodeBudget: inout Int, maxMatches: Int, matches: inout [FindMatch]) {
     if nodeBudget <= 0 || matches.count >= maxMatches { return }
@@ -529,14 +534,14 @@ func walkFind(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
         let acts = axActions(el).filter { $0 != "AXRaise" }
         let settable = isValueSettable(el)
         if !actionableOnly || !acts.isEmpty || settable {
-            let ref = registerRef(el, desc: d.text, pid: pid)
+            let ref = registerRef(el, desc: d.text, pid: pid, wid: wid)
             matches.append(FindMatch(ref: ref, desc: d.text, role: role, frame: axFrame(el), actions: acts, settable: settable))
         }
     }
 
     if depth >= maxDepth || matches.count >= maxMatches { return }
     for k in axChildren(el) {
-        walkFind(k, pid: pid, depth: depth + 1, maxDepth: maxDepth,
+        walkFind(k, pid: pid, wid: wid, depth: depth + 1, maxDepth: maxDepth,
                  queryLower: queryLower, roleFilter: roleFilter, actionableOnly: actionableOnly,
                  nodeBudget: &nodeBudget, maxMatches: maxMatches, matches: &matches)
         if nodeBudget <= 0 || matches.count >= maxMatches { break }
@@ -831,6 +836,7 @@ let TOOLS: [[String: Any]] = [
                 "show_box": ["type": "boolean", "description": "Show target element highlight box"],
                 "show_status": ["type": "boolean", "description": "Show compact top-center status capsule with emergency-stop button"],
                 "esc_abort": ["type": "boolean", "description": "Enable global passive double-ESC emergency stop while AI is active"],
+                "layer_mode": ["type": "string", "description": "window (default: sandwich directly above target window & hide when occluded behind your foreground window) | visible_only | always_top"],
                 "idle_timeout": ["type": "number", "description": "Seconds before idle cursor auto-fades out (0.3-30.0)"],
             ],
         ],
@@ -1026,18 +1032,19 @@ func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int,
     if wins.isEmpty { return "ERROR: no AX windows for pid \(pid) (\(appName(pid)))" }
     let idx = max(0, min(window, wins.count - 1))
     let win = wins[idx]
+    let targetWid = resolveWindowIdAndFrame(pid, windowIdx: idx).wid
 
     var out: [String] = []
     out.append("app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? ""))")
     var budget = max(20, min(limit, 3000))
-    walk(win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out, includeBounds: bounds)
+    walk(win, pid: pid, wid: targetWid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out, includeBounds: bounds)
 
     // Auto-unlock AXManualAccessibility for Electron/Chromium/Qt/WebView apps exposing shallow root trees
     if out.count <= 5 && ensureAppAccessibilityEnabled(pid, appEl: appEl) {
         resetRefs()
         out = ["app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? "")) [AX unlocked]"]
         budget = max(20, min(limit, 3000))
-        walk(win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out, includeBounds: bounds)
+        walk(win, pid: pid, wid: targetWid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out, includeBounds: bounds)
     }
 
     if budget <= 0 { out.append("… (truncated at \(limit) elements; increase `limit` or `depth` or use `find`)") }
@@ -1060,13 +1067,14 @@ func findMatchesInWindow(_ pid: pid_t, window: Int, query: String, role: String,
     if wins.isEmpty { return (nil, [], 0, "ERROR: no AX windows for pid \(pid) (\(appName(pid)))") }
     let idx = max(0, min(window, wins.count - 1))
     let win = wins[idx]
+    let targetWid = resolveWindowIdAndFrame(pid, windowIdx: idx).wid
 
     let capMatches = max(1, min(limit, 200))
     let startBudget = max(50, min(maxNodes, 5000))
     var nodeBudget = startBudget
     var matches: [FindMatch] = []
     walkFind(
-        win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)),
+        win, pid: pid, wid: targetWid, depth: 0, maxDepth: max(2, min(depth, 40)),
         queryLower: query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
         roleFilter: normalizeRoleFilter(role),
         actionableOnly: actionable,
@@ -1077,7 +1085,7 @@ func findMatchesInWindow(_ pid: pid_t, window: Int, query: String, role: String,
         nodeBudget = startBudget
         matches.removeAll()
         walkFind(
-            win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)),
+            win, pid: pid, wid: targetWid, depth: 0, maxDepth: max(2, min(depth, 40)),
             queryLower: query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
             roleFilter: normalizeRoleFilter(role),
             actionableOnly: actionable,
@@ -1320,9 +1328,11 @@ func toolPress(_ ref: String, action: String, autoFallback: Bool = true) -> Stri
     let available = axActions(el).filter { $0 != "AXRaise" }
     let primaryAct = action.isEmpty ? (available.contains(kAXPressAction as String) ? "AXPress" : available.first ?? "AXPress") : action
     let frame = axFrame(el)
-    let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
+    let ownerPid = refPids[cleanRef] ?? 0
+    let ownerWid = refWids[cleanRef] ?? 0
+    let ownerApp = ownerPid > 0 ? appName(ownerPid) : ""
     let shortDesc = refDescs[cleanRef] ?? cleanRef
-    CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(primaryAct) · \(shortDesc)", app: ownerApp)
+    CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(primaryAct) · \(shortDesc)", app: ownerApp, pid: ownerPid, wid: ownerWid)
 
     let e = AXUIElementPerformAction(el, primaryAct as CFString)
     if e == .success {
@@ -1385,7 +1395,9 @@ func toolSet(_ ref: String, text: String, autoFallback: Bool = true) -> String {
             var selSettable: DarwinBoolean = false
             if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &selSettable) == .success && selSettable.boolValue {
                 let cleanRef = ref.replacingOccurrences(of: "@", with: "")
-                CursorBridge.shared.emit(kind: "set", rect: axFrame(el), label: "写入 \(text.count) 字符", app: refPids[cleanRef].map { appName($0) } ?? "")
+                let ownerPid = refPids[cleanRef] ?? 0
+                let ownerWid = refWids[cleanRef] ?? 0
+                CursorBridge.shared.emit(kind: "set", rect: axFrame(el), label: "写入 \(text.count) 字符", app: ownerPid > 0 ? appName(ownerPid) : "", pid: ownerPid, wid: ownerWid)
                 let rc = AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFString)
                 if rc == .success {
                     return "ok: \(ref) wrote \(text.count) chars via AXSelectedText fallback"
@@ -1399,8 +1411,10 @@ func toolSet(_ ref: String, text: String, autoFallback: Bool = true) -> String {
 
     let cleanRef = ref.replacingOccurrences(of: "@", with: "")
     let frame = axFrame(targetEl) ?? axFrame(el)
-    let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
-    CursorBridge.shared.emit(kind: "set", rect: frame, label: "写入 \(text.count) 字符", app: ownerApp)
+    let ownerPid = refPids[cleanRef] ?? 0
+    let ownerWid = refWids[cleanRef] ?? 0
+    let ownerApp = ownerPid > 0 ? appName(ownerPid) : ""
+    CursorBridge.shared.emit(kind: "set", rect: frame, label: "写入 \(text.count) 字符", app: ownerApp, pid: ownerPid, wid: ownerWid)
 
     let e = AXUIElementSetAttributeValue(targetEl, kAXValueAttribute as CFString, text as CFString)
     if e != .success { return "ERROR: set AXValue failed (\(e.rawValue))" }
@@ -1484,7 +1498,8 @@ func toolMenu(_ pid: pid_t, clickPath: String) -> String {
         guard let wf = axFrame(win) else { return nil }
         return CGRect(x: wf.origin.x + 24, y: wf.origin.y + 8, width: 120, height: 24)
     }
-    CursorBridge.shared.emit(kind: "menu", rect: menuRect, label: "菜单 · \(parts.joined(separator: " > "))", app: appName(pid))
+    let menuWid = resolveWindowIdAndFrame(pid, windowIdx: 0).wid
+    CursorBridge.shared.emit(kind: "menu", rect: menuRect, label: "菜单 · \(parts.joined(separator: " > "))", app: appName(pid), pid: pid, wid: menuWid)
     let rc = AXUIElementPerformAction(item, kAXPressAction as CFString)
     if rc != .success {
         return "ERROR: AXPress on menu item failed (\(rc.rawValue))"
@@ -1511,12 +1526,14 @@ func toolScroll(_ ref: String, to: Double?, direction: String, axis: String = "v
     guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
 
     let cleanRef = ref.replacingOccurrences(of: "@", with: "")
-    let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
+    let ownerPid = refPids[cleanRef] ?? 0
+    let ownerWid = refWids[cleanRef] ?? 0
+    let ownerApp = ownerPid > 0 ? appName(ownerPid) : ""
     let dirLower = direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
     // Support AXScrollToVisible directly on any target element (works on SwiftUI / Electron virtual lists!)
     if dirLower == "visible" {
-        CursorBridge.shared.emit(kind: "scroll", rect: axFrame(el), label: "滚动至可见 · \(ref)", app: ownerApp)
+        CursorBridge.shared.emit(kind: "scroll", rect: axFrame(el), label: "滚动至可见 · \(ref)", app: ownerApp, pid: ownerPid, wid: ownerWid)
         let rc = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
         if rc == .success {
             return "ok: scrolled \(ref) into view via AXScrollToVisible"
@@ -1548,7 +1565,7 @@ func toolScroll(_ ref: String, to: Double?, direction: String, axis: String = "v
         }
     }
     let frame = axFrame(el) ?? axFrame(bar)
-    CursorBridge.shared.emit(kind: "scroll", rect: frame, label: "滚动 \(Int(cur * 100))%→\(Int(next * 100))%", app: ownerApp)
+    CursorBridge.shared.emit(kind: "scroll", rect: frame, label: "滚动 \(Int(cur * 100))%→\(Int(next * 100))%", app: ownerApp, pid: ownerPid, wid: ownerWid)
     let rc = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
     if rc != .success {
         // Fallback: try AXIncrement / AXDecrement action on scrollbar if AXValue is read-only
@@ -1609,7 +1626,7 @@ func captureWindowSilent(_ pid: pid_t, windowIdx: Int, path: String?) -> (wid: C
 func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool, ocrBoxes: Bool = false) -> String {
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
     let info = resolveWindowIdAndFrame(pid, windowIdx: windowIdx)
-    CursorBridge.shared.emit(kind: "shot", rect: info.frame, label: (ocr || ocrBoxes) ? "静音截屏 + OCR" : "静音截屏", app: appName(pid))
+    CursorBridge.shared.emit(kind: "shot", rect: info.frame, label: (ocr || ocrBoxes) ? "静音截屏 + OCR" : "静音截屏", app: appName(pid), pid: pid, wid: info.wid)
     let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: path)
     if let err = cap.error { return err }
     let out = cap.path!
@@ -1660,7 +1677,7 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
             if AXUIElementCopyElementAtPosition(appEl, Float(cx), Float(cy), &hitRaw) == .success, let hit = hitRaw {
                 let resolved = nearestActionableElement(hit, maxHops: 4)
                 let desc = describe(resolved.element).text
-                let ref = registerRef(resolved.element, desc: desc, pid: pid)
+                let ref = registerRef(resolved.element, desc: desc, pid: pid, wid: cap.wid)
                 if firstRef == nil && (!resolved.actions.isEmpty || resolved.settable) {
                     firstRef = "@\(ref)"
                 }
@@ -1678,7 +1695,7 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
     }
 
     if highlight, let r = firstRect {
-        CursorBridge.shared.emit(kind: "highlight", rect: r, label: qLower.isEmpty ? "OCR 定位 \(capped.count) 项" : "OCR · \(query)", app: appName(pid))
+        CursorBridge.shared.emit(kind: "highlight", rect: r, label: qLower.isEmpty ? "OCR 定位 \(capped.count) 项" : "OCR · \(query)", app: appName(pid), pid: pid, wid: cap.wid)
     }
 
     let summary = outLines.first ?? "(0 matches)"
@@ -1724,6 +1741,7 @@ func toolCursor(_ a: [String: Any]) -> String {
         if let v = a["show_box"] as? Bool { cmd["showBox"] = v }
         if let v = a["show_status"] as? Bool { cmd["showStatus"] = v }
         if let v = a["esc_abort"] as? Bool { cmd["escAbort"] = v }
+        if let lm = a["layer_mode"] as? String, !lm.isEmpty { cmd["layerMode"] = lm }
         if let v = (a["idle_timeout"] as? NSNumber)?.doubleValue { cmd["idleTimeout"] = v }
         let res = bridge.command(cmd, autoStart: bridge.enabled) ?? "(daemon unavailable)"
         return "ok: cursor config updated; daemon=\(res)"

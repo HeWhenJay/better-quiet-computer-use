@@ -24,6 +24,8 @@ struct CursorConfig {
     var showBox: Bool = true
     var showStatus: Bool = true
     var escAbort: Bool = true
+    /// window (default: sandwich directly above target wid & hide when occluded) | visible_only | always_top
+    var layerMode: String = "window"
     var idleTimeout: Double = 2.8
     var fadeDuration: Double = 0.45
 }
@@ -347,6 +349,107 @@ final class CursorVisualModel {
     }
 }
 
+// ----------------------------------------- Window Visibility & Occlusion --
+
+struct TargetVisibility {
+    let foundOnScreen: Bool
+    let resolvedWid: Int
+    let centerOccluded: Bool
+    let fullyOccluded: Bool
+}
+
+/// 按 WindowServer 前到后真实 Z-order 检查目标窗口/控件是否被前台窗口遮挡。
+func inspectTargetVisibility(targetPid: Int, targetWid: Int, quartzPoint: CGPoint?, quartzRect: CGRect?) -> TargetVisibility {
+    let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
+        return TargetVisibility(foundOnScreen: false, resolvedWid: targetWid, centerOccluded: false, fullyOccluded: false)
+    }
+
+    let myPid = Int(getpid())
+    let centerPt: CGPoint? = quartzPoint ?? quartzRect.map { CGPoint(x: $0.midX, y: $0.midY) }
+
+    var occluders: [CGRect] = []
+    var fallbackPidWid: Int = 0
+    var fallbackPidOccluders: [CGRect] = []
+
+    func checkSamples(against rects: [CGRect]) -> (center: Bool, all: Bool) {
+        guard !rects.isEmpty else { return (false, false) }
+        var samplePts: [CGPoint] = []
+        if let c = centerPt { samplePts.append(c) }
+        if let r = quartzRect, r.width > 8, r.height > 8 {
+            let insetX = min(6.0, r.width * 0.2)
+            let insetY = min(6.0, r.height * 0.2)
+            samplePts.append(CGPoint(x: r.minX + insetX, y: r.minY + insetY))
+            samplePts.append(CGPoint(x: r.maxX - insetX, y: r.minY + insetY))
+            samplePts.append(CGPoint(x: r.minX + insetX, y: r.maxY - insetY))
+            samplePts.append(CGPoint(x: r.maxX - insetX, y: r.maxY - insetY))
+        }
+        guard !samplePts.isEmpty else { return (false, false) }
+        let centerCovered = centerPt.map { pt in rects.contains { $0.contains(pt) } } ?? false
+        let allCovered = samplePts.allSatisfy { pt in rects.contains { $0.contains(pt) } }
+        return (centerCovered, allCovered)
+    }
+
+    for w in list {
+        let owner = w[kCGWindowOwnerPID as String] as? Int ?? 0
+        if owner == myPid { continue }
+        let layer = w[kCGWindowLayer as String] as? Int ?? -1
+        if layer != 0 { continue }
+        let alpha = w[kCGWindowAlpha as String] as? Double ?? 1.0
+        if alpha <= 0.05 { continue }
+        let bDict = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
+        let rect = CGRect(x: bDict["X"] ?? 0, y: bDict["Y"] ?? 0, width: bDict["Width"] ?? 0, height: bDict["Height"] ?? 0)
+        if rect.width < 20 || rect.height < 20 { continue }
+        let wid = w[kCGWindowNumber as String] as? Int ?? 0
+
+        if targetWid > 0 && wid == targetWid {
+            let occ = checkSamples(against: occluders)
+            return TargetVisibility(foundOnScreen: true, resolvedWid: wid, centerOccluded: occ.center, fullyOccluded: occ.all)
+        }
+
+        if targetWid <= 0 && targetPid > 0 && owner == targetPid {
+            let matchesPt = centerPt.map { rect.contains($0) } ?? false
+            let matchesRect = quartzRect.map { rect.intersects($0) } ?? false
+            if matchesPt || matchesRect {
+                let occ = checkSamples(against: occluders)
+                return TargetVisibility(foundOnScreen: true, resolvedWid: wid, centerOccluded: occ.center, fullyOccluded: occ.all)
+            }
+            if fallbackPidWid == 0 {
+                fallbackPidWid = wid
+                fallbackPidOccluders = occluders
+            }
+            continue
+        }
+
+        // Different app (or another window above targetWid) in front of our target -> counts as occluder
+        if targetWid > 0 || owner != targetPid {
+            occluders.append(rect)
+        }
+    }
+
+    if fallbackPidWid > 0 {
+        let occ = checkSamples(against: fallbackPidOccluders)
+        return TargetVisibility(foundOnScreen: true, resolvedWid: fallbackPidWid, centerOccluded: occ.center, fullyOccluded: occ.all)
+    }
+
+    return TargetVisibility(foundOnScreen: false, resolvedWid: 0, centerOccluded: true, fullyOccluded: true)
+}
+
+func frontmostNormalWindowId() -> Int {
+    guard let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return 0 }
+    let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return 0 }
+    for w in list {
+        let owner = w[kCGWindowOwnerPID as String] as? Int ?? 0
+        let layer = w[kCGWindowLayer as String] as? Int ?? -1
+        let bDict = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
+        if owner == Int(frontPid) && layer == 0 && (bDict["Width"] ?? 0) > 40 && (bDict["Height"] ?? 0) > 40 {
+            return w[kCGWindowNumber as String] as? Int ?? 0
+        }
+    }
+    return 0
+}
+
 // ------------------------------------------------------- Non-Activating UI --
 
 final class PassiveOverlayPanel: NSPanel {
@@ -366,8 +469,8 @@ final class PassiveOverlayPanel: NSPanel {
         ignoresMouseEvents = true
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
-        // Float above normal windows and fullscreen apps without interfering with screensaver lock
-        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) - 1)
+        // Default to normal window level so order(.above, relativeTo: targetWid) sandwiches cleanly behind foreground windows
+        level = .normal
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
     }
 }
@@ -782,6 +885,9 @@ final class OverlayController: NSObject {
     var renderTimer: Timer?
     var watchdogTimer: Timer?
     var panelsShown: Bool = false
+    var currentTargetWid: Int = 0
+    var orderedTargetWid: Int = -1
+    var orderedLayerMode: String = ""
 
     let socketPath: String
     let abortFilePath: String
@@ -792,7 +898,7 @@ final class OverlayController: NSObject {
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
 
-    init(socketPath: String, abortFilePath: String, parentPid: pid_t, idleExitSeconds: Double, accentHex: String?) {
+    init(socketPath: String, abortFilePath: String, parentPid: pid_t, idleExitSeconds: Double, accentHex: String?, layerMode: String?) {
         self.socketPath = socketPath
         self.abortFilePath = abortFilePath
         self.parentPid = parentPid
@@ -800,6 +906,16 @@ final class OverlayController: NSObject {
         super.init()
         if let hex = accentHex, !hex.isEmpty {
             model.config.accentHex = hex
+        }
+        if let envLayer = ProcessInfo.processInfo.environment["QUIET_CURSOR_LAYER"], !envLayer.isEmpty {
+            model.config.layerMode = envLayer.lowercased()
+        }
+        if let lm = layerMode, !lm.isEmpty {
+            model.config.layerMode = lm.lowercased()
+        }
+        if let rawStatus = ProcessInfo.processInfo.environment["QUIET_STATUS_BAR"]?.lowercased(),
+           (rawStatus == "0" || rawStatus == "false" || rawStatus == "off") {
+            model.config.showStatus = false
         }
     }
 
@@ -924,6 +1040,8 @@ final class OverlayController: NSObject {
         }
         panels.removeAll()
         panelsShown = false
+        orderedTargetWid = -1
+        orderedLayerMode = ""
 
         for screen in NSScreen.screens {
             let f = screen.frame
@@ -939,11 +1057,35 @@ final class OverlayController: NSObject {
     }
 
     func showPanelsIfNeeded() {
-        guard !panelsShown else { return }
-        for item in panels {
-            item.panel.orderFrontRegardless()
+        let mode = model.config.layerMode
+        if mode == "always_top" {
+            let topLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) - 1)
+            if !panelsShown || orderedLayerMode != mode {
+                for item in panels {
+                    item.panel.level = topLevel
+                    item.panel.orderFrontRegardless()
+                }
+                panelsShown = true
+                orderedLayerMode = mode
+                orderedTargetWid = 0
+            }
+            return
         }
-        panelsShown = true
+
+        // Default "window" / "visible_only": strictly normal level sandwiched right above currentTargetWid
+        guard currentTargetWid > 0 else {
+            hidePanelsIfNeeded()
+            return
+        }
+        if !panelsShown || orderedLayerMode != mode || orderedTargetWid != currentTargetWid {
+            for item in panels {
+                item.panel.level = .normal
+                item.panel.order(.above, relativeTo: currentTargetWid)
+            }
+            panelsShown = true
+            orderedLayerMode = mode
+            orderedTargetWid = currentTargetWid
+        }
     }
 
     func hidePanelsIfNeeded() {
@@ -952,6 +1094,7 @@ final class OverlayController: NSObject {
             item.panel.orderOut(nil)
         }
         panelsShown = false
+        orderedTargetWid = -1
     }
 
     func tickFrame() {
@@ -1156,6 +1299,8 @@ final class OverlayController: NSObject {
                 "aborted": isAbortSentinelActive(abortFilePath),
                 "abortFile": abortFilePath,
                 "color": model.config.accentHex,
+                "layerMode": model.config.layerMode,
+                "targetWid": currentTargetWid,
                 "showLabel": model.config.showLabel,
                 "showTrail": model.config.showTrail,
                 "showBox": model.config.showBox,
@@ -1170,6 +1315,15 @@ final class OverlayController: NSObject {
                 if !v { model.hideNow(); hidePanelsIfNeeded() }
             }
             if let c = obj["color"] as? String, !c.isEmpty { model.config.accentHex = c }
+            if let lm = (obj["layerMode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               ["window", "visible_only", "always_top"].contains(lm) {
+                model.config.layerMode = lm
+                orderedLayerMode = ""
+                if lm != "always_top" && currentTargetWid <= 0 {
+                    model.hideNow()
+                    hidePanelsIfNeeded()
+                }
+            }
             if let v = obj["showLabel"] as? Bool { model.config.showLabel = v }
             if let v = obj["showTrail"] as? Bool { model.config.showTrail = v }
             if let v = obj["showBox"] as? Bool { model.config.showBox = v }
@@ -1185,6 +1339,7 @@ final class OverlayController: NSObject {
                 "ok": true,
                 "enabled": model.config.enabled,
                 "color": model.config.accentHex,
+                "layerMode": model.config.layerMode,
                 "showLabel": model.config.showLabel,
                 "showTrail": model.config.showTrail,
                 "showBox": model.config.showBox,
@@ -1239,12 +1394,19 @@ final class OverlayController: NSObject {
             let label = obj["label"] as? String ?? ""
             let app = obj["app"] as? String ?? ""
             let dur = (obj["duration"] as? NSNumber)?.doubleValue
+            var targetPid = (obj["pid"] as? NSNumber)?.intValue ?? 0
+            let targetWid = (obj["wid"] as? NSNumber)?.intValue ?? 0
 
-            model.handleEvent(kind: kind, quartzPoint: qPt, quartzRect: qRect, label: label, app: app, durationOverride: dur)
-            if model.isVisible {
-                showPanelsIfNeeded()
-                for item in panels { item.view.needsDisplay = true }
+            // Backward-compatible fallback: resolve pid by localized app name if caller omitted pid/wid
+            if targetPid <= 0 && targetWid <= 0 && !app.isEmpty {
+                if let matchedApp = NSWorkspace.shared.runningApplications.first(where: {
+                    $0.localizedName?.caseInsensitiveCompare(app) == .orderedSame
+                }) {
+                    targetPid = Int(matchedApp.processIdentifier)
+                }
             }
+
+            // Always update compact status capsule (if enabled) so user knows background AI is active
             if model.config.showStatus {
                 let statusLine = [app, label].filter { !$0.isEmpty }.joined(separator: " · ")
                 showStatusCapsule(
@@ -1253,7 +1415,45 @@ final class OverlayController: NSObject {
                     holdSeconds: max(2.8, model.config.idleTimeout + 0.6)
                 )
             }
-            return ["ok": true, "visible": model.isVisible, "enabled": model.config.enabled, "statusVisible": statusShown]
+
+            let mode = model.config.layerMode
+            var suppressedByOcclusion = false
+            if mode != "always_top" {
+                if targetWid > 0 || targetPid > 0 {
+                    let vis = inspectTargetVisibility(targetPid: targetPid, targetWid: targetWid, quartzPoint: qPt, quartzRect: qRect)
+                    let shouldSuppress = !vis.foundOnScreen
+                        || vis.fullyOccluded
+                        || (mode == "visible_only" && vis.centerOccluded)
+                    if shouldSuppress || vis.resolvedWid <= 0 {
+                        suppressedByOcclusion = true
+                        currentTargetWid = 0
+                        model.hideNow()
+                        hidePanelsIfNeeded()
+                    } else {
+                        currentTargetWid = vis.resolvedWid
+                    }
+                } else {
+                    // Unbound raw event (no pid/wid): sandwich above frontmost window rather than topmost
+                    currentTargetWid = frontmostNormalWindowId()
+                }
+            }
+
+            if !suppressedByOcclusion {
+                model.handleEvent(kind: kind, quartzPoint: qPt, quartzRect: qRect, label: label, app: app, durationOverride: dur)
+                if model.isVisible {
+                    showPanelsIfNeeded()
+                    for item in panels { item.view.needsDisplay = true }
+                }
+            }
+            return [
+                "ok": true,
+                "visible": model.isVisible,
+                "occluded": suppressedByOcclusion,
+                "layerMode": mode,
+                "targetWid": currentTargetWid,
+                "enabled": model.config.enabled,
+                "statusVisible": statusShown,
+            ]
         default:
             return ["ok": false, "error": "unknown cmd: \(cmd)"]
         }
@@ -1372,6 +1572,7 @@ let replaceExisting = args.contains("--replace")
 let parentPid = pid_t(parseArg("--parent-pid").flatMap(Int.init) ?? 0)
 let idleExit = parseArg("--idle-exit").flatMap(Double.init) ?? 0.0
 let accentColor = parseArg("--color")
+let layerArg = parseArg("--layer") ?? (isDemo ? "always_top" : nil)
 
 if !isDemo {
     // Check if an instance is already running
@@ -1395,7 +1596,8 @@ let controller = OverlayController(
     abortFilePath: abortPath,
     parentPid: parentPid,
     idleExitSeconds: idleExit,
-    accentHex: accentColor
+    accentHex: accentColor,
+    layerMode: layerArg
 )
 
 // Clean signal traps via DispatchSourceSignal

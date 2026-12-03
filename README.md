@@ -119,7 +119,7 @@ You can verify permissions anytime via `quiet-mac`'s `info` tool (passing `promp
 - `menu(pid, click_path?)` — List or silently trigger top menu bar items (e.g. `"File > Export…"`).
 - `scroll(ref, to?, direction?, axis?)` — Adjust vertical/horizontal `AXScrollBar` silently, or pass `direction: "visible"` for `AXScrollToVisible` on virtualized lists.
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)` — Capture a single window silently by `windowId`, optionally returning Apple Vision OCR text or screen-coordinate bounding boxes.
-- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, idle_timeout?)` — Inspect, toggle (`on`/`off`), hide, stop, or configure the dedicated AI visual cursor & status capsule overlay (`QUIET_CURSOR=0` disables desktop overlay; `PI_BROWSER_CURSOR=0` disables in-page browser overlay).
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, layer_mode?, idle_timeout?)` — Inspect, toggle (`on`/`off`), hide, stop, or configure the dedicated AI visual cursor & status capsule overlay. Default `layer_mode: "window"` sandwiches the cursor strictly above the target window (behind your active foreground window) and auto-hides when occluded; set `"always_top"` for topmost demo mode (`QUIET_CURSOR=0` disables desktop overlay; `PI_BROWSER_CURSOR=0` disables in-page browser overlay).
 - `control(action?, reason?, target?)` — Manage cross-process emergency stop (`status` / `abort` / `resume`) and sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`).
 
 ### `quiet-display`

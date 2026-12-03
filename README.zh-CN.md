@@ -121,7 +121,7 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 - `menu(pid, click_path?)`：列出或直接在后台触发应用顶部菜单项（如 `"文件 > 导出…"`）。
 - `scroll(ref, to?, direction?, axis?)`：支持纵向/横向 `AXScrollBar` 静默滚动，或传 `direction: "visible"` 对任意控件触发 `AXScrollToVisible`。
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静音抓取单窗口，支持返回纯文本 OCR（`ocr: true`）或带屏幕坐标框的 OCR（`ocr_boxes: true`）。
-- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, idle_timeout?)`：查看、开关、隐藏、停止或配置专属 AI 光标与顶部状态胶囊（环境变量 `QUIET_CURSOR=0` 关闭桌面光标，`PI_BROWSER_CURSOR=0` 关闭浏览器页内光标）。
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, layer_mode?, idle_timeout?)`：查看、开关、隐藏、停止或配置专属 AI 光标与顶部状态胶囊；默认 `layer_mode: "window"` 将光标夹层在目标窗口正上方并在被前台窗口遮挡时自动隐藏（绝不浮现在当前工作窗之上），需要录屏演示时可切为 `"always_top"`（环境变量 `QUIET_CURSOR=0` 关闭桌面光标，`PI_BROWSER_CURSOR=0` 关闭浏览器页内光标）。
 - `control(action?, reason?, target?)`：管理跨进程急停（`status` / `abort` / `resume`）与敏感应用保护白/黑名单（`allow_app` / `block_app` / `guard_on` / `guard_off`）。
 
 ### `quiet-display`
