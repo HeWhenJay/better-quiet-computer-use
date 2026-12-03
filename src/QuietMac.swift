@@ -818,10 +818,12 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "batch",
-        "description": "Execute multiple silent macOS actions in ONE MCP round-trip (`press`, `set`, `scroll`, `menu`, `wait`, `find`, `find_and_press`, `find_and_set`, `assert`, `shot`). Supports binding a `find` result via `as: \"varName\"` and referencing `\"$varName\"` in later steps. Checks emergency stop before every step.",
+        "description": "Execute multiple silent macOS actions in ONE MCP round-trip (`press`, `set`, `scroll`, `menu`, `wait`, `find`, `find_and_press`, `find_and_set`, `ocr_find`, `assert`, `shot`). Pass optional top-level `pid` and `window` so steps automatically inherit them without repeating `pid` on every step. Supports `$var` binding via `as: \"varName\"` and checks emergency stop before every step.",
         "inputSchema": [
             "type": "object",
             "properties": [
+                "pid": ["type": "number", "description": "Optional default process id inherited by all steps that omit `pid`"],
+                "window": ["type": "number", "description": "Optional default window index (0-based, default 0) inherited by steps that omit `window`"],
                 "steps": [
                     "type": "array",
                     "description": "Ordered array of step objects, each with an `op` field (`press`|`set`|`scroll`|`menu`|`wait`|`find`|`find_and_press`|`find_and_set`|`ocr_find`|`assert`|`shot`).",
@@ -1258,7 +1260,7 @@ func interruptibleSleep(ms: Int) -> String? {
     return nil
 }
 
-func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) -> String {
+func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, defaultPid: pid_t = 0, defaultWindow: Int = 0) -> String {
     guard !steps.isEmpty else { return "ERROR: steps array is empty" }
     guard steps.count <= 50 else { return "ERROR: max 50 steps per batch call (got \(steps.count))" }
 
@@ -1277,6 +1279,16 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
         return raw
     }
 
+    func stepPid(_ step: [String: Any]) -> pid_t {
+        if let p = (step["pid"] as? NSNumber)?.intValue, p > 0 { return pid_t(p) }
+        return defaultPid
+    }
+
+    func stepWin(_ step: [String: Any]) -> Int {
+        if let w = (step["window"] as? NSNumber)?.intValue { return w }
+        return defaultWindow
+    }
+
     for (i, step) in steps.enumerated() {
         if let err = SafetyControl.shared.abortErrorIfActive() {
             lines.append("[\(i + 1)/\(steps.count)] ABORTED: \(err)")
@@ -1285,7 +1297,13 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
         }
         let op = ((step["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let stepHint = "步骤 \(i + 1)/\(steps.count) · \(op)"
-        _ = CursorBridge.shared.command(["cmd": "status_bar", "text": "AI 批处理 · \(stepHint)", "state": "active", "hold": 3.5], autoStart: false)
+        var statusCmd: [String: Any] = ["cmd": "status_bar", "text": "AI 批处理 · \(stepHint)", "state": "active", "hold": 3.5]
+        let curPid = stepPid(step)
+        if curPid > 0 {
+            statusCmd["pid"] = Int(curPid)
+            statusCmd["app"] = appName(curPid)
+        }
+        _ = CursorBridge.shared.command(statusCmd, autoStart: false)
 
         let res: String
         switch op {
@@ -1309,9 +1327,9 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
             let axis = (step["axis"] as? String) ?? "vertical"
             res = toolScroll(ref, to: to, direction: dir, axis: axis)
         case "menu":
-            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
+            let pid = stepPid(step)
             let path = (step["click_path"] as? String) ?? ""
-            res = pid > 0 ? toolMenu(pid, clickPath: path) : "ERROR: pid is required for menu"
+            res = pid > 0 ? toolMenu(pid, clickPath: path) : "ERROR: pid is required for menu (pass step.pid or top-level batch.pid)"
         case "wait":
             let ms = (step["ms"] as? NSNumber)?.intValue ?? 250
             if let abortErr = interruptibleSleep(ms: ms) {
@@ -1320,14 +1338,18 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
                 res = "ok: waited \(max(0, min(ms, 10_000)))ms"
             }
         case "find":
-            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
-            guard pid > 0 else { res = "ERROR: pid is required for find"; break }
-            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let pid = stepPid(step)
+            guard pid > 0 else { res = "ERROR: pid is required for find (pass step.pid or top-level batch.pid)"; break }
+            let win = stepWin(step)
             let q = (step["query"] as? String) ?? ""
             let role = (step["role"] as? String) ?? ""
             let actionable = (step["actionable"] as? Bool) ?? false
+            let visOnly = (step["visible_only"] as? Bool) ?? false
+            let maxNodes = (step["max_nodes"] as? NSNumber)?.intValue ?? 3000
+            let depth = (step["depth"] as? NSNumber)?.intValue ?? 24
+            let reset = (step["reset_refs"] as? Bool) ?? false
             let f = findMatchesInWindow(pid, window: win, query: q, role: role, actionable: actionable,
-                                        limit: 5, maxNodes: 1500, depth: 16, reset: false)
+                                        limit: 5, maxNodes: maxNodes, depth: depth, reset: reset, visibleOnly: visOnly)
             if let err = f.error {
                 res = err
             } else if let first = f.matches.first {
@@ -1342,14 +1364,15 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
                 res = "ERROR: find matched 0 elements (query='\(q)', role='\(role)')"
             }
         case "find_and_press":
-            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
-            guard pid > 0 else { res = "ERROR: pid is required for find_and_press"; break }
-            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let pid = stepPid(step)
+            guard pid > 0 else { res = "ERROR: pid is required for find_and_press (pass step.pid or top-level batch.pid)"; break }
+            let win = stepWin(step)
             let q = (step["query"] as? String) ?? ""
             let role = (step["role"] as? String) ?? ""
             let act = (step["action"] as? String) ?? ""
+            let visOnly = (step["visible_only"] as? Bool) ?? false
             let f = findMatchesInWindow(pid, window: win, query: q, role: role, actionable: true,
-                                        limit: 3, maxNodes: 1500, depth: 16, reset: false)
+                                        limit: 3, maxNodes: 3000, depth: 24, reset: false, visibleOnly: visOnly)
             if let err = f.error {
                 res = err
             } else if let first = f.matches.first {
@@ -1358,14 +1381,15 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
                 res = "ERROR: find_and_press matched 0 actionable elements (query='\(q)', role='\(role)')"
             }
         case "find_and_set":
-            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
-            guard pid > 0 else { res = "ERROR: pid is required for find_and_set"; break }
-            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let pid = stepPid(step)
+            guard pid > 0 else { res = "ERROR: pid is required for find_and_set (pass step.pid or top-level batch.pid)"; break }
+            let win = stepWin(step)
             let q = (step["query"] as? String) ?? ""
             let role = (step["role"] as? String) ?? ""
             let txt = (step["text"] as? String) ?? ""
+            let visOnly = (step["visible_only"] as? Bool) ?? false
             let f = findMatchesInWindow(pid, window: win, query: q, role: role, actionable: true,
-                                        limit: 5, maxNodes: 1500, depth: 16, reset: false)
+                                        limit: 5, maxNodes: 3000, depth: 24, reset: false, visibleOnly: visOnly)
             if let err = f.error {
                 res = err
             } else if let target = f.matches.first(where: { $0.settable }) ?? f.matches.first {
@@ -1388,9 +1412,9 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
                 res = "ERROR: assert failed on \(ref); expected '\(expected)', got '\(clamp(d, 80))'"
             }
         case "ocr_find":
-            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
-            guard pid > 0 else { res = "ERROR: pid is required for ocr_find"; break }
-            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let pid = stepPid(step)
+            guard pid > 0 else { res = "ERROR: pid is required for ocr_find (pass step.pid or top-level batch.pid)"; break }
+            let win = stepWin(step)
             let q = (step["query"] as? String) ?? ""
             let resolveAX = (step["resolve_ax"] as? Bool) ?? true
             let highlight = (step["highlight"] as? Bool) ?? true
@@ -1407,15 +1431,16 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
             } else if !ocrRes.lines.isEmpty {
                 res = "ok: ocr_find located text (no actionable AX ref): \(ocrRes.summaryLine)"
             } else {
-                res = "ERROR: ocr_find matched 0 items for query='\(q)'"
+                res = "ERROR: ocr_find matched 0 items for query='\(q)' (total_ocr_boxes=\(ocrRes.totalBoxes))"
             }
         case "shot":
-            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
-            guard pid > 0 else { res = "ERROR: pid is required for shot"; break }
-            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let pid = stepPid(step)
+            guard pid > 0 else { res = "ERROR: pid is required for shot (pass step.pid or top-level batch.pid)"; break }
+            let win = stepWin(step)
             let path = step["path"] as? String
             let ocr = (step["ocr"] as? Bool) ?? false
-            res = toolShot(pid, windowIdx: win, path: path, ocr: ocr)
+            let ocrBoxes = (step["ocr_boxes"] as? Bool) ?? false
+            res = toolShot(pid, windowIdx: win, path: path, ocr: ocr, ocrBoxes: ocrBoxes)
         default:
             res = "ERROR: unknown batch op '\(op)'"
         }
@@ -2027,7 +2052,9 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         let steps = (a["steps"] as? [[String: Any]]) ?? []
         let stopOnError = (a["stop_on_error"] as? Bool) ?? true
         let delayMs = num("step_delay_ms", 60)
-        let r = toolBatch(steps, stopOnError: stopOnError, stepDelayMs: delayMs)
+        let defPid = pid_t(num("pid", 0))
+        let defWin = num("window", 0)
+        let r = toolBatch(steps, stopOnError: stopOnError, stepDelayMs: delayMs, defaultPid: defPid, defaultWindow: defWin)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "ocr_find":
         let pid = pid_t(num("pid", 0))
