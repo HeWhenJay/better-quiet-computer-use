@@ -910,39 +910,85 @@ func cgWindowsForPid(_ pid: pid_t) -> [[String: Any]] {
     }
 }
 
+func cgWindowBounds(_ w: [String: Any]) -> CGRect {
+    let b = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
+    return CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+}
+
+func matchCGWindow(_ cgWins: [[String: Any]], axFrame: CGRect?, axTitle: String, fallbackIdx: Int) -> (wid: CGWindowID, frame: CGRect?) {
+    guard !cgWins.isEmpty else { return (0, axFrame) }
+
+    if let target = axFrame {
+        var bestWid = CGWindowID(0)
+        var bestFrame: CGRect?
+        var bestScore = Double.greatestFiniteMagnitude
+        var bestDist = Double.greatestFiniteMagnitude
+        for w in cgWins {
+            guard let n = w[kCGWindowNumber as String] as? Int, n > 0 else { continue }
+            let b = cgWindowBounds(w)
+            let dist = abs(Double(b.origin.x - target.origin.x))
+                + abs(Double(b.origin.y - target.origin.y))
+                + abs(Double(b.size.width - target.size.width))
+                + abs(Double(b.size.height - target.size.height))
+            let onscreen = (w[kCGWindowIsOnscreen as String] as? Bool) ?? ((w[kCGWindowIsOnscreen as String] as? Int ?? 0) != 0)
+            let title = (w[kCGWindowName as String] as? String) ?? ""
+            var score = dist
+            if onscreen { score -= 20.0 }
+            if !axTitle.isEmpty && title == axTitle { score -= 15.0 }
+            if score < bestScore {
+                bestScore = score
+                bestDist = dist
+                bestWid = CGWindowID(n)
+                bestFrame = b
+            }
+        }
+        if bestWid != 0 && bestDist <= 40.0 {
+            return (bestWid, bestFrame ?? target)
+        }
+    }
+
+    if !axTitle.isEmpty {
+        let titled = cgWins.filter { (($0[kCGWindowName as String] as? String) ?? "") == axTitle }
+        if let hit = titled.first(where: { (($0[kCGWindowIsOnscreen as String] as? Bool) ?? (($0[kCGWindowIsOnscreen as String] as? Int ?? 0) != 0)) }) ?? titled.first,
+           let n = hit[kCGWindowNumber as String] as? Int, n > 0 {
+            return (CGWindowID(n), axFrame ?? cgWindowBounds(hit))
+        }
+    }
+
+    let onscreenWins = cgWins.filter { (($0[kCGWindowIsOnscreen as String] as? Bool) ?? (($0[kCGWindowIsOnscreen as String] as? Int ?? 0) != 0)) }
+    let pool = onscreenWins.isEmpty ? cgWins : onscreenWins
+    let idx = max(0, min(fallbackIdx, pool.count - 1))
+    let chosen = pool[idx]
+    let wid = CGWindowID(chosen[kCGWindowNumber as String] as? Int ?? 0)
+    return (wid, axFrame ?? cgWindowBounds(chosen))
+}
+
 func toolWindows(_ pid: pid_t) -> String {
     let appEl = axApp(pid)
     let wins = axWindows(appEl)
+    let cgWins = cgWindowsForPid(pid)
     if !wins.isEmpty {
         var lines: [String] = []
         for (i, w) in wins.enumerated() {
             let title = axString(w, kAXTitleAttribute as String) ?? ""
-            var posStr = ""
-            if let v = axCopy(w, kAXPositionAttribute as String) {
-                var p = CGPoint.zero
-                if AXValueGetValue(v as! AXValue, .cgPoint, &p) {
-                    posStr = " @\(Int(p.x)),\(Int(p.y))"
-                }
-            }
-            var sizeStr = ""
-            if let v = axCopy(w, kAXSizeAttribute as String) {
-                var s = CGSize.zero
-                if AXValueGetValue(v as! AXValue, .cgSize, &s) {
-                    sizeStr = " \(Int(s.width))x\(Int(s.height))"
-                }
-            }
-            var widStr = ""
+            let frame = axFrame(w)
+            let posStr = frame.map { " @\(Int($0.origin.x)),\(Int($0.origin.y))" } ?? ""
+            let sizeStr = frame.map { " \(Int($0.size.width))x\(Int($0.size.height))" } ?? ""
+            var wid = CGWindowID(0)
             var numOut: CFTypeRef?
             if AXUIElementCopyAttributeValue(w, "AXWindowNumber" as CFString, &numOut) == .success,
                let n = numOut as? NSNumber {
-                widStr = " wid=\(n.uint32Value)"
+                wid = CGWindowID(n.uint32Value)
             }
+            if wid == 0 {
+                wid = matchCGWindow(cgWins, axFrame: frame, axTitle: title, fallbackIdx: i).wid
+            }
+            let widStr = wid != 0 ? " wid=\(wid)" : ""
             lines.append("\(i)\t\(oneLine(title))\(sizeStr)\(posStr)\(widStr)")
         }
         return lines.joined(separator: "\n")
     }
     // Fallback to CGWindowList when AX is not yet granted or app has non-AX windows
-    let cgWins = cgWindowsForPid(pid)
     if cgWins.isEmpty {
         let note = AXIsProcessTrusted() ? "" : " (Note: Accessibility permission is NOT granted yet)"
         return "no windows for pid \(pid) (\(appName(pid)))\(note)"
@@ -950,8 +996,8 @@ func toolWindows(_ pid: pid_t) -> String {
     return cgWins.enumerated().map { (i, w) in
         let wid = w[kCGWindowNumber as String] as? Int ?? 0
         let title = w[kCGWindowName as String] as? String ?? ""
-        let b = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
-        return "\(i)\t\(oneLine(title)) \(Int(b["Width"] ?? 0))x\(Int(b["Height"] ?? 0)) @\(Int(b["X"] ?? 0)),\(Int(b["Y"] ?? 0)) wid=\(wid) (via CGWindowList)"
+        let b = cgWindowBounds(w)
+        return "\(i)\t\(oneLine(title)) \(Int(b.size.width))x\(Int(b.size.height)) @\(Int(b.origin.x)),\(Int(b.origin.y)) wid=\(wid) (via CGWindowList)"
     }.joined(separator: "\n")
 }
 
@@ -1518,11 +1564,13 @@ func toolScroll(_ ref: String, to: Double?, direction: String, axis: String = "v
 func resolveWindowIdAndFrame(_ pid: pid_t, windowIdx: Int) -> (wid: CGWindowID, frame: CGRect?) {
     var wid = CGWindowID(0)
     var winRect: CGRect?
+    var winTitle = ""
     let appEl = axApp(pid)
     let wins = axWindows(appEl)
     if !wins.isEmpty {
         let idx = max(0, min(windowIdx, wins.count - 1))
         winRect = axFrame(wins[idx])
+        winTitle = axString(wins[idx], kAXTitleAttribute as String) ?? ""
         var numOut: CFTypeRef?
         if AXUIElementCopyAttributeValue(wins[idx], "AXWindowNumber" as CFString, &numOut) == .success,
            let n = numOut as? NSNumber {
@@ -1531,15 +1579,9 @@ func resolveWindowIdAndFrame(_ pid: pid_t, windowIdx: Int) -> (wid: CGWindowID, 
     }
     if wid == 0 || winRect == nil {
         let cgWins = cgWindowsForPid(pid)
-        if !cgWins.isEmpty {
-            let idx = max(0, min(windowIdx, cgWins.count - 1))
-            if wid == 0, let n = cgWins[idx][kCGWindowNumber as String] as? Int {
-                wid = CGWindowID(n)
-            }
-            if winRect == nil, let b = cgWins[idx][kCGWindowBounds as String] as? [String: Double] {
-                winRect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-            }
-        }
+        let matched = matchCGWindow(cgWins, axFrame: winRect, axTitle: winTitle, fallbackIdx: windowIdx)
+        if wid == 0 { wid = matched.wid }
+        if winRect == nil { winRect = matched.frame }
     }
     return (wid, winRect)
 }
