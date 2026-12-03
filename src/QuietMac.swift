@@ -772,13 +772,15 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "set",
-        "description": "Write text directly into a field's AXValue without generating keyboard events or changing focus. Reads back and verifies the written value. Automatically resolves wrapped editable descendants on custom controls unless `auto_fallback:false`.",
+        "description": "Write text directly into a field's AXValue without generating keyboard events or changing focus. Uses backoff async readback polling (up to ~480ms) to handle React/WebView controlled inputs reliably. Pass optional `expect` substring to guard against stale refs.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "ref": ["type": "string", "description": "Ref of a text field/control from `tree` or `find`"],
                 "text": ["type": "string", "description": "Text to write (empty string clears it)"],
                 "auto_fallback": ["type": "boolean", "description": "Try editable descendant or AXSelectedText fallback for custom containers (default true)"],
+                "expect": ["type": "string", "description": "Optional case-insensitive substring expected in target element description; refuses write if mismatched"],
+                "strict_verify": ["type": "boolean", "description": "If true, returns ERROR instead of readback_unverified warning when async WebView readback lags past 480ms (default false)"],
             ],
             "required": ["ref", "text"],
         ],
@@ -1172,7 +1174,9 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let txt = (step["text"] as? String) ?? ""
             let fb = (step["auto_fallback"] as? Bool) ?? true
-            res = toolSet(ref, text: txt, autoFallback: fb)
+            let exp = (step["expect"] as? String) ?? ""
+            let strict = (step["strict_verify"] as? Bool) ?? false
+            res = toolSet(ref, text: txt, autoFallback: fb, expect: exp, strictVerify: strict)
         case "scroll":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let to = (step["to"] as? NSNumber)?.doubleValue
@@ -1394,10 +1398,33 @@ func toolPress(_ ref: String, action: String, autoFallback: Bool = true, expect:
     return "ERROR: \(primaryAct) failed (\(e.rawValue)) and silent fallbacks found no clickable delegate; available actions: \(available.joined(separator: ", "))"
 }
 
-func toolSet(_ ref: String, text: String, autoFallback: Bool = true) -> String {
+func axReadValueText(_ el: AXUIElement) -> String {
+    if let s = axCopy(el, kAXValueAttribute as String) as? String { return s }
+    if let n = axCopy(el, kAXValueAttribute as String) as? NSNumber { return n.stringValue }
+    return ""
+}
+
+func axValuesEquivalent(_ got: String, _ expected: String) -> Bool {
+    if got == expected { return true }
+    let normGot = got.replacingOccurrences(of: "\r\n", with: "\n")
+    let normExp = expected.replacingOccurrences(of: "\r\n", with: "\n")
+    return normGot == normExp
+}
+
+func toolSet(_ ref: String, text: String, autoFallback: Bool = true, expect: String = "", strictVerify: Bool = false) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
     guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
+
+    let cleanRef = ref.replacingOccurrences(of: "@", with: "")
+    let expTrim = expect.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !expTrim.isEmpty {
+        let liveDesc = describe(el).text
+        let cachedDesc = refDescs[cleanRef] ?? ""
+        if !liveDesc.localizedCaseInsensitiveContains(expTrim) && !cachedDesc.localizedCaseInsensitiveContains(expTrim) {
+            return "ERROR: expect mismatch on \(ref) (expected '\(expTrim)', actual '\(liveDesc.isEmpty ? cachedDesc : liveDesc)')"
+        }
+    }
 
     var targetEl = el
     var viaNote = ""
@@ -1409,7 +1436,6 @@ func toolSet(_ ref: String, text: String, autoFallback: Bool = true) -> String {
             // Try AXSelectedTextAttribute fallback for rich WebArea / contenteditable fields
             var selSettable: DarwinBoolean = false
             if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &selSettable) == .success && selSettable.boolValue {
-                let cleanRef = ref.replacingOccurrences(of: "@", with: "")
                 let ownerPid = refPids[cleanRef] ?? 0
                 let ownerWid = refWids[cleanRef] ?? 0
                 CursorBridge.shared.emit(kind: "set", rect: axFrame(el), label: "写入 \(text.count) 字符", app: ownerPid > 0 ? appName(ownerPid) : "", pid: ownerPid, wid: ownerWid)
@@ -1424,7 +1450,6 @@ func toolSet(_ ref: String, text: String, autoFallback: Bool = true) -> String {
         }
     }
 
-    let cleanRef = ref.replacingOccurrences(of: "@", with: "")
     let frame = axFrame(targetEl) ?? axFrame(el)
     let ownerPid = refPids[cleanRef] ?? 0
     let ownerWid = refWids[cleanRef] ?? 0
@@ -1433,11 +1458,30 @@ func toolSet(_ ref: String, text: String, autoFallback: Bool = true) -> String {
 
     let e = AXUIElementSetAttributeValue(targetEl, kAXValueAttribute as CFString, text as CFString)
     if e != .success { return "ERROR: set AXValue failed (\(e.rawValue))" }
-    let got = axString(targetEl, kAXValueAttribute as String) ?? ""
-    if got != text {
-        return "ERROR: value did not stick (wrote \(text.count) chars, read back \(got.count))"
+
+    // Backoff async readback polling: native AppKit matches immediately at 0ms,
+    // while React/WebView controlled inputs commit asynchronously within ~40-300ms.
+    let waitStepsMs = [0, 40, 80, 140, 220]
+    var waitedMs = 0
+    var got = ""
+    for stepMs in waitStepsMs {
+        if stepMs > 0 {
+            usleep(useconds_t(stepMs * 1000))
+            waitedMs += stepMs
+        }
+        got = axReadValueText(targetEl)
+        if axValuesEquivalent(got, text) {
+            if waitedMs == 0 {
+                return "ok: \(ref) value set to \(text.count) chars\(viaNote) (verified silently)"
+            }
+            return "ok: \(ref) value set to \(text.count) chars\(viaNote) (verified silently after \(waitedMs)ms async commit)"
+        }
     }
-    return "ok: \(ref) value set to \(text.count) chars\(viaNote) (verified silently)"
+
+    if strictVerify {
+        return "ERROR: readback_timeout (wrote \(text.count) chars, read back \(got.count) after \(waitedMs)ms)"
+    }
+    return "ok: \(ref) AXValue accepted by app (\(text.count) chars)\(viaNote) [readback_unverified: read back \(got.count) chars after \(waitedMs)ms; async WebView may still be committing — verify with `find` before retrying]"
 }
 
 func collectMenuPaths(_ el: AXUIElement, prefix: [String], depth: Int, out: inout [String]) {
@@ -1854,7 +1898,7 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "set":
         let autoFallback = (a["auto_fallback"] as? Bool) ?? true
-        let r = toolSet(str("ref"), text: str("text"), autoFallback: autoFallback)
+        let r = toolSet(str("ref"), text: str("text"), autoFallback: autoFallback, expect: str("expect"), strictVerify: flag("strict_verify"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "menu":
         let pid = pid_t(num("pid", 0))
