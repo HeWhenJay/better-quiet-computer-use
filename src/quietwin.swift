@@ -57,6 +57,14 @@ func clearPausedOnMain(_ pid: pid_t) {
     unlink(pauseMarkerPath(for: pid))
 }
 
+func isParkedOnVirtual(_ pid: pid_t) -> Bool {
+    return FileManager.default.fileExists(atPath: "/tmp/quiet-win-parked-\(getuid())-\(pid)")
+}
+
+func clearParkedOnVirtual(_ pid: pid_t) {
+    unlink("/tmp/quiet-win-parked-\(getuid())-\(pid)")
+}
+
 func notifyCursorDaemon(_ payloadObj: [String: Any]) {
     let sockPath = ProcessInfo.processInfo.environment["QUIET_CURSOR_SOCKET"]
         ?? "/tmp/quiet-cursor-\(getuid()).sock"
@@ -490,6 +498,7 @@ case "watchdisp":
         guard CFAbsoluteTimeGetCurrent() - startedAt >= 1.0 else { return }
         if let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            activated.processIdentifier == pid {
+            clearParkedOnVirtual(pid)
             if !isPausedOnMain(pid) || hasWindowInsideArea(pid, area: area) {
                 recalledByActivation = true
                 recallTargetToMain(reason: "user activated app")
@@ -505,7 +514,7 @@ case "watchdisp":
 
         let now = CFAbsoluteTimeGetCurrent()
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        if frontPid == pid && (now - startedAt) >= 1.0 {
+        if frontPid == pid && (now - startedAt) >= 1.0 && !isParkedOnVirtual(pid) {
             if !isPausedOnMain(pid) || hasWindowInsideArea(pid, area: area) {
                 recallTargetToMain(reason: "frontmost app check")
             }

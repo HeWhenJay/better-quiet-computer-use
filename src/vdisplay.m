@@ -1,17 +1,24 @@
 // vdisplay — 创建一块"物理屏幕不显示"且"鼠标不会误滑进去"的虚拟显示器。
 //
-// 核心升级（相比原版 Pi vdisplay）：
-//   原版把虚拟屏紧挨着放在主屏右侧 (maxX, 0)，用户鼠标滑到屏幕最右边缘时会直接掉进
-//   看不见的虚拟屏里（丢失光标甚至误点后台窗口）。
-//   升级版默认放在所有物理屏幕右下角斜对角偏移 (maxRightX + 120, maxBottomY + 120)，
-//   与物理屏幕不共享任何水平或垂直边，物理鼠标绝不会滑入！
+// 核心特性：
+//   1. 对角防误入坐标：默认放在所有物理屏幕右下角斜对角偏移 (maxRightX + 120, maxBottomY + 120)，
+//      与物理屏幕不共享任何水平或垂直边，物理鼠标绝不会滑入。
+//   2. 与虚拟屏同生共死的全局程序坞（Dock）点击召回守护：
+//      只要本虚拟屏存在，无论某个应用（如 UTM / Chrome / 学习通）是否由 watchdisp 盯防、
+//      也不管它已在虚拟屏中静置多久、甚至 quiet-cursor 未运行，只要用户点击底部程序坞（Dock）
+//      或通过 Cmd+Tab 激活该应用，都会立即把滞留在虚拟屏中的窗口安全缩放居中拉回物理主屏，
+//      彻底杜绝“点开却没有任何可见窗口”！
 //
 // 用法：vdisplay [--width W] [--height H] [--hz R] [--x X] [--y Y] [--name NAME]
 //   打印 origin / displayID / bounds 后常驻；SIGTERM/SIGINT 时自动销毁虚拟屏。
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
 typedef void (^TerminationBlock)(id, id);
 
@@ -42,14 +49,247 @@ typedef void (^TerminationBlock)(id, id);
 @property (readonly) unsigned int displayID;
 @end
 
-static volatile sig_atomic_t gStop = 0;
-static void onSignal(int s) { (void)s; gStop = 1; }
+// ------------------------------ Global Dock / Activation Auto-Recall Guard --
+
+static NSString *pauseMarkerPathForPid(pid_t pid) {
+    return [NSString stringWithFormat:@"/tmp/quiet-win-pause-%u-%d", (unsigned)getuid(), (int)pid];
+}
+
+static NSString *parkedMarkerPathForPid(pid_t pid) {
+    return [NSString stringWithFormat:@"/tmp/quiet-win-parked-%u-%d", (unsigned)getuid(), (int)pid];
+}
+
+static void markPauseForPid(pid_t pid, NSString *reason) {
+    NSString *path = pauseMarkerPathForPid(pid);
+    NSDictionary *payload = @{
+        @"pid": @(pid),
+        @"reason": reason ?: @"vdisplay recall",
+        @"ts": @((long)[[NSDate date] timeIntervalSince1970]),
+    };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (data) {
+        [data writeToFile:path atomically:YES];
+        chmod([path UTF8String], 0600);
+    }
+}
+
+static BOOL isParkedForPid(pid_t pid) {
+    return [[NSFileManager defaultManager] fileExistsAtPath:parkedMarkerPathForPid(pid)];
+}
+
+static void clearParkedForPid(pid_t pid) {
+    unlink([parkedMarkerPathForPid(pid) UTF8String]);
+}
+
+static CGRect mainVisibleQuartzRect(void) {
+    CGRect full = CGDisplayBounds(CGMainDisplayID());
+    NSScreen *mainScr = nil;
+    for (NSScreen *s in [NSScreen screens]) {
+        if (NSEqualPoints(s.frame.origin, NSZeroPoint)) { mainScr = s; break; }
+    }
+    if (!mainScr) mainScr = [NSScreen mainScreen];
+    if (mainScr) {
+        NSRect vf = mainScr.visibleFrame;
+        CGFloat h = mainScr.frame.size.height;
+        CGFloat qY = h - (vf.origin.y + vf.size.height);
+        if (vf.size.width >= 300 && vf.size.height >= 200) {
+            return CGRectMake(vf.origin.x, qY, vf.size.width, vf.size.height);
+        }
+    }
+    return CGRectMake(full.origin.x, full.origin.y + 32, full.size.width, MAX(200, full.size.height - 96));
+}
+
+static BOOL isRectOnVirtualOrOffPhysical(CGRect r, CGDirectDisplayID vDid) {
+    CGRect vBounds = CGDisplayBounds(vDid);
+    if (!CGRectIsEmpty(vBounds)) {
+        CGRect vInter = CGRectIntersection(vBounds, r);
+        if (!CGRectIsNull(vInter) && vInter.size.width > 20 && vInter.size.height > 20) {
+            return YES;
+        }
+    }
+    uint32_t count = 0;
+    CGDirectDisplayID ids[32];
+    if (CGGetActiveDisplayList(32, ids, &count) == kCGErrorSuccess && count > 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (ids[i] == vDid) continue;
+            CGRect pb = CGDisplayBounds(ids[i]);
+            CGRect inter = CGRectIntersection(pb, r);
+            if (!CGRectIsNull(inter) &&
+                inter.size.width >= MIN(120.0, r.size.width * 0.3) &&
+                inter.size.height >= MIN(80.0, r.size.height * 0.3)) {
+                return NO;
+            }
+        }
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL appHasWindowsStuckOnVirtual(pid_t pid, CGDirectDisplayID vDid) {
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!rawList) return NO;
+    NSArray *list = CFBridgingRelease(rawList);
+    BOOL hasVirtual = NO;
+    BOOL hasPhysical = NO;
+    for (NSDictionary *w in list) {
+        NSNumber *owner = w[(NSString *)kCGWindowOwnerPID];
+        if (!owner || owner.intValue != pid) continue;
+        NSNumber *layer = w[(NSString *)kCGWindowLayer];
+        if (!layer || layer.intValue != 0) continue;
+        NSNumber *alpha = w[(NSString *)kCGWindowAlpha];
+        if (alpha && alpha.doubleValue <= 0.05) continue;
+        NSDictionary *bd = w[(NSString *)kCGWindowBounds];
+        if (!bd) continue;
+        CGRect r = CGRectMake([bd[@"X"] doubleValue], [bd[@"Y"] doubleValue], [bd[@"Width"] doubleValue], [bd[@"Height"] doubleValue]);
+        if (r.size.width < 150 || r.size.height < 100) continue;
+        if (isRectOnVirtualOrOffPhysical(r, vDid)) {
+            hasVirtual = YES;
+        } else {
+            hasPhysical = YES;
+        }
+    }
+    return hasVirtual && !hasPhysical;
+}
+
+static BOOL isCocoaPointInDockZone(NSPoint cocoaPt, CGDirectDisplayID vDid) {
+    CGRect mainB = CGDisplayBounds(CGMainDisplayID());
+    CGFloat pH = mainB.size.height > 0 ? mainB.size.height : 956.0;
+    CGPoint qPt = CGPointMake(cocoaPt.x, pH - cocoaPt.y);
+
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (rawList) {
+        NSArray *list = CFBridgingRelease(rawList);
+        for (NSDictionary *w in list) {
+            NSString *owner = w[(NSString *)kCGWindowOwnerName];
+            if (![owner isEqualToString:@"Dock"]) continue;
+            NSNumber *layer = w[(NSString *)kCGWindowLayer];
+            if (!layer || layer.intValue < 10) continue;
+            NSDictionary *bd = w[(NSString *)kCGWindowBounds];
+            if (!bd) continue;
+            CGRect r = CGRectMake([bd[@"X"] doubleValue], [bd[@"Y"] doubleValue], [bd[@"Width"] doubleValue], [bd[@"Height"] doubleValue]);
+            if (r.size.width >= 40 && r.size.height >= 28 && CGRectContainsPoint(CGRectInset(r, -8, -8), qPt)) {
+                return YES;
+            }
+        }
+    }
+
+    for (NSScreen *scr in [NSScreen screens]) {
+        NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+        if (num && num.unsignedIntValue == vDid) continue;
+        NSRect f = scr.frame;
+        if (!NSPointInRect(cocoaPt, f)) continue;
+        if (cocoaPt.y <= f.origin.y + 88 || cocoaPt.x <= f.origin.x + 76 || cocoaPt.x >= NSMaxX(f) - 76) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void recallAppWindowsFromVirtual(NSRunningApplication *app, CGDirectDisplayID vDid, NSString *reason) {
+    if (!app) return;
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0 || pid == getpid()) return;
+    NSString *bundle = app.bundleIdentifier ?: @"";
+    if ([bundle isEqualToString:@"com.apple.dock"] ||
+        [bundle isEqualToString:@"com.apple.notificationcenterui"] ||
+        [bundle isEqualToString:@"com.apple.UserNotificationCenter"]) {
+        return;
+    }
+    if (isParkedForPid(pid)) return;
+    if (!appHasWindowsStuckOnVirtual(pid, vDid)) return;
+    if (!AXIsProcessTrusted()) return;
+
+    markPauseForPid(pid, reason);
+
+    CGRect vis = mainVisibleQuartzRect();
+    CGFloat margin = 28.0;
+    CGFloat maxW = MAX(320.0, vis.size.width - margin * 2.0);
+    CGFloat maxH = MAX(240.0, vis.size.height - margin * 2.0);
+
+    AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+    if (!appEl) return;
+    AXUIElementSetAttributeValue(appEl, CFSTR("AXHidden"), kCFBooleanFalse);
+    if (app.isHidden) [app unhide];
+
+    CFTypeRef winsRef = NULL;
+    int moved = 0;
+    if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+        NSArray *wins = CFBridgingRelease(winsRef);
+        AXUIElementRef firstRaised = NULL;
+        int cascade = 0;
+        for (id wObj in wins) {
+            AXUIElementRef w = (__bridge AXUIElementRef)wObj;
+            CFTypeRef ptRef = NULL, szRef = NULL;
+            CGPoint pt = CGPointZero;
+            CGSize sz = CGSizeZero;
+            if (AXUIElementCopyAttributeValue(w, kAXPositionAttribute, &ptRef) != kAXErrorSuccess || !ptRef) continue;
+            if (AXUIElementCopyAttributeValue(w, kAXSizeAttribute, &szRef) != kAXErrorSuccess || !szRef) {
+                CFRelease(ptRef);
+                continue;
+            }
+            BOOL okPt = AXValueGetValue((AXValueRef)ptRef, kAXValueCGPointType, &pt);
+            BOOL okSz = AXValueGetValue((AXValueRef)szRef, kAXValueCGSizeType, &sz);
+            CFRelease(ptRef);
+            CFRelease(szRef);
+            if (!okPt || !okSz || sz.width < 150 || sz.height < 100) continue;
+
+            CGRect r = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+            if (!isRectOnVirtualOrOffPhysical(r, vDid)) continue;
+
+            CFTypeRef minRef = NULL;
+            if (AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute, &minRef) == kAXErrorSuccess && minRef) {
+                if (CFBooleanGetValue((CFBooleanRef)minRef)) {
+                    AXUIElementSetAttributeValue(w, kAXMinimizedAttribute, kCFBooleanFalse);
+                }
+                CFRelease(minRef);
+            }
+
+            CGSize targetSz = sz;
+            if (targetSz.width > maxW || targetSz.height > maxH) {
+                targetSz = CGSizeMake(MIN(targetSz.width, maxW), MIN(targetSz.height, maxH));
+                AXValueRef newSz = AXValueCreate(kAXValueCGSizeType, &targetSz);
+                if (newSz) {
+                    AXUIElementSetAttributeValue(w, kAXSizeAttribute, newSz);
+                    CFRelease(newSz);
+                }
+            }
+
+            CGFloat offset = (CGFloat)(cascade % 5) * 26.0;
+            CGFloat cx = vis.origin.x + MAX(margin, (vis.size.width - targetSz.width) * 0.5) + offset;
+            CGFloat cy = vis.origin.y + MAX(margin * 0.6, (vis.size.height - targetSz.height) * 0.45) + offset;
+            CGPoint targetPt = CGPointMake(
+                MIN(CGRectGetMaxX(vis) - targetSz.width - 12.0, MAX(vis.origin.x + 12.0, cx)),
+                MIN(CGRectGetMaxY(vis) - targetSz.height - 12.0, MAX(vis.origin.y + 12.0, cy))
+            );
+            AXValueRef newPt = AXValueCreate(kAXValueCGPointType, &targetPt);
+            if (newPt) {
+                if (AXUIElementSetAttributeValue(w, kAXPositionAttribute, newPt) == kAXErrorSuccess) {
+                    moved++;
+                    cascade++;
+                    if (!firstRaised) firstRaised = w;
+                }
+                CFRelease(newPt);
+            }
+        }
+        if (firstRaised) {
+            AXUIElementSetAttributeValue(firstRaised, kAXMainAttribute, kCFBooleanTrue);
+            AXUIElementPerformAction(firstRaised, kAXRaiseAction);
+        }
+    }
+    CFRelease(appEl);
+
+    if (moved > 0) {
+        fprintf(stderr, "vdisplay: recalled %d window(s) of %s (pid=%d) to main screen (%s)\n",
+                moved, [(app.localizedName ?: @"?") UTF8String], (int)pid, [reason UTF8String]);
+    }
+}
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
         unsigned int W = 1920, H = 1080;
         double HZ = 60.0;
         int originX = INT32_MIN, originY = INT32_MIN;
+        unsigned int serialNum = 3;
         NSString *customName = nil;
 
         for (int i = 1; i < argc; i++) {
@@ -60,6 +300,7 @@ int main(int argc, const char **argv) {
             else if ([a isEqualToString:@"--hz"] && next) { HZ = next.doubleValue; i++; }
             else if ([a isEqualToString:@"--x"] && next) { originX = next.intValue; i++; }
             else if ([a isEqualToString:@"--y"] && next) { originY = next.intValue; i++; }
+            else if ([a isEqualToString:@"--serial"] && next) { serialNum = (unsigned int)next.intValue; i++; }
             else if ([a isEqualToString:@"--name"] && next) { customName = next; i++; }
         }
 
@@ -83,7 +324,7 @@ int main(int argc, const char **argv) {
         [desc setValue:[NSValue valueWithSize:NSMakeSize(W / 96.0 * 25.4, H / 96.0 * 25.4)] forKey:@"sizeInMillimeters"];
         [desc setValue:@(0x1236) forKey:@"vendorID"];
         [desc setValue:@(0x5680) forKey:@"productID"];
-        [desc setValue:@(3) forKey:@"serialNum"];
+        [desc setValue:@(serialNum) forKey:@"serialNum"];
         dispatch_queue_t q = dispatch_queue_create("agy.quiet.vdisplay", NULL);
         [desc setValue:q forKey:@"queue"];
 
@@ -133,12 +374,79 @@ int main(int argc, const char **argv) {
         printf("name=%s\n", [dispName UTF8String]);
         fflush(stdout);
 
-        signal(SIGTERM, onSignal);
-        signal(SIGINT, onSignal);
-        while (!gStop) {
-            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
-        }
+        // Initialize prohibited AppKit AFTER virtual display is live (invisible in Dock/Cmd+Tab, 0% idle CPU)
+        NSApplication *nsApp = [NSApplication sharedApplication];
+        [nsApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        // Co-resident Dock / activation recall monitor: lives as long as this virtual display exists!
+        id activateObs = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+                        if (!app) return;
+                        clearParkedForPid(app.processIdentifier);
+                        recallAppWindowsFromVirtual(app, (CGDirectDisplayID)did, @"vdisplay activation recall");
+                    }];
+
+        id dockMon = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp
+                                                            handler:^(__unused NSEvent *ev) {
+            NSPoint pt = [NSEvent mouseLocation];
+            if (!isCocoaPointInDockZone(pt, (CGDirectDisplayID)did)) return;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(140 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+                if (!front) return;
+                clearParkedForPid(front.processIdentifier);
+                recallAppWindowsFromVirtual(front, (CGDirectDisplayID)did, @"vdisplay Dock click recall");
+            });
+        }];
+
+        // Clean SIGTERM/SIGINT shutdown while running standard AppKit event loop (0% idle CPU + live Dock/activation events)
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        dispatch_source_t sigTerm = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sigTerm, ^{
+            [nsApp stop:nil];
+            // Post a synthetic empty event so [nsApp run] exits immediately
+            NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                               location:NSZeroPoint
+                                          modifierFlags:0
+                                              timestamp:0
+                                           windowNumber:0
+                                                context:nil
+                                                subtype:0
+                                                  data1:0
+                                                  data2:0];
+            [nsApp postEvent:wake atStart:YES];
+        });
+        dispatch_resume(sigTerm);
+
+        dispatch_source_t sigInt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sigInt, ^{
+            [nsApp stop:nil];
+            NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                               location:NSZeroPoint
+                                          modifierFlags:0
+                                              timestamp:0
+                                           windowNumber:0
+                                                context:nil
+                                                subtype:0
+                                                  data1:0
+                                                  data2:0];
+            [nsApp postEvent:wake atStart:YES];
+        });
+        dispatch_resume(sigInt);
+
+        [nsApp run];
+
+        dispatch_source_cancel(sigTerm);
+        dispatch_source_cancel(sigInt);
+        if (dockMon) [NSEvent removeMonitor:dockMon];
+        if (activateObs) [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:activateObs];
         fprintf(stderr, "vdisplay: stopping (display %u destroyed)\n", did);
+        // Keep strong ref to disp until right before exit
+        (void)disp;
     }
     return 0;
 }

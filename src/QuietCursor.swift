@@ -92,6 +92,65 @@ func clearVirtualConfinementPaused(pid: Int) {
     unlink(pauseMarkerPathForPid(pid))
 }
 
+func parkedMarkerPathForPid(_ pid: Int) -> String {
+    return "/tmp/quiet-win-parked-\(getuid())-\(pid)"
+}
+
+func markParkedOnVirtual(pid: Int) {
+    guard pid > 0 else { return }
+    let path = parkedMarkerPathForPid(pid)
+    try? "\(Int(Date().timeIntervalSince1970))".write(toFile: path, atomically: true, encoding: .utf8)
+    chmod(path, 0o600)
+}
+
+func clearParkedOnVirtual(pid: Int) {
+    guard pid > 0 else { return }
+    unlink(parkedMarkerPathForPid(pid))
+}
+
+func isParkedOnVirtual(pid: Int) -> Bool {
+    guard pid > 0 else { return false }
+    return FileManager.default.fileExists(atPath: parkedMarkerPathForPid(pid))
+}
+
+func physicalScreensQuartzBounds() -> [CGRect] {
+    var rects: [CGRect] = []
+    let pH = primaryScreenHeight()
+    for scr in NSScreen.screens {
+        let name = scr.localizedName.lowercased()
+        if name.contains("virtual") || name.contains("quiet") { continue }
+        let num = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+        if num != 0 {
+            rects.append(CGDisplayBounds(num))
+        } else {
+            let f = scr.frame
+            rects.append(CGRect(x: f.origin.x, y: pH - (f.origin.y + f.height), width: f.width, height: f.height))
+        }
+    }
+    if rects.isEmpty {
+        rects.append(CGDisplayBounds(CGMainDisplayID()))
+    }
+    return rects
+}
+
+/// 判断一个窗口矩形是否落在虚拟屏上，或完全脱出所有物理显示器可见区域（兼容右下角探出虚拟屏边界的窗口，如 UTM）。
+func isWindowRectOutsidePhysicalOrOnVirtual(_ rect: CGRect) -> Bool {
+    if let vRect = activeVirtualDisplayQuartzBounds() {
+        let vInter = vRect.intersection(rect)
+        if !vInter.isNull && vInter.width > 20 && vInter.height > 20 {
+            return true
+        }
+    }
+    let phys = physicalScreensQuartzBounds()
+    for p in phys {
+        let inter = p.intersection(rect)
+        if !inter.isNull && inter.width >= min(120, rect.width * 0.3) && inter.height >= min(80, rect.height * 0.3) {
+            return false
+        }
+    }
+    return true
+}
+
 func mainVisibleQuartzBounds() -> CGRect {
     let full = CGDisplayBounds(CGMainDisplayID())
     if let mainScr = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main {
@@ -1060,6 +1119,8 @@ final class OverlayController: NSObject {
     var statusShown: Bool = false
     var statusExpireTime: CFTimeInterval = -100
     var globalKeyMonitor: Any?
+    var globalDockClickMonitor: Any?
+    var workspaceActivateObserver: Any?
     var lastEscPressTime: CFTimeInterval = -100
 
     var renderTimer: Timer?
@@ -1108,6 +1169,7 @@ final class OverlayController: NSObject {
         rebuildStatusCapsule()
         pip.start()
         setupPassiveEscMonitor()
+        setupGlobalVirtualRecallMonitor()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screensChanged),
@@ -1202,6 +1264,184 @@ final class OverlayController: NSObject {
         }
     }
 
+    /// 全局虚拟屏召回守护：无论某个 App（例如 UTM / Chrome / 学习通）是否由 watchdisp 盯防、
+    /// 也不管它已在虚拟屏里静置多久，只要用户点击底部程序坞（Dock）或通过 Cmd+Tab 激活它，
+    /// 就自动将其滞留在虚拟屏中的窗口安全居中拉回物理主屏，彻底杜绝“点开却没有任何可见窗口”。
+    private func setupGlobalVirtualRecallMonitor() {
+        workspaceActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self = self else { return }
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let pid = Int(app.processIdentifier)
+            if pid <= 0 || pid == Int(getpid()) { return }
+            let bundle = app.bundleIdentifier ?? ""
+            if bundle == "com.apple.dock" || bundle == "com.apple.notificationcenterui" || bundle == "com.apple.UserNotificationCenter" {
+                return
+            }
+            // User explicitly switched to this app -> clear any "parked" marker and recall if its windows are stuck on virtual display
+            clearParkedOnVirtual(pid: pid)
+            self.recallVirtualWindowsIfNeeded(pid: pid, app: app, reason: "user activated app")
+        }
+
+        // Passive left-mouse-up monitor ONLY for Dock clicks: handles clicking the Dock icon of an app
+        // that is ALREADY frontmost (which does not re-fire didActivateApplicationNotification!).
+        globalDockClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
+            guard let self = self else { return }
+            guard activeVirtualDisplayQuartzBounds() != nil else { return }
+            let mouseCocoa = NSEvent.mouseLocation
+            guard self.isPointInDockZone(mouseCocoa) else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                guard let self = self,
+                      let front = NSWorkspace.shared.frontmostApplication else { return }
+                let pid = Int(front.processIdentifier)
+                if pid <= 0 || pid == Int(getpid()) { return }
+                let bundle = front.bundleIdentifier ?? ""
+                if bundle == "com.apple.dock" || bundle == "com.apple.finder" && !self.appHasWindowsStuckOnVirtual(pid: pid) {
+                    return
+                }
+                clearParkedOnVirtual(pid: pid)
+                self.recallVirtualWindowsIfNeeded(pid: pid, app: front, reason: "user clicked Dock icon")
+            }
+        }
+    }
+
+    private func isPointInDockZone(_ cocoaPt: CGPoint) -> Bool {
+        // Check actual Dock window bounds or physical screen Dock margins (bottom / left / right)
+        let pH = primaryScreenHeight()
+        let qPt = CGPoint(x: cocoaPt.x, y: pH - cocoaPt.y)
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+            for w in list {
+                let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
+                guard owner == "Dock" else { continue }
+                let layer = w[kCGWindowLayer as String] as? Int ?? -1
+                if layer < 10 { continue } // ignore desktop wallpaper layer
+                let b = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
+                let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+                if r.width >= 40 && r.height >= 28 && r.insetBy(dx: -8, dy: -8).contains(qPt) {
+                    return true
+                }
+            }
+        }
+        // Fallback: bottom / left / right 84pt edge of any physical screen (handles auto-hidden Dock)
+        for scr in NSScreen.screens {
+            let name = scr.localizedName.lowercased()
+            if name.contains("virtual") || name.contains("quiet") { continue }
+            let f = scr.frame
+            guard f.contains(cocoaPt) else { continue }
+            if cocoaPt.y <= f.minY + 88 || cocoaPt.x <= f.minX + 76 || cocoaPt.x >= f.maxX - 76 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func appHasWindowsStuckOnVirtual(pid: Int) -> Bool {
+        guard activeVirtualDisplayQuartzBounds() != nil else { return false }
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        var hasVirtual = false
+        var hasOnPhysical = false
+        for w in list {
+            let owner = w[kCGWindowOwnerPID as String] as? Int ?? 0
+            if owner != pid { continue }
+            let layer = w[kCGWindowLayer as String] as? Int ?? -1
+            if layer != 0 { continue }
+            let alpha = w[kCGWindowAlpha as String] as? Double ?? 1.0
+            if alpha <= 0.05 { continue }
+            let b = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
+            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            if r.width < 150 || r.height < 100 { continue }
+            if isWindowRectOutsidePhysicalOrOnVirtual(r) {
+                hasVirtual = true
+            } else {
+                hasOnPhysical = true
+            }
+        }
+        return hasVirtual && !hasOnPhysical
+    }
+
+    private func recallVirtualWindowsIfNeeded(pid: Int, app: NSRunningApplication, reason: String) {
+        guard activeVirtualDisplayQuartzBounds() != nil else { return }
+        guard !isParkedOnVirtual(pid: pid) else { return }
+        guard appHasWindowsStuckOnVirtual(pid: pid) else { return }
+        guard AXIsProcessTrusted() else { return }
+
+        markVirtualConfinementPaused(pid: pid, reason: reason)
+
+        let visMain = mainVisibleQuartzBounds()
+        let margin: CGFloat = 28
+        let maxW = max(320, visMain.width - margin * 2)
+        let maxH = max(240, visMain.height - margin * 2)
+
+        let appEl = AXUIElementCreateApplication(pid_t(pid))
+        _ = AXUIElementSetAttributeValue(appEl, "AXHidden" as CFString, kCFBooleanFalse)
+        if app.isHidden { app.unhide() }
+
+        var movedCount = 0
+        var firstRaised: AXUIElement?
+        var winsOut: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsOut) == .success,
+           let wins = winsOut as? [AXUIElement], !wins.isEmpty {
+            var cascadeIdx = 0
+            for w in wins {
+                var pt = CGPoint.zero
+                var sz = CGSize.zero
+                var ptOut: CFTypeRef?
+                var szOut: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &ptOut) == .success,
+                      AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &szOut) == .success,
+                      AXValueGetValue(ptOut as! AXValue, .cgPoint, &pt),
+                      AXValueGetValue(szOut as! AXValue, .cgSize, &sz) else { continue }
+                if sz.width < 150 || sz.height < 100 { continue }
+                let r = CGRect(origin: pt, size: sz)
+                guard isWindowRectOutsidePhysicalOrOnVirtual(r) else { continue }
+
+                var minOut: CFTypeRef?
+                if AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &minOut) == .success,
+                   (minOut as? Bool) == true {
+                    _ = AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+
+                var targetSz = sz
+                if targetSz.width > maxW || targetSz.height > maxH {
+                    targetSz = CGSize(width: min(targetSz.width, maxW), height: min(targetSz.height, maxH))
+                    if let axSz = AXValueCreate(.cgSize, &targetSz) {
+                        _ = AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, axSz)
+                    }
+                }
+                let offset = CGFloat(cascadeIdx % 5) * 26
+                let cx = visMain.minX + max(margin, (visMain.width - targetSz.width) * 0.5) + offset
+                let cy = visMain.minY + max(margin * 0.6, (visMain.height - targetSz.height) * 0.45) + offset
+                var targetPt = CGPoint(
+                    x: min(visMain.maxX - targetSz.width - 12, max(visMain.minX + 12, cx)),
+                    y: min(visMain.maxY - targetSz.height - 12, max(visMain.minY + 12, cy))
+                )
+                if let axPt = AXValueCreate(.cgPoint, &targetPt) {
+                    if AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, axPt) == .success {
+                        movedCount += 1
+                        cascadeIdx += 1
+                        if firstRaised == nil { firstRaised = w }
+                    }
+                }
+            }
+            if let topW = firstRaised {
+                _ = AXUIElementSetAttributeValue(topW, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(topW, kAXRaiseAction as CFString)
+            }
+        }
+
+        if movedCount > 0 {
+            pip.markWindowRecalledFromVirtual(pid: pid)
+            let appTitle = app.localizedName ?? "目标应用"
+            showStatusCapsule(text: "已从虚拟屏拉回主屏 · \(appTitle)", aborted: isAbortSentinelActive(abortFilePath), holdSeconds: 2.6)
+            logErr("global Dock/activation recall (\(reason)): moved \(movedCount) window(s) of \(appTitle) (pid=\(pid)) to main screen")
+        }
+    }
+
     func showStatusCapsule(text: String, aborted: Bool, holdSeconds: Double) {
         guard model.config.showStatus || aborted else { return }
         guard let panel = statusPanel, let view = statusView else { return }
@@ -1261,6 +1501,7 @@ final class OverlayController: NSObject {
         }
 
         // Pause any running `quietwin watchdisp` guard BEFORE moving windows so it never pulls them back!
+        clearParkedOnVirtual(pid: pid)
         if wasOnVirtualDisplay {
             markVirtualConfinementPaused(pid: pid, reason: "user jumped from PiP/capsule")
         }
@@ -1329,8 +1570,7 @@ final class OverlayController: NSObject {
                           AXValueGetValue(szOut as! AXValue, .cgSize, &sz) else { return }
                     if sz.width < 120 || sz.height < 80 { return }
                     let r = CGRect(origin: pt, size: sz)
-                    let center = CGPoint(x: r.midX, y: r.midY)
-                    let onVirtual = isQuartzPointOnVirtualDisplay(center) || (vDispRect?.contains(center) == true)
+                    let onVirtual = isWindowRectOutsidePhysicalOrOnVirtual(r)
                     let offMain = !visMain.intersects(r)
                     guard onVirtual || offMain else { return }
 
@@ -1441,7 +1681,8 @@ final class OverlayController: NSObject {
             return ["ok": false, "error": "no active virtual display"]
         }
 
-        // Clear pause marker first so running watchdisp resumes confinement immediately
+        // Mark parked & clear pause marker so running watchdisp resumes confinement without immediately recalling while frontmost
+        markParkedOnVirtual(pid: pid)
         clearVirtualConfinementPaused(pid: pid)
 
         var movedCount = 0
@@ -1615,7 +1856,8 @@ final class OverlayController: NSObject {
         }
         if idleExitSeconds > 0 {
             let elapsed = CACurrentMediaTime() - lastCommandTime
-            if elapsed > idleExitSeconds && !model.isVisible && !(pip.isVisible && pip.config.pinned) {
+            let keepAliveForVirtual = (activeVirtualDisplayQuartzBounds() != nil)
+            if elapsed > idleExitSeconds && !model.isVisible && !(pip.isVisible && pip.config.pinned) && !keepAliveForVirtual {
                 logErr("idle timeout (\(Int(idleExitSeconds))s) reached; shutting down cleanly")
                 shutdown()
             }
@@ -1628,6 +1870,14 @@ final class OverlayController: NSObject {
         if let mon = globalKeyMonitor {
             NSEvent.removeMonitor(mon)
             globalKeyMonitor = nil
+        }
+        if let dockMon = globalDockClickMonitor {
+            NSEvent.removeMonitor(dockMon)
+            globalDockClickMonitor = nil
+        }
+        if let obs = workspaceActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            workspaceActivateObserver = nil
         }
         acceptSource?.cancel()
         if listenFD >= 0 {

@@ -44,6 +44,8 @@ swiftc -O \
 echo "[build] Compiling vdisplay (Objective-C -> $OUT_DIR/vdisplay)..."
 clang -O2 -fobjc-arc \
   -framework Foundation \
+  -framework AppKit \
+  -framework ApplicationServices \
   -framework CoreGraphics \
   "$ROOT_DIR/src/vdisplay.m" \
   -o "$OUT_DIR/vdisplay"
