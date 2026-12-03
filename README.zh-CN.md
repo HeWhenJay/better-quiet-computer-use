@@ -113,11 +113,11 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 - `apps()`：列出正在运行的常规 macOS 应用（`pid`、`bundleId`、隐藏/前台状态）。
 - `windows(pid)`：列出指定应用的所有窗口（索引、`wid`、标题、坐标、尺寸，兼容虚拟屏窗口）。
 - `tree(pid, window?, limit?, depth?, query?, role?, bounds?)`：导出目标窗口紧凑无障碍树并分配 `@aN` 引用（支持按 `query`/`role` 过滤、附带 `bounds` 坐标，以及自动解锁 Electron/Chromium 无障碍树）。
-- `find(pid, window?, query?, role?, actionable?, limit?, max_nodes?, depth?, reset_refs?)`：免整树导出，按关键词/角色/可交互性快速检索并返回 `@aN` 引用、坐标与可用动作。
-- `batch(steps, stop_on_error?, step_delay_ms?)`：单次 MCP 调用顺序执行多步操作（支持 `press`、`set`、`scroll`、`menu`、`wait`、`find` 绑定 `$var`、`find_and_press`、`find_and_set`、`ocr_find`、`assert`、`shot`），每步前均检查急停状态。
-- `ocr_find(pid, window?, query?, resolve_ax?, highlight?, limit?)`：通过静音窗口截屏 + Apple Vision OCR 坐标框定位自绘/Electron/WebView 文字，并用 `AXUIElementCopyElementAtPosition` 静默反查并注册可交互 `@aN` 引用。
-- `press(ref, action?, auto_fallback?)`：后台原地触发控件动作（默认自动启用语义动作及可点击子/父控件静默回退；已显式封禁 `AXRaise`）。
-- `set(ref, text, auto_fallback?)`：直接写入控件 `AXValue` 并自动回读校验，支持自绘容器内嵌可编辑子节点与 `AXSelectedText` 静默回退。
+- `find(pid, window?, query?, role?, actionable?, visible_only?, limit?, max_nodes?, depth?, reset_refs?)`：免整树导出，按「视口内可见 > 离屏/折叠（`[offscreen]`）、精确（`[exact]`）> 前缀（`[prefix]`）> 子串」多级排序返回 `@aN` 引用、真实坐标与可用动作。
+- `batch(pid?, window?, steps, stop_on_error?, step_delay_ms?)`：单次 MCP 调用顺序执行多步操作（支持 `press`、`set`、`scroll`、`menu`、`wait`、`find` 绑定 `$var`、`find_and_press`、`find_and_set`、`ocr_find`、`assert`、`shot`），支持顶层传入 `pid`/`window` 自动继承至所有步骤。
+- `ocr_find(pid, window?, query?, resolve_ax?, highlight?, limit?)`：通过静音窗口截屏 + 空白/标点容错 Apple Vision OCR 定位自绘/Electron/WebView 文字（0 命中时附带当前视口文本预览），并用 `AXUIElementCopyElementAtPosition` 静默反查 `@aN`。
+- `press(ref, action?, auto_fallback?, expect?)`：省略 `action` 时强制首选 `AXPress`（绝不静默派发 `AXShowMenu`），支持 `expect` 防失效引用误点校验及纯点击语义子/父控件回退（已封禁 `AXRaise`）。
+- `set(ref, text, auto_fallback?, expect?, strict_verify?)`：直接写入 `AXValue` 并采用阶梯异步轮询回读（消除 React/WebView 假阴性），支持 `expect` 校验与内嵌输入框/`AXSelectedText` 静默回退。
 - `menu(pid, click_path?)`：列出或直接在后台触发应用顶部菜单项（如 `"文件 > 导出…"`）。
 - `scroll(ref, to?, direction?, axis?)`：支持纵向/横向 `AXScrollBar` 静默滚动，或传 `direction: "visible"` 对任意控件触发 `AXScrollToVisible`。
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静音抓取单窗口，支持返回纯文本 OCR（`ocr: true`）或带屏幕坐标框的 OCR（`ocr_boxes: true`）。

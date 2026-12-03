@@ -15,11 +15,11 @@ description: Zero-intrusion silent macOS Computer Use and virtual-display GUI/br
 - `apps()`：列出当前运行的 App、`pid`、`bundleId`、是否隐藏及当前最前应用（绝不激活任何应用）。
 - `windows(pid)`：列出目标 `pid` 的窗口索引、`wid`、坐标与尺寸（兼容虚拟屏窗口）。
 - `tree(pid, window?, limit?, depth?, query?, role?, bounds?)`：导出目标窗口紧凑无障碍树并分配 `@a1, @a2...` 引用；支持 `query`/`role` 过滤与 Electron/Chromium 树自动静默解锁。
-- `find(pid, window?, query?, role?, actionable?, limit?, max_nodes?, depth?, reset_refs?)`：免整树扫描，快速按关键词/角色定位可交互 `@aN` 控件并返回坐标与可用动作。
-- `batch(steps, stop_on_error?, step_delay_ms?)`：单次调用串联多步操作（`press`/`set`/`scroll`/`menu`/`wait`/`find` 绑定 `$var`/`find_and_press`/`find_and_set`/`ocr_find`/`assert`/`shot`），大幅降低往返延迟，每步前实时校验急停状态。
-- `ocr_find(pid, window?, query?, resolve_ax?, highlight?, limit?)`：面向自绘/Electron/WebView 控件，通过静音截屏 + Vision OCR 坐标框定位文字，并调用 `AXUIElementCopyElementAtPosition` 静默反查并注册 `@aN` 引用。
-- `press(ref, action?, auto_fallback?)`：在后台直接触发控件动作（默认自动回退至语义动作或可点击子/父控件，已封禁 `AXRaise`）。
-- `set(ref, text, auto_fallback?)`：直接向输入框写入 `AXValue` 并自动回读校验；支持自绘容器内嵌输入框与 `AXSelectedText` 静默回退。
+- `find(pid, window?, query?, role?, actionable?, visible_only?, limit?, max_nodes?, depth?, reset_refs?)`：免整树扫描，按「视口内可见 > `[offscreen]`、`[exact]` > `[prefix]` > 子串」多级排序定位 `@aN` 控件。
+- `batch(pid?, window?, steps, stop_on_error?, step_delay_ms?)`：单次调用串联多步操作，顶层 `pid`/`window` 自动继承给所有步骤；支持 `$var` 动态绑定与每步急停检查。
+- `ocr_find(pid, window?, query?, resolve_ax?, highlight?, limit?)`：面向自绘/Electron/WebView 控件，标点/空白容错 Vision OCR 定位并静默反查 `@aN`（0 命中时返回视口识别样本预览）。
+- `press(ref, action?, auto_fallback?, expect?)`：强制默认 `AXPress`（绝不静默派发 `AXShowMenu`），支持 `expect` 防失效引用误点校验，已封禁 `AXRaise`。
+- `set(ref, text, auto_fallback?, expect?, strict_verify?)`：写入 `AXValue` 并阶梯异步轮询回读（兼容 React/WebView 异步提交，消除假阴性），支持 `expect` 校验与内嵌输入框回退。
 - `menu(pid, click_path?)`：不传 `click_path` 时列出目标 App 顶部菜单栏完整路径；传入如 `"File > Save"` 或 `"文件 > 导出…"` 时直接在后台触发菜单命令，无需前置窗口或发送快捷键！
 - `scroll(ref, to?, direction?, axis?)`：直接修改后台纵向/横向滚动条 `AXValue`，或传 `direction: "visible"` 触发 `AXScrollToVisible`。
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静默截取单个后台/虚拟屏窗口（`screencapture -x -o -l <wid>`）。支持 `ocr: true` 返回纯文本，或 `ocr_boxes: true` 返回带屏幕坐标的 OCR 框。
