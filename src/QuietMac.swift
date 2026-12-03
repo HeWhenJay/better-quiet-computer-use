@@ -102,7 +102,12 @@ func axApp(_ pid: pid_t) -> AXUIElement {
     return AXUIElementCreateApplication(pid)
 }
 
-func axFrame(_ el: AXUIElement) -> CGRect? {
+struct ElementGeom {
+    let frame: CGRect?
+    let collapsed: Bool
+}
+
+func axElementGeometry(_ el: AXUIElement) -> ElementGeom {
     var pt = CGPoint.zero
     var hasPt = false
     if let v = axCopy(el, kAXPositionAttribute as String) {
@@ -114,10 +119,25 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
         hasSz = AXValueGetValue(v as! AXValue, .cgSize, &sz)
     }
     if hasPt && hasSz && sz.width > 1 && sz.height > 1 {
-        return CGRect(origin: pt, size: sz)
+        return ElementGeom(frame: CGRect(origin: pt, size: sz), collapsed: false)
     }
-    if hasPt {
-        return CGRect(x: pt.x - 12, y: pt.y - 12, width: 24, height: 24)
+    return ElementGeom(frame: hasPt ? CGRect(origin: pt, size: .zero) : nil, collapsed: true)
+}
+
+func isElementOffscreen(_ geom: ElementGeom, winFrame: CGRect?) -> Bool {
+    if geom.collapsed { return true }
+    guard let f = geom.frame else { return true }
+    if let wf = winFrame {
+        return !f.intersects(wf.insetBy(dx: -4, dy: -4))
+    }
+    return false
+}
+
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    let g = axElementGeometry(el)
+    if !g.collapsed, let f = g.frame { return f }
+    if let f = g.frame {
+        return CGRect(x: f.origin.x - 12, y: f.origin.y - 12, width: 24, height: 24)
     }
     return nil
 }
@@ -500,6 +520,21 @@ struct FindMatch {
     let desc: String
     let role: String
     let frame: CGRect?
+    let offscreen: Bool
+    let matchTier: String
+    let actions: [String]
+    let settable: Bool
+}
+
+struct FindCandidate {
+    let element: AXUIElement
+    let desc: String
+    let role: String
+    let frame: CGRect?
+    let offscreen: Bool
+    let matchTier: String
+    let score: Int
+    let order: Int
     let actions: [String]
     let settable: Bool
 }
@@ -510,10 +545,51 @@ func normalizeRoleFilter(_ raw: String) -> String {
     return t.hasPrefix("ax") ? t : "ax" + t
 }
 
-func walkFind(_ el: AXUIElement, pid: pid_t, wid: CGWindowID, depth: Int, maxDepth: Int,
-              queryLower: String, roleFilter: String, actionableOnly: Bool,
-              nodeBudget: inout Int, maxMatches: Int, matches: inout [FindMatch]) {
-    if nodeBudget <= 0 || matches.count >= maxMatches { return }
+func stripDecorativeLabel(_ s: String) -> String {
+    let glyphs = CharacterSet(charactersIn: "→←↑↓›»‹«•·…* ")
+        .union(.whitespacesAndNewlines)
+    return s.trimmingCharacters(in: glyphs).lowercased()
+}
+
+func extractPrimaryLabel(_ el: AXUIElement) -> String {
+    var label = axString(el, kAXTitleAttribute as String) ?? ""
+    if label.isEmpty { label = axString(el, kAXDescriptionAttribute as String) ?? "" }
+    if label.isEmpty { label = axString(el, kAXPlaceholderValueAttribute as String) ?? "" }
+    if label.isEmpty, let v = axCopy(el, kAXValueAttribute as String) as? String { label = v }
+    return oneLine(label)
+}
+
+func scoreFindCandidate(label: String, desc: String, queryLower: String,
+                        offscreen: Bool, hasAction: Bool, settable: Bool) -> (tier: String, score: Int) {
+    var score = offscreen ? 0 : 1000
+    var tier = ""
+    if !queryLower.isEmpty {
+        let lblLower = label.lowercased()
+        let strippedLbl = stripDecorativeLabel(label)
+        let strippedQuery = stripDecorativeLabel(queryLower)
+        if lblLower == queryLower || (!strippedQuery.isEmpty && strippedLbl == strippedQuery) {
+            score += 500
+            tier = "exact"
+        } else if lblLower.hasPrefix(queryLower) || (!strippedQuery.isEmpty && strippedLbl.hasPrefix(strippedQuery)) {
+            score += 300
+            tier = "prefix"
+        } else if lblLower.contains(queryLower) {
+            score += 120
+            tier = "contains"
+        } else {
+            score += 40
+            tier = "desc"
+        }
+        score += max(0, 30 - min(30, label.count))
+    }
+    if hasAction || settable { score += 20 }
+    return (tier, score)
+}
+
+func walkFind(_ el: AXUIElement, winFrame: CGRect?, depth: Int, maxDepth: Int,
+              queryLower: String, roleFilter: String, actionableOnly: Bool, visibleOnly: Bool,
+              nodeBudget: inout Int, poolCap: Int, seq: inout Int, candidates: inout [FindCandidate]) {
+    if nodeBudget <= 0 || candidates.count >= poolCap { return }
     nodeBudget -= 1
 
     let role = axString(el, kAXRoleAttribute as String) ?? ""
@@ -531,20 +607,36 @@ func walkFind(_ el: AXUIElement, pid: pid_t, wid: CGWindowID, depth: Int, maxDep
     }
 
     if roleOk && queryOk {
-        let acts = axActions(el).filter { $0 != "AXRaise" }
-        let settable = isValueSettable(el)
-        if !actionableOnly || !acts.isEmpty || settable {
-            let ref = registerRef(el, desc: d.text, pid: pid, wid: wid)
-            matches.append(FindMatch(ref: ref, desc: d.text, role: role, frame: axFrame(el), actions: acts, settable: settable))
+        let geom = axElementGeometry(el)
+        let offscreen = isElementOffscreen(geom, winFrame: winFrame)
+        if !visibleOnly || !offscreen {
+            let acts = axActions(el).filter { $0 != "AXRaise" }
+            let settable = isValueSettable(el)
+            if !actionableOnly || !acts.isEmpty || settable {
+                let lbl = extractPrimaryLabel(el)
+                let ranked = scoreFindCandidate(
+                    label: lbl, desc: d.text, queryLower: queryLower,
+                    offscreen: offscreen, hasAction: !acts.isEmpty, settable: settable
+                )
+                seq += 1
+                candidates.append(FindCandidate(
+                    element: el, desc: d.text, role: role,
+                    frame: geom.collapsed ? nil : geom.frame,
+                    offscreen: offscreen, matchTier: ranked.tier,
+                    score: ranked.score, order: seq,
+                    actions: acts, settable: settable
+                ))
+            }
         }
     }
 
-    if depth >= maxDepth || matches.count >= maxMatches { return }
+    if depth >= maxDepth || candidates.count >= poolCap { return }
     for k in axChildren(el) {
-        walkFind(k, pid: pid, wid: wid, depth: depth + 1, maxDepth: maxDepth,
+        walkFind(k, winFrame: winFrame, depth: depth + 1, maxDepth: maxDepth,
                  queryLower: queryLower, roleFilter: roleFilter, actionableOnly: actionableOnly,
-                 nodeBudget: &nodeBudget, maxMatches: maxMatches, matches: &matches)
-        if nodeBudget <= 0 || matches.count >= maxMatches { break }
+                 visibleOnly: visibleOnly, nodeBudget: &nodeBudget, poolCap: poolCap,
+                 seq: &seq, candidates: &candidates)
+        if nodeBudget <= 0 || candidates.count >= poolCap { break }
     }
 }
 
@@ -706,7 +798,7 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "find",
-        "description": "Fast targeted Accessibility search without dumping the full UI tree. Returns matched @aN refs with bounds, available actions, and settable flags. Preserves existing @aN refs by default (`reset_refs:false`).",
+        "description": "Fast targeted Accessibility search with smart ranking (in-viewport visible > offscreen/collapsed, exact > prefix > substring). Returns matched @aN refs with real bounds, [exact]/[prefix]/[offscreen] tags, and actions. Preserves existing @aN refs by default (`reset_refs:false`).",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -715,9 +807,10 @@ let TOOLS: [[String: Any]] = [
                 "query": ["type": "string", "description": "Case-insensitive text/title/value/placeholder match"],
                 "role": ["type": "string", "description": "Optional role filter, e.g. Button, TextField, CheckBox, StaticText"],
                 "actionable": ["type": "boolean", "description": "If true, only returns interactive/actionable or settable controls"],
-                "limit": ["type": "number", "description": "Max matches to return, default 30 (max 200)"],
-                "max_nodes": ["type": "number", "description": "Max AX nodes to scan, default 1500 (max 5000)"],
-                "depth": ["type": "number", "description": "Max nesting depth, default 16"],
+                "visible_only": ["type": "boolean", "description": "If true, excludes [offscreen] / collapsed (0x0) inactive-tab or scrolled-out elements"],
+                "limit": ["type": "number", "description": "Max ranked matches to return, default 30 (max 200)"],
+                "max_nodes": ["type": "number", "description": "Max AX nodes to scan, default 3000 (max 10000)"],
+                "depth": ["type": "number", "description": "Max nesting depth, default 24"],
                 "reset_refs": ["type": "boolean", "description": "If true, clears previous @aN refs before searching (default false)"],
             ],
             "required": ["pid"],
@@ -1056,7 +1149,7 @@ func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int,
 
 func findMatchesInWindow(_ pid: pid_t, window: Int, query: String, role: String,
                          actionable: Bool, limit: Int, maxNodes: Int, depth: Int,
-                         reset: Bool) -> (header: String?, matches: [FindMatch], scanned: Int, error: String?) {
+                         reset: Bool, visibleOnly: Bool = false) -> (header: String?, matches: [FindMatch], scanned: Int, error: String?) {
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return (nil, [], 0, err) }
     if !AXIsProcessTrusted() {
         return (nil, [], 0, "ERROR: Accessibility permission NOT granted.")
@@ -1070,52 +1163,84 @@ func findMatchesInWindow(_ pid: pid_t, window: Int, query: String, role: String,
     if wins.isEmpty { return (nil, [], 0, "ERROR: no AX windows for pid \(pid) (\(appName(pid)))") }
     let idx = max(0, min(window, wins.count - 1))
     let win = wins[idx]
-    let targetWid = resolveWindowIdAndFrame(pid, windowIdx: idx).wid
+    let winInfo = resolveWindowIdAndFrame(pid, windowIdx: idx)
+    let targetWid = winInfo.wid
+    let winFrame = winInfo.frame ?? axFrame(win)
 
     let capMatches = max(1, min(limit, 200))
-    let startBudget = max(50, min(maxNodes, 5000))
+    let poolCap = max(capMatches * 6, 150)
+    let startBudget = max(50, min(maxNodes, 10000))
+    let qLower = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let rFilter = normalizeRoleFilter(role)
+    let maxD = max(2, min(depth, 40))
+
     var nodeBudget = startBudget
-    var matches: [FindMatch] = []
+    var seq = 0
+    var candidates: [FindCandidate] = []
     walkFind(
-        win, pid: pid, wid: targetWid, depth: 0, maxDepth: max(2, min(depth, 40)),
-        queryLower: query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-        roleFilter: normalizeRoleFilter(role),
-        actionableOnly: actionable,
-        nodeBudget: &nodeBudget, maxMatches: capMatches, matches: &matches
+        win, winFrame: winFrame, depth: 0, maxDepth: maxD,
+        queryLower: qLower, roleFilter: rFilter, actionableOnly: actionable,
+        visibleOnly: visibleOnly, nodeBudget: &nodeBudget, poolCap: poolCap,
+        seq: &seq, candidates: &candidates
     )
     var scanned = startBudget - nodeBudget
-    if matches.isEmpty && scanned <= 8 && ensureAppAccessibilityEnabled(pid, appEl: appEl) {
+    if candidates.isEmpty && scanned <= 8 && ensureAppAccessibilityEnabled(pid, appEl: appEl) {
         nodeBudget = startBudget
-        matches.removeAll()
+        seq = 0
+        candidates.removeAll()
         walkFind(
-            win, pid: pid, wid: targetWid, depth: 0, maxDepth: max(2, min(depth, 40)),
-            queryLower: query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            roleFilter: normalizeRoleFilter(role),
-            actionableOnly: actionable,
-            nodeBudget: &nodeBudget, maxMatches: capMatches, matches: &matches
+            win, winFrame: winFrame, depth: 0, maxDepth: maxD,
+            queryLower: qLower, roleFilter: rFilter, actionableOnly: actionable,
+            visibleOnly: visibleOnly, nodeBudget: &nodeBudget, poolCap: poolCap,
+            seq: &seq, candidates: &candidates
         )
         scanned = startBudget - nodeBudget
     }
-    let header = "app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? "")) [matches=\(matches.count), scanned=\(scanned)]"
+
+    // Sort by composite score descending (visible > offscreen, exact > prefix > contains), preserving DFS order on ties
+    candidates.sort { a, b in
+        if a.score != b.score { return a.score > b.score }
+        return a.order < b.order
+    }
+    let top = candidates.prefix(capMatches)
+    var matches: [FindMatch] = []
+    matches.reserveCapacity(top.count)
+    for c in top {
+        let ref = registerRef(c.element, desc: c.desc, pid: pid, wid: targetWid)
+        matches.append(FindMatch(
+            ref: ref, desc: c.desc, role: c.role, frame: c.frame,
+            offscreen: c.offscreen, matchTier: c.matchTier,
+            actions: c.actions, settable: c.settable
+        ))
+    }
+
+    let totalCand = candidates.count
+    let visCount = matches.filter { !$0.offscreen }.count
+    let header = "app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? "")) [matches=\(matches.count)/\(totalCand), visible=\(visCount), scanned=\(scanned)]"
     return (header, matches, scanned, nil)
 }
 
 func toolFind(_ pid: pid_t, window: Int, query: String, role: String,
-              actionable: Bool, limit: Int, maxNodes: Int, depth: Int, reset: Bool) -> String {
+              actionable: Bool, limit: Int, maxNodes: Int, depth: Int, reset: Bool, visibleOnly: Bool = false) -> String {
     let res = findMatchesInWindow(pid, window: window, query: query, role: role,
                                   actionable: actionable, limit: limit, maxNodes: maxNodes,
-                                  depth: depth, reset: reset)
+                                  depth: depth, reset: reset, visibleOnly: visibleOnly)
     if let err = res.error { return err }
     var out: [String] = [res.header ?? ""]
     if res.matches.isEmpty {
-        out.append("(no matching elements; try broader `query`, omit `role`, or use `shot(ocr:true)`)")
+        out.append("(no matching elements; try broader `query`, omit `role`, set `visible_only:false`, or use `shot(ocr:true)`)")
     } else {
         for m in res.matches {
             var caps: [String] = []
             if !m.actions.isEmpty { caps.append("actions=" + m.actions.prefix(4).joined(separator: ",")) }
             if m.settable { caps.append("settable") }
             let capStr = caps.isEmpty ? "" : " {\(caps.joined(separator: "; "))}"
-            out.append("@\(m.ref) \(m.desc)\(formatFrameBrief(m.frame))\(capStr)")
+            var tags: [String] = []
+            if m.matchTier == "exact" || m.matchTier == "prefix" { tags.append(m.matchTier) }
+            if m.offscreen { tags.append("offscreen") }
+            let tagStr = tags.isEmpty ? "" : " [\(tags.joined(separator: ","))]"
+            let boundsStr = m.offscreen ? "" : formatFrameBrief(m.frame)
+            out.append("@\(m.ref) \(m.desc)\(boundsStr)\(tagStr)\(capStr)")
         }
     }
     return out.joined(separator: "\n")
@@ -1875,8 +2000,8 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
         let r = toolFind(pid, window: num("window", 0), query: str("query"), role: str("role"),
                          actionable: flag("actionable"), limit: num("limit", 30),
-                         maxNodes: num("max_nodes", 1500), depth: num("depth", 16),
-                         reset: flag("reset_refs"))
+                         maxNodes: num("max_nodes", 3000), depth: num("depth", 24),
+                         reset: flag("reset_refs"), visibleOnly: flag("visible_only"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "batch":
         let steps = (a["steps"] as? [[String: Any]]) ?? []
