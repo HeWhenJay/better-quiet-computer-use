@@ -758,13 +758,14 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "press",
-        "description": "Invoke an Accessibility action on an @aN ref (default AXPress) in-place on background windows without raising them or moving the mouse. Automatically falls back to semantic alternatives or nearest clickable child/parent for custom composite controls unless `auto_fallback:false`.",
+        "description": "Invoke an Accessibility action on an @aN ref (always defaults to AXPress — never silently dispatches AXShowMenu) in-place on background windows without raising them or moving the mouse. Pass optional `expect` substring to guard against stale refs.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "ref": ["type": "string", "description": "Ref such as a12 or @a12"],
                 "action": ["type": "string", "description": "AXPress (default), AXConfirm, AXShowMenu, AXIncrement, AXDecrement, AXCancel, AXPick"],
-                "auto_fallback": ["type": "boolean", "description": "Try alternative actions or clickable child/ancestor on custom controls (default true)"],
+                "auto_fallback": ["type": "boolean", "description": "If true (default) and AXPress fails, try click-like semantic actions (AXConfirm/AXPick/AXOpen) or clickable child/ancestor (never AXShowMenu)"],
+                "expect": ["type": "string", "description": "Optional case-insensitive substring expected in target element description; refuses click if mismatched (stale-ref guard)"],
             ],
             "required": ["ref"],
         ],
@@ -1165,7 +1166,8 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let act = (step["action"] as? String) ?? ""
             let fb = (step["auto_fallback"] as? Bool) ?? true
-            res = toolPress(ref, action: act, autoFallback: fb)
+            let exp = (step["expect"] as? String) ?? ""
+            res = toolPress(ref, action: act, autoFallback: fb, expect: exp)
         case "set":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let txt = (step["text"] as? String) ?? ""
@@ -1316,34 +1318,47 @@ func resolve(_ ref: String) -> AXUIElement? {
     return refEls[r]
 }
 
-func toolPress(_ ref: String, action: String, autoFallback: Bool = true) -> String {
+func toolPress(_ ref: String, action: String, autoFallback: Bool = true, expect: String = "") -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
     guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
     // Safety guard: never allow kAXRaiseAction
-    if action == "AXRaise" {
+    let reqAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
+    if reqAction == "AXRaise" {
         return "ERROR: AXRaise is blocked by silent-mode policy (never raise windows)"
     }
     let cleanRef = ref.replacingOccurrences(of: "@", with: "")
+    let liveDesc = describe(el).text
+    let shortDesc = liveDesc.isEmpty ? (refDescs[cleanRef] ?? cleanRef) : liveDesc
+
+    // Optional stale-ref guard: refuse click if live element description does not match `expect`
+    let expTrim = expect.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !expTrim.isEmpty {
+        let cachedDesc = refDescs[cleanRef] ?? ""
+        if !liveDesc.localizedCaseInsensitiveContains(expTrim) && !cachedDesc.localizedCaseInsensitiveContains(expTrim) {
+            return "ERROR: expect mismatch on \(ref) (expected '\(expTrim)', actual '\(shortDesc)')"
+        }
+    }
+
     let available = axActions(el).filter { $0 != "AXRaise" }
-    let primaryAct = action.isEmpty ? (available.contains(kAXPressAction as String) ? "AXPress" : available.first ?? "AXPress") : action
+    // Always default to AXPress — NEVER silently substitute AXShowMenu / available.first when action is omitted!
+    let primaryAct = reqAction.isEmpty ? (kAXPressAction as String) : reqAction
     let frame = axFrame(el)
     let ownerPid = refPids[cleanRef] ?? 0
     let ownerWid = refWids[cleanRef] ?? 0
     let ownerApp = ownerPid > 0 ? appName(ownerPid) : ""
-    let shortDesc = refDescs[cleanRef] ?? cleanRef
     CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(primaryAct) · \(shortDesc)", app: ownerApp, pid: ownerPid, wid: ownerWid)
 
     let e = AXUIElementPerformAction(el, primaryAct as CFString)
     if e == .success {
         return "ok: \(primaryAct) on \(ref) -> \(shortDesc)"
     }
-    guard autoFallback && action.isEmpty else {
+    guard autoFallback && reqAction.isEmpty else {
         return "ERROR: \(primaryAct) failed (\(e.rawValue)); available actions: \(available.joined(separator: ", "))"
     }
 
-    // Fallback 1: Alternative semantic actions on the same element
-    for alt in ["AXConfirm", "AXPick", "AXOpen", "AXShowMenu", "AXIncrement"] {
+    // Fallback 1: Click-like semantic actions ONLY (never AXShowMenu or AXIncrement)
+    for alt in ["AXConfirm", "AXPick", "AXOpen"] {
         if alt != primaryAct && available.contains(alt) {
             if AXUIElementPerformAction(el, alt as CFString) == .success {
                 return "ok: \(alt) (fallback action) on \(ref) -> \(shortDesc)"
@@ -1376,7 +1391,7 @@ func toolPress(_ ref: String, action: String, autoFallback: Bool = true) -> Stri
         cur = parent
     }
 
-    return "ERROR: \(primaryAct) failed (\(e.rawValue)) and silent fallbacks found no actionable delegate; available actions: \(available.joined(separator: ", "))"
+    return "ERROR: \(primaryAct) failed (\(e.rawValue)) and silent fallbacks found no clickable delegate; available actions: \(available.joined(separator: ", "))"
 }
 
 func toolSet(_ ref: String, text: String, autoFallback: Bool = true) -> String {
@@ -1835,7 +1850,7 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "press":
         let autoFallback = (a["auto_fallback"] as? Bool) ?? true
-        let r = toolPress(str("ref"), action: str("action"), autoFallback: autoFallback)
+        let r = toolPress(str("ref"), action: str("action"), autoFallback: autoFallback, expect: str("expect"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "set":
         let autoFallback = (a["auto_fallback"] as? Bool) ?? true
