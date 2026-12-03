@@ -990,7 +990,7 @@ let TOOLS: [[String: Any]] = [
         "inputSchema": [
             "type": "object",
             "properties": [
-                "action": ["type": "string", "description": "status (default) | show | hide | toggle | grid | focus | pin | unpin | select | remove | clear | config"],
+                "action": ["type": "string", "description": "status (default) | show | hide | toggle | grid | focus | pin | unpin | select | remove | clear | bring_to_main | send_to_virtual | config"],
                 "mode": ["type": "string", "description": "auto (default: show on activity unless user dismissed) | always | manual | off"],
                 "layout": ["type": "string", "description": "auto (default) | focus (single preview + multi-window dock) | grid (2-column live multi-window gallery)"],
                 "size": ["type": "string", "description": "compact | medium (default) | large"],

@@ -63,6 +63,7 @@ final class TrackedTargetWindow {
     var windowTitle: String
     var windowBounds: CGRect
     var isVirtualDisplay: Bool
+    var wasVirtualDisplay: Bool = false
     var isBrowser: Bool
     var source: String
     var appIcon: NSImage?
@@ -98,6 +99,7 @@ final class TrackedTargetWindow {
         self.windowTitle = windowTitle
         self.windowBounds = windowBounds
         self.isVirtualDisplay = isVirtualDisplay
+        self.wasVirtualDisplay = isVirtualDisplay
         self.isBrowser = isBrowser
         self.source = source
         if pid > 0, let running = NSRunningApplication(processIdentifier: pid_t(pid)) {
@@ -129,6 +131,7 @@ final class TrackedTargetWindow {
             "app": appName,
             "title": windowTitle,
             "virtualDisplay": isVirtualDisplay,
+            "wasVirtualDisplay": wasVirtualDisplay,
             "browser": isBrowser,
             "source": source,
             "lastKind": lastActionKind,
@@ -401,6 +404,7 @@ enum PiPHitAction: Equatable {
     case toggleAbort
     case closePiP
     case jumpWindow(Int)
+    case sendToVirtual(Int)
     case selectWindow(Int)
     case removeWindow(Int)
     case previewCanvas(Int)
@@ -1009,8 +1013,8 @@ final class PiPContentView: NSView {
                 )
             }
 
-            // Right floating Jump pill
-            let jTitle = win.isVirtualDisplay ? "虚拟屏 ↗" : "跳转 ↗"
+            // Right floating Jump / Pull-to-Main pill
+            let jTitle = win.isVirtualDisplay ? "拉回主屏 ↗" : "跳转 ↗"
             let jAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
                 .foregroundColor: NSColor.white,
@@ -1022,10 +1026,39 @@ final class PiPContentView: NSView {
             let jHov = (hoverAction == .jumpWindow(win.wid))
             let jp = CGPath(roundedRect: jRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
             ctx.addPath(jp)
-            ctx.setFillColor(accent.withAlphaComponent(jHov ? 0.98 : 0.82).cgColor)
+            ctx.setFillColor(accent.withAlphaComponent(jHov ? 0.98 : 0.84).cgColor)
             ctx.fillPath()
             jStr.draw(at: CGPoint(x: jRect.midX - jSz.width / 2, y: jRect.midY - jSz.height / 2 + 0.5))
-            hitRegions.append(PiPHitRegion(rect: jRect, action: .jumpWindow(win.wid), tooltip: "切换并聚焦到 \(win.displayTitle)"))
+            hitRegions.append(PiPHitRegion(
+                rect: jRect,
+                action: .jumpWindow(win.wid),
+                tooltip: win.isVirtualDisplay
+                    ? "从虚拟屏移回主屏并打开查看 \(win.displayTitle)"
+                    : "切换并聚焦到 \(win.displayTitle)"
+            ))
+
+            var rightMostLeft = jRect.minX
+            // Optional "回虚拟屏" pill when user recalled a virtual-display window to main screen
+            if !win.isVirtualDisplay && win.wasVirtualDisplay && activeVirtualDisplayQuartzBounds() != nil {
+                let vTitle = "回虚拟屏"
+                let vAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+                    .foregroundColor: NSColor.white,
+                ]
+                let vStr = NSAttributedString(string: vTitle, attributes: vAttrs)
+                let vSz = vStr.size()
+                let vW = vSz.width + 12
+                let vRect = CGRect(x: jRect.minX - vW - 5, y: rect.minY + 5, width: vW, height: 20)
+                let vHov = (hoverAction == .sendToVirtual(win.wid))
+                let vp = CGPath(roundedRect: vRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+                ctx.addPath(vp)
+                let vBg = NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.90, alpha: vHov ? 0.96 : 0.78)
+                ctx.setFillColor(vBg.cgColor)
+                ctx.fillPath()
+                vStr.draw(at: CGPoint(x: vRect.midX - vSz.width / 2, y: vRect.midY - vSz.height / 2 + 0.5))
+                hitRegions.append(PiPHitRegion(rect: vRect, action: .sendToVirtual(win.wid), tooltip: "将 \(win.displayTitle) 重新送回虚拟屏后台运行"))
+                rightMostLeft = vRect.minX
+            }
 
             // Left floating status caption
             let age = Int(max(0, now - win.lastActionTime))
@@ -1036,7 +1069,7 @@ final class PiPContentView: NSView {
                 .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
                 .foregroundColor: NSColor.white.withAlphaComponent(0.94),
             ]
-            let capClipped = truncateString(capText, attributes: capAttrs, maxWidth: max(30, jRect.minX - rect.minX - 18))
+            let capClipped = truncateString(capText, attributes: capAttrs, maxWidth: max(30, rightMostLeft - rect.minX - 18))
             let capStr = NSAttributedString(string: capClipped, attributes: capAttrs)
             let capSz = capStr.size()
             capStr.draw(at: CGPoint(x: rect.minX + 9, y: rect.minY + 15 - capSz.height / 2))
@@ -1425,7 +1458,9 @@ final class PiPController: @unchecked Sendable {
         let resolvedBounds = (winRect != nil && winRect!.width > 40 && winRect!.height > 40)
             ? winRect!
             : (meta?.bounds ?? .zero)
-        let isVirt = virtualDisplayHint || (meta?.isVirtualDisplay ?? false)
+        // Prefer real live WindowServer coordinates when available so recalled windows aren't mislabeled as virtual
+        let isVirt = (meta != nil) ? meta!.isVirtualDisplay : virtualDisplayHint
+        let everVirt = isVirt || virtualDisplayHint
         let now = CACurrentMediaTime()
 
         let entry: TrackedTargetWindow
@@ -1438,6 +1473,7 @@ final class PiPController: @unchecked Sendable {
                 entry.windowBounds = resolvedBounds
             }
             entry.isVirtualDisplay = isVirt
+            if everVirt { entry.wasVirtualDisplay = true }
             if isBrowser { entry.isBrowser = true }
             if !source.isEmpty { entry.source = source }
         } else {
@@ -1451,6 +1487,7 @@ final class PiPController: @unchecked Sendable {
                 isBrowser: isBrowser,
                 source: source
             )
+            if everVirt { entry.wasVirtualDisplay = true }
             trackedByWid[resolvedWid] = entry
         }
 
@@ -1548,9 +1585,29 @@ final class PiPController: @unchecked Sendable {
         owner?.syncCapsulePiPState()
     }
 
+    func windowById(_ wid: Int) -> TrackedTargetWindow? {
+        return trackedByWid[wid]
+    }
+
     func markWindowReleased(pid: Int) {
         for w in trackedByWid.values where w.pid == pid {
             w.isVirtualDisplay = false
+        }
+        view?.needsDisplay = true
+    }
+
+    func markWindowRecalledFromVirtual(pid: Int) {
+        for w in trackedByWid.values where w.pid == pid {
+            w.isVirtualDisplay = false
+            w.wasVirtualDisplay = true
+        }
+        view?.needsDisplay = true
+    }
+
+    func markWindowOnVirtualDisplay(pid: Int) {
+        for w in trackedByWid.values where w.pid == pid {
+            w.isVirtualDisplay = true
+            w.wasVirtualDisplay = true
         }
         view?.needsDisplay = true
     }
@@ -1796,6 +1853,8 @@ final class PiPController: @unchecked Sendable {
             owner?.syncCapsulePiPState()
         case .jumpWindow(let wid):
             handleJump(wid: wid)
+        case .sendToVirtual(let wid):
+            handleSendToVirtual(wid: wid)
         default:
             break
         }
@@ -1817,6 +1876,11 @@ final class PiPController: @unchecked Sendable {
     func handleJump(wid: Int) {
         guard let o = owner, let win = trackedByWid[wid] else { return }
         _ = o.jumpToWindow(pid: win.pid, wid: win.wid, appHint: win.appName)
+    }
+
+    func handleSendToVirtual(wid: Int) {
+        guard let o = owner, let win = trackedByWid[wid] else { return }
+        _ = o.sendWindowBackToVirtualDisplay(pid: win.pid, wid: win.wid, appHint: win.appName)
     }
 
     // -------------------------------------------------------- IPC Commands --
@@ -1937,6 +2001,20 @@ final class PiPController: @unchecked Sendable {
             if let pid = (obj["pid"] as? NSNumber)?.intValue, pid > 0 {
                 markWindowReleased(pid: pid)
             }
+        case "bring_to_main":
+            let reqWid = (obj["wid"] as? NSNumber)?.intValue ?? 0
+            let target = (reqWid > 0 ? trackedByWid[reqWid] : nil) ?? selectedWindow()
+            if let win = target, let o = owner {
+                return o.jumpToWindow(pid: win.pid, wid: win.wid, appHint: win.appName)
+            }
+            return ["ok": false, "error": "no tracked window to bring to main screen"]
+        case "send_to_virtual":
+            let reqWid = (obj["wid"] as? NSNumber)?.intValue ?? 0
+            let target = (reqWid > 0 ? trackedByWid[reqWid] : nil) ?? selectedWindow()
+            if let win = target, let o = owner {
+                return o.sendWindowBackToVirtualDisplay(pid: win.pid, wid: win.wid, appHint: win.appName)
+            }
+            return ["ok": false, "error": "no tracked window to send to virtual display"]
         default:
             return ["ok": false, "error": "unknown pip action: \(action)"]
         }

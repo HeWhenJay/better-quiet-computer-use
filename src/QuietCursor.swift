@@ -69,6 +69,58 @@ func clearAbortSentinel(_ path: String = defaultAbortFilePath()) {
     unlink(path)
 }
 
+func pauseMarkerPathForPid(_ pid: Int) -> String {
+    return "/tmp/quiet-win-pause-\(getuid())-\(pid)"
+}
+
+func markVirtualConfinementPaused(pid: Int, reason: String) {
+    guard pid > 0 else { return }
+    let path = pauseMarkerPathForPid(pid)
+    let payload: [String: Any] = [
+        "pid": pid,
+        "reason": reason,
+        "ts": Int(Date().timeIntervalSince1970),
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload) {
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        chmod(path, 0o600)
+    }
+}
+
+func clearVirtualConfinementPaused(pid: Int) {
+    guard pid > 0 else { return }
+    unlink(pauseMarkerPathForPid(pid))
+}
+
+func mainVisibleQuartzBounds() -> CGRect {
+    let full = CGDisplayBounds(CGMainDisplayID())
+    if let mainScr = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main {
+        let vf = mainScr.visibleFrame
+        let h = mainScr.frame.height
+        let qY = h - (vf.origin.y + vf.height)
+        if vf.width >= 300 && vf.height >= 200 {
+            return CGRect(x: vf.origin.x, y: qY, width: vf.width, height: vf.height)
+        }
+    }
+    return CGRect(x: full.origin.x, y: full.origin.y + 32, width: full.width, height: max(200, full.height - 96))
+}
+
+func activeVirtualDisplayQuartzBounds() -> CGRect? {
+    for scr in NSScreen.screens {
+        let name = scr.localizedName.lowercased()
+        if name.contains("virtual") || name.contains("quiet") {
+            let num = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+            if num != 0 {
+                return CGDisplayBounds(num)
+            }
+            let pH = primaryScreenHeight()
+            let f = scr.frame
+            return CGRect(x: f.origin.x, y: pH - (f.origin.y + f.height), width: f.width, height: f.height)
+        }
+    }
+    return nil
+}
+
 func colorFromHex(_ hex: String, alpha: CGFloat = 1.0) -> NSColor {
     var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.hasPrefix("#") { s.removeFirst() }
@@ -1188,34 +1240,41 @@ final class OverlayController: NSObject {
             return ["ok": false, "error": "no active target window to jump to"]
         }
 
-        // Check if target wid resides on an off-screen virtual display
+        let visMain = mainVisibleQuartzBounds()
+        let vDispRect = activeVirtualDisplayQuartzBounds()
+
+        // Inspect current window bounds & whether it currently resides on a virtual display or off-screen
         var targetCgBounds: CGRect?
+        var wasOnVirtualDisplay = false
         if wid > 0,
            let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
            let hit = list.first(where: { ($0[kCGWindowNumber as String] as? Int ?? 0) == wid }),
            let b = hit[kCGWindowBounds as String] as? [String: Double] {
             targetCgBounds = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
             let center = CGPoint(x: targetCgBounds!.midX, y: targetCgBounds!.midY)
-            // Check whether center falls inside a virtual display
-            let pH = primaryScreenHeight()
-            let cocoaCenter = CGPoint(x: center.x, y: pH - center.y)
-            if let scr = NSScreen.screens.first(where: { $0.frame.contains(cocoaCenter) }) {
-                let sName = scr.localizedName.lowercased()
-                if sName.contains("virtual") || sName.contains("quiet") {
-                    showStatusCapsule(text: "目标在静默虚拟屏 · 用 quiet_release_app 移回", aborted: false, holdSeconds: 3.0)
-                    return ["ok": true, "jumped": false, "virtualDisplay": true, "pid": pid, "wid": wid]
-                }
+            if isQuartzPointOnVirtualDisplay(center) || (vDispRect?.contains(center) == true) {
+                wasOnVirtualDisplay = true
             }
+        }
+        if !wasOnVirtualDisplay, let tracked = pip.windowById(wid), tracked.isVirtualDisplay {
+            wasOnVirtualDisplay = true
+        }
+
+        // Pause any running `quietwin watchdisp` guard BEFORE moving windows so it never pulls them back!
+        if wasOnVirtualDisplay {
+            markVirtualConfinementPaused(pid: pid, reason: "user jumped from PiP/capsule")
         }
 
         if runningApp.isHidden {
             runningApp.unhide()
         }
 
-        // Raise the exact target window via AXUIElement when multiple windows exist
+        // Raise the exact target window via AXUIElement and pull it cleanly onto the main screen if off-screen/virtual
         var raisedExactWindow = false
+        var movedToMainCount = 0
         if AXIsProcessTrusted() {
             let appEl = AXUIElementCreateApplication(pid_t(pid))
+            _ = AXUIElementSetAttributeValue(appEl, "AXHidden" as CFString, kCFBooleanFalse)
             var winsOut: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsOut) == .success,
                let wins = winsOut as? [AXUIElement], !wins.isEmpty {
@@ -1253,6 +1312,62 @@ final class OverlayController: NSObject {
                     }
                 }
                 let targetWin = chosen ?? wins.first!
+
+                // Helper to move an AXWindow onto the physical main screen visible area if needed
+                let margin: CGFloat = 28
+                let maxW = max(320, visMain.width - margin * 2)
+                let maxH = max(240, visMain.height - margin * 2)
+
+                func ensureWindowVisibleOnMain(_ w: AXUIElement, cascadeIndex: Int) {
+                    var pt = CGPoint.zero
+                    var sz = CGSize.zero
+                    var ptOut: CFTypeRef?
+                    var szOut: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &ptOut) == .success,
+                          AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &szOut) == .success,
+                          AXValueGetValue(ptOut as! AXValue, .cgPoint, &pt),
+                          AXValueGetValue(szOut as! AXValue, .cgSize, &sz) else { return }
+                    if sz.width < 120 || sz.height < 80 { return }
+                    let r = CGRect(origin: pt, size: sz)
+                    let center = CGPoint(x: r.midX, y: r.midY)
+                    let onVirtual = isQuartzPointOnVirtualDisplay(center) || (vDispRect?.contains(center) == true)
+                    let offMain = !visMain.intersects(r)
+                    guard onVirtual || offMain else { return }
+
+                    if onVirtual {
+                        wasOnVirtualDisplay = true
+                        markVirtualConfinementPaused(pid: pid, reason: "user jumped to virtual window")
+                    }
+
+                    var targetSz = sz
+                    if targetSz.width > maxW || targetSz.height > maxH {
+                        targetSz = CGSize(width: min(targetSz.width, maxW), height: min(targetSz.height, maxH))
+                        if let axSz = AXValueCreate(.cgSize, &targetSz) {
+                            _ = AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, axSz)
+                        }
+                    }
+                    let offset = CGFloat(cascadeIndex % 5) * 26
+                    let cx = visMain.minX + max(margin, (visMain.width - targetSz.width) * 0.5) + offset
+                    let cy = visMain.minY + max(margin * 0.6, (visMain.height - targetSz.height) * 0.45) + offset
+                    var targetPt = CGPoint(
+                        x: min(visMain.maxX - targetSz.width - 12, max(visMain.minX + 12, cx)),
+                        y: min(visMain.maxY - targetSz.height - 12, max(visMain.minY + 12, cy))
+                    )
+                    if let axPt = AXValueCreate(.cgPoint, &targetPt) {
+                        _ = AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, axPt)
+                        movedToMainCount += 1
+                    }
+                }
+
+                // Always pull targetWin first at center, then any sibling virtual-display windows with neat cascade
+                ensureWindowVisibleOnMain(targetWin, cascadeIndex: 0)
+                var siblingIdx = 1
+                for w in wins {
+                    if CFEqual(w, targetWin) { continue }
+                    ensureWindowVisibleOnMain(w, cascadeIndex: siblingIdx)
+                    siblingIdx += 1
+                }
+
                 // Unminimize if minimized
                 var minOut: CFTypeRef?
                 if AXUIElementCopyAttributeValue(targetWin, kAXMinimizedAttribute as CFString, &minOut) == .success,
@@ -1266,7 +1381,7 @@ final class OverlayController: NSObject {
             }
         }
 
-        // Bring target application to front (user explicitly clicked jump on status capsule).
+        // Bring target application to front (user explicitly clicked jump on status capsule or PiP).
         // On macOS 14/15 cooperative activation, AXFrontmost works reliably even from a non-activating accessory panel.
         var frontSet = false
         if AXIsProcessTrusted() {
@@ -1282,18 +1397,96 @@ final class OverlayController: NSObject {
         } else {
             activated = runningApp.activate(options: [.activateIgnoringOtherApps]) || frontSet
         }
+
+        if wasOnVirtualDisplay || movedToMainCount > 0 {
+            pip.markWindowRecalledFromVirtual(pid: pid)
+        }
+
         let appTitle = runningApp.localizedName ?? (appHint.isEmpty ? "目标应用" : appHint)
-        showStatusCapsule(text: "已跳转 · \(appTitle)", aborted: isAbortSentinelActive(abortFilePath), holdSeconds: 2.2)
-        logErr("user clicked jump -> jumped to pid=\(pid) wid=\(wid) (\(appTitle)) activated=\(activated) frontSet=\(frontSet) raisedExact=\(raisedExactWindow)")
+        let msg = (wasOnVirtualDisplay || movedToMainCount > 0)
+            ? "已从虚拟屏移回主屏 · \(appTitle)"
+            : "已跳转 · \(appTitle)"
+        showStatusCapsule(text: msg, aborted: isAbortSentinelActive(abortFilePath), holdSeconds: 2.6)
+        logErr("user clicked jump -> jumped to pid=\(pid) wid=\(wid) (\(appTitle)) movedToMain=\(movedToMainCount) wasVirtual=\(wasOnVirtualDisplay) activated=\(activated) frontSet=\(frontSet) raisedExact=\(raisedExactWindow)")
         return [
             "ok": true,
             "jumped": true,
+            "movedFromVirtual": wasOnVirtualDisplay || movedToMainCount > 0,
+            "movedToMainCount": movedToMainCount,
             "pid": pid,
             "wid": wid,
             "app": appTitle,
             "activated": activated,
             "frontSet": frontSet,
             "raisedExactWindow": raisedExactWindow,
+        ]
+    }
+
+    /// 用户在主屏查看完毕后，一键将目标窗口重新送回静默虚拟屏并恢复后台守护。
+    @discardableResult
+    func sendWindowBackToVirtualDisplay(pid rawPid: Int, wid: Int, appHint: String) -> [String: Any] {
+        var pid = rawPid
+        if pid <= 0 && !appHint.isEmpty {
+            if let matched = NSWorkspace.shared.runningApplications.first(where: {
+                $0.localizedName?.caseInsensitiveCompare(appHint) == .orderedSame
+            }) {
+                pid = Int(matched.processIdentifier)
+            }
+        }
+        guard pid > 0 else {
+            return ["ok": false, "error": "no target pid to send back to virtual display"]
+        }
+        guard let vRect = activeVirtualDisplayQuartzBounds() else {
+            showStatusCapsule(text: "当前未开启虚拟显示器", aborted: false, holdSeconds: 2.4)
+            return ["ok": false, "error": "no active virtual display"]
+        }
+
+        // Clear pause marker first so running watchdisp resumes confinement immediately
+        clearVirtualConfinementPaused(pid: pid)
+
+        var movedCount = 0
+        if AXIsProcessTrusted() {
+            let appEl = AXUIElementCreateApplication(pid_t(pid))
+            var winsOut: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsOut) == .success,
+               let wins = winsOut as? [AXUIElement] {
+                let pad: CGFloat = 24
+                let maxW = max(200, vRect.width - pad * 2)
+                let maxH = max(200, vRect.height - pad * 2)
+                var targetPt = CGPoint(x: vRect.minX + pad, y: vRect.minY + pad)
+                for w in wins {
+                    var sz = CGSize.zero
+                    var szOut: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &szOut) == .success,
+                       AXValueGetValue(szOut as! AXValue, .cgSize, &sz) {
+                        if sz.width < 120 || sz.height < 80 { continue }
+                        if sz.width > maxW || sz.height > maxH {
+                            var ns = CGSize(width: min(sz.width, maxW), height: min(sz.height, maxH))
+                            if let axSz = AXValueCreate(.cgSize, &ns) {
+                                _ = AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, axSz)
+                            }
+                        }
+                    }
+                    if let axPt = AXValueCreate(.cgPoint, &targetPt) {
+                        if AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, axPt) == .success {
+                            movedCount += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        pip.markWindowOnVirtualDisplay(pid: pid)
+        let appTitle = NSRunningApplication(processIdentifier: pid_t(pid))?.localizedName ?? (appHint.isEmpty ? "目标应用" : appHint)
+        showStatusCapsule(text: "已送回虚拟屏 · \(appTitle)", aborted: isAbortSentinelActive(abortFilePath), holdSeconds: 2.2)
+        logErr("sent pid=\(pid) wid=\(wid) (\(appTitle)) back to virtual display moved=\(movedCount)")
+        return [
+            "ok": true,
+            "sentToVirtual": true,
+            "pid": pid,
+            "wid": wid,
+            "movedCount": movedCount,
+            "app": appTitle,
         ]
     }
 

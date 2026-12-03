@@ -25,7 +25,7 @@ description: Zero-intrusion silent macOS Computer Use and virtual-display GUI/br
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静默截取单个后台/虚拟屏窗口（`screencapture -x -o -l <wid>`）。支持 `ocr: true` 返回纯文本，或 `ocr_boxes: true` 返回带屏幕坐标的 OCR 框。
 - `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, layer_mode?, idle_timeout?)`：控制原生专属 AI 视觉光标与顶部状态胶囊（`quiet-cursor`），默认 `layer_mode: "window"`（目标窗口夹层渲染 + 被遮挡自动隐藏，绝不浮在用户当前工作窗上；可选 `"visible_only"` / `"always_top"`），点击顶部状态胶囊主体（`↗`）可一键跳转到当前正在操作的窗口，点击胶囊 `画中画` 按钮可一键开关多窗画中画，右侧按钮及双击 `ESC` 支持急停。
 - `control(action?, reason?, target?)`：查看安全控制状态、触发/恢复跨进程急停（`abort`/`resume`）、管理敏感应用保护白/黑名单（`allow_app`/`block_app`）。
-- `pip(action?, mode?, layout?, size?, corner?, wid?, fps?, idle_timeout?, pinned?, auto_follow?)`：控制 Codex 风格多窗口实时画中画预览（基于原生 `ScreenCaptureKit` 零焦点抓取），支持 `focus`（聚焦单窗 + 底部多窗切换条）与 `grid`（2 列同屏多窗实况画廊）一键切换，自动汇聚 `quiet-mac`、`quiet-browser` 与 `quiet-display` 正在操控的所有后台及虚拟屏界面，并在缩略画面中实时叠加迷你 AI 光标与高亮框（默认 `mode: "auto"`，可通过 `QUIET_PIP=auto|always|manual|off` 配置）。
+- `pip(action?, mode?, layout?, size?, corner?, wid?, fps?, idle_timeout?, pinned?, auto_follow?)`：控制 Codex 风格多窗口实时画中画预览（基于原生 `ScreenCaptureKit` 零焦点抓取），支持 `focus`（聚焦单窗 + 底部多窗切换条）与 `grid`（2 列同屏多窗实况画廊）一键切换，自动汇聚 `quiet-mac`、`quiet-browser` 与 `quiet-display` 正在操控的所有后台及虚拟屏界面，并在缩略画面中实时叠加迷你 AI 光标与高亮框；点击画中画 `拉回主屏 ↗` / 状态胶囊或在 Dock 点击虚拟屏应用时均会自动将窗口搬回主屏居中查看（并暂停虚拟屏强拽），支持 `bring_to_main` / `send_to_virtual` 动作一键往返（默认 `mode: "auto"`，可通过 `QUIET_PIP=auto|always|manual|off` 配置）。
 
 ### 2. `quiet-display`（右下对角防误入虚拟显示器 + 任意 App 静默沙盒）
 通过 `CGVirtualDisplay` 创建一块物理屏幕不显示的 1920x1080 虚拟屏，并自动放置在所有物理屏幕**右下对角偏移 `(maxRightX + 120, maxBottomY + 120)`**（与物理屏无共享边，用户甩鼠标绝不会滑进虚拟屏！）：

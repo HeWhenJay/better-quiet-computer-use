@@ -32,6 +32,13 @@ const CURSOR_SOCKET =
 const ABORT_FILE =
   process.env.QUIET_ABORT_FILE ||
   `/tmp/quiet-computer-use-abort-${typeof process.getuid === "function" ? process.getuid() : 0}`;
+const UID_NUM = typeof process.getuid === "function" ? process.getuid() : 0;
+const pauseMarkerPath = (pid) => `/tmp/quiet-win-pause-${UID_NUM}-${pid}`;
+const isPausedOnMain = (pid) => Boolean(pid && existsSync(pauseMarkerPath(pid)));
+const clearPausedOnMain = (pid) => {
+  if (!pid) return;
+  try { rmSync(pauseMarkerPath(pid), { force: true }); } catch {}
+};
 const PIP_ENABLED = !["0", "false", "off", "no"].includes(
   String(process.env.QUIET_PIP || "auto").trim().toLowerCase(),
 );
@@ -274,7 +281,7 @@ function spawnGuard(pid, disp) {
       String(disp.originY),
       String(disp.width),
       String(disp.height),
-      "0.5",
+      "0.3",
     ],
     { stdio: "ignore", detached: true }
   );
@@ -346,11 +353,13 @@ async function chromePort(profile) {
 /**
  * 同步更新所有受控进程（Chrome + 其他隔离 App）的守护进程坐标（例如虚拟屏刚迁移到对角安全区之后）。
  */
-async function refreshGuardForPid(pid, oldGuardPid, disp) {
+async function refreshGuardForPid(pid, oldGuardPid, disp, respectUserMainView = false) {
   if (oldGuardPid && pidAlive(oldGuardPid)) {
     try { process.kill(oldGuardPid, "SIGTERM"); } catch {}
   }
-  await confineToDisplay(pid, disp);
+  if (!(respectUserMainView && isPausedOnMain(pid))) {
+    await confineToDisplay(pid, disp);
+  }
   return spawnGuard(pid, disp);
 }
 
@@ -365,6 +374,7 @@ export async function quietStart(opts = {}) {
   const disp = await ensureVirtualDisplay(Math.max(1920, (vw || 1280) + 80), Math.max(1080, (vh || 860) + 80));
 
   let pid = await chromePidByProfile(profile);
+  const freshlyLaunched = !pid;
   const beforeFront = await getFrontmost();
 
   if (!pid) {
@@ -394,13 +404,15 @@ export async function quietStart(opts = {}) {
   }
 
   const port = await chromePort(profile);
-  // 若虚拟屏坐标发生了变化或原先守护已死，重启守护以锁定新坐标
+  // 若虚拟屏坐标发生了变化或原先守护已死，重启守护以锁定新坐标；
+  // 若用户已主动将现有 Chrome 召回主屏查看（pauseMarker 存在且非首次新启动），则绝不强行拽回虚拟屏！
   const coordsChanged =
     !prev || prev.originX !== disp.originX || prev.originY !== disp.originY;
+  const userViewing = !freshlyLaunched && isPausedOnMain(pid);
   let guardPid = prev?.guardPid;
   if (coordsChanged || !pidAlive(guardPid)) {
-    guardPid = await refreshGuardForPid(pid, guardPid, disp);
-  } else {
+    guardPid = await refreshGuardForPid(pid, guardPid, disp, userViewing);
+  } else if (!userViewing) {
     await confineToDisplay(pid, disp);
   }
 
@@ -430,8 +442,8 @@ export async function quietStart(opts = {}) {
     pid,
     app: "Google Chrome",
     title: "静默浏览器",
-    label: "虚拟屏浏览器已就绪",
-    virtualDisplay: true,
+    label: userViewing ? "主屏查看中" : "虚拟屏浏览器已就绪",
+    virtualDisplay: !userViewing,
     browser: true,
     source: "display",
   }).catch(() => {});
@@ -480,7 +492,7 @@ export async function quietStatus() {
     activeScreen = refreshed.find((s) => s.displayID === activeScreen.displayID) || activeScreen;
     if (chromeAlive && st) {
       const disp = { originX: activeScreen.x, originY: activeScreen.y, width: activeScreen.w, height: activeScreen.h };
-      st.guardPid = await refreshGuardForPid(chromePid, st.guardPid, disp);
+      st.guardPid = await refreshGuardForPid(chromePid, st.guardPid, disp, true);
       st.originX = activeScreen.x;
       st.originY = activeScreen.y;
       st.diagonalSafe = isDiagonalSafe(activeScreen, safe);
@@ -502,7 +514,12 @@ export async function quietStatus() {
   for (const [k, info] of Object.entries(confinedApps)) {
     const p = Number(k);
     if (pidAlive(p)) {
-      liveConfined.push({ pid: p, ...info, guardAlive: pidAlive(info.guardPid) });
+      liveConfined.push({
+        pid: p,
+        ...info,
+        guardAlive: pidAlive(info.guardPid),
+        userViewingOnMain: isPausedOnMain(p),
+      });
     }
   }
 
@@ -511,6 +528,7 @@ export async function quietStatus() {
     running: chromeAlive && vdispAlive,
     chromeAlive,
     chromePid: chromePid || null,
+    chromeUserViewingOnMain: isPausedOnMain(chromePid),
     cdpPort: st?.port || null,
     vdispAlive,
     vdisplayPid: vdispPid || null,
@@ -539,14 +557,16 @@ export async function quietStatus() {
 export async function quietStop() {
   const st = readJson(STATE);
   const confinedApps = readJson(APPS_STATE, {});
-  for (const info of Object.values(confinedApps)) {
+  for (const [k, info] of Object.entries(confinedApps)) {
     if (info?.guardPid && pidAlive(info.guardPid)) {
       try { process.kill(info.guardPid, "SIGTERM"); } catch {}
     }
+    clearPausedOnMain(Number(k));
   }
   try { rmSync(APPS_STATE, { force: true }); } catch {}
 
   if (st) {
+    if (st.chromePid) clearPausedOnMain(st.chromePid);
     if (st.guardPid) { try { process.kill(st.guardPid, "SIGTERM"); } catch {} }
     if (st.chromePid) {
       try { process.kill(st.chromePid, "SIGTERM"); } catch {}
