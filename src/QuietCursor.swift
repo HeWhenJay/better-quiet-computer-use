@@ -770,13 +770,18 @@ final class StatusCapsuleView: NSView {
     var accent: NSColor = NSColor(calibratedRed: 0.20, green: 0.61, blue: 1.0, alpha: 1.0)
     var aborted: Bool = false
     var hasJumpTarget: Bool = false
+    var pipVisible: Bool = false
+    var pipCount: Int = 0
+    var pipEnabled: Bool = true
     var pulsePhase: CGFloat = 0.0
     var onButtonTap: (() -> Void)?
     var onJumpTap: (() -> Void)?
+    var onPiPTap: (() -> Void)?
 
     private var buttonRect: CGRect = .zero
+    private var pipButtonRect: CGRect = .zero
     private var jumpRect: CGRect = .zero
-    private var hoverZone: Int = 0 // 0=none, 1=jump, 2=stop/resume
+    private var hoverZone: Int = 0 // 0=none, 1=jump, 2=stop/resume, 3=pip toggle
     var isHovered: Bool { hoverZone != 0 }
     private var tracking: NSTrackingArea?
 
@@ -809,6 +814,8 @@ final class StatusCapsuleView: NSView {
         let next: Int
         if buttonRect.insetBy(dx: -3, dy: -3).contains(pt) {
             next = 2
+        } else if pipEnabled && pipButtonRect.insetBy(dx: -2, dy: -2).contains(pt) {
+            next = 3
         } else if hasJumpTarget && jumpRect.contains(pt) {
             next = 1
         } else {
@@ -845,6 +852,8 @@ final class StatusCapsuleView: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         if buttonRect.insetBy(dx: -4, dy: -4).contains(pt) {
             onButtonTap?()
+        } else if pipEnabled && pipButtonRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            onPiPTap?()
         } else if hasJumpTarget && bounds.contains(pt) {
             onJumpTap?()
         }
@@ -884,8 +893,43 @@ final class StatusCapsuleView: NSView {
         let btnH = b.height - 10
         buttonRect = CGRect(x: b.maxX - btnW - 6, y: b.midY - btnH / 2, width: btnW, height: btnH)
 
+        // Optional PiP toggle button immediately left of Stop button
+        var rightEdgeForJump = buttonRect.minX - 6
+        if pipEnabled {
+            let pipTitle = pipCount > 0 ? "画中画·\(pipCount)" : "画中画"
+            let pipAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+                .foregroundColor: pipVisible ? NSColor.white : NSColor.white.withAlphaComponent(0.90),
+            ]
+            let pipStr = NSAttributedString(string: pipTitle, attributes: pipAttrs)
+            let pipSz = pipStr.size()
+            let pipW = pipSz.width + 14
+            pipButtonRect = CGRect(x: buttonRect.minX - pipW - 5, y: b.midY - btnH / 2, width: pipW, height: btnH)
+            rightEdgeForJump = pipButtonRect.minX - 6
+
+            let pp = CGPath(roundedRect: pipButtonRect, cornerWidth: btnH / 2, cornerHeight: btnH / 2, transform: nil)
+            let pipFill: NSColor
+            if pipVisible {
+                pipFill = accent.withAlphaComponent(hoverZone == 3 ? 0.96 : 0.72)
+            } else {
+                pipFill = NSColor.white.withAlphaComponent(hoverZone == 3 ? 0.24 : 0.12)
+            }
+            ctx.addPath(pp)
+            ctx.setFillColor(pipFill.cgColor)
+            ctx.fillPath()
+            if pipVisible {
+                ctx.addPath(pp)
+                ctx.setStrokeColor(accent.withAlphaComponent(0.95).cgColor)
+                ctx.setLineWidth(1.0)
+                ctx.strokePath()
+            }
+            pipStr.draw(at: CGPoint(x: pipButtonRect.midX - pipSz.width / 2, y: pipButtonRect.midY - pipSz.height / 2 + 0.5))
+        } else {
+            pipButtonRect = .zero
+        }
+
         // Clickable jump zone on left/middle
-        jumpRect = CGRect(x: b.minX + 3, y: b.minY + 3, width: max(20, buttonRect.minX - b.minX - 9), height: b.height - 6)
+        jumpRect = CGRect(x: b.minX + 3, y: b.minY + 3, width: max(20, rightEdgeForJump - b.minX - 3), height: b.height - 6)
         if hasJumpTarget && hoverZone == 1 {
             let hoverPath = CGPath(roundedRect: jumpRect, cornerWidth: jumpRect.height / 2, cornerHeight: jumpRect.height / 2, transform: nil)
             ctx.addPath(hoverPath)
@@ -897,7 +941,7 @@ final class StatusCapsuleView: NSView {
         let dotColor = aborted
             ? NSColor(calibratedRed: 0.98, green: 0.32, blue: 0.38, alpha: 1.0)
             : accent
-        let pulseAlpha: CGFloat = aborted ? 1.0 : (0.55 + 0.45 * sin(pulsePhase))
+        let pulseAlpha: CGFloat = aborted ? 1.0 : (0.48 + 0.52 * (0.5 + 0.5 * sin(pulsePhase)))
         let dotRect = CGRect(x: b.minX + 12, y: b.midY - 4, width: 8, height: 8)
         ctx.setFillColor(dotColor.withAlphaComponent(pulseAlpha).cgColor)
         ctx.fillEllipse(in: dotRect)
@@ -957,6 +1001,7 @@ final class StatusCapsuleView: NSView {
 
 final class OverlayController: NSObject {
     let model = CursorVisualModel()
+    lazy var pip = PiPController(owner: self)
     var panels: [(panel: PassiveOverlayPanel, view: CursorCanvasView)] = []
     var statusPanel: StatusCapsulePanel?
     var statusView: StatusCapsuleView?
@@ -1009,6 +1054,7 @@ final class OverlayController: NSObject {
     func start() {
         rebuildPanels()
         rebuildStatusCapsule()
+        pip.start()
         setupPassiveEscMonitor()
         NotificationCenter.default.addObserver(
             self,
@@ -1019,7 +1065,7 @@ final class OverlayController: NSObject {
 
         setupUnixSocket()
 
-        // 60Hz lightweight animation tick (only redraws when model.isVisible or statusShown)
+        // 60Hz lightweight animation tick (only redraws when model.isVisible, statusShown, or pip.isVisible)
         renderTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.tickFrame()
         }
@@ -1035,6 +1081,17 @@ final class OverlayController: NSObject {
     @objc func screensChanged() {
         rebuildPanels()
         rebuildStatusCapsule()
+        pip.rebuildPanel()
+    }
+
+    func syncCapsulePiPState() {
+        guard let view = statusView else { return }
+        view.pipVisible = pip.isVisible
+        view.pipCount = pip.trackedCount()
+        view.pipEnabled = (pip.config.mode != "off")
+        if statusShown {
+            view.needsDisplay = true
+        }
     }
 
     func rebuildStatusCapsule() {
@@ -1047,7 +1104,7 @@ final class OverlayController: NSObject {
         let mainFrame = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.visibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let w: CGFloat = 376
+        let w: CGFloat = 452
         let h: CGFloat = 34
         let x = mainFrame.midX - w / 2
         let y = mainFrame.maxY - h - 10
@@ -1064,9 +1121,13 @@ final class OverlayController: NSObject {
         view.onJumpTap = { [weak self] in
             _ = self?.jumpToActiveTargetWindow()
         }
+        view.onPiPTap = { [weak self] in
+            self?.pip.toggle()
+        }
         panel.contentView = view
         statusPanel = panel
         statusView = view
+        syncCapsulePiPState()
     }
 
     private func setupPassiveEscMonitor() {
@@ -1095,6 +1156,9 @@ final class OverlayController: NSObject {
         view.text = text
         view.aborted = aborted
         view.hasJumpTarget = (lastActivePid > 0 || lastActiveWid > 0 || !lastActiveApp.isEmpty)
+        view.pipVisible = pip.isVisible
+        view.pipCount = pip.trackedCount()
+        view.pipEnabled = (pip.config.mode != "off")
         view.accent = colorFromHex(model.config.accentHex)
         view.needsDisplay = true
         statusExpireTime = CACurrentMediaTime() + holdSeconds
@@ -1104,14 +1168,18 @@ final class OverlayController: NSObject {
         }
     }
 
-    /// 仅在用户主动点击顶部状态胶囊时调用：精确跳转到当前正在操作的目标窗口（多窗口精确聚焦对应 wid）。
+    /// 仅在用户主动点击顶部状态胶囊或画中画跳转按钮时调用：精确跳转到指定窗口（多窗口精确聚焦对应 wid）。
     @discardableResult
     func jumpToActiveTargetWindow() -> [String: Any] {
-        var pid = lastActivePid
-        let wid = lastActiveWid
-        if pid <= 0 && !lastActiveApp.isEmpty {
+        return jumpToWindow(pid: lastActivePid, wid: lastActiveWid, appHint: lastActiveApp)
+    }
+
+    @discardableResult
+    func jumpToWindow(pid rawPid: Int, wid: Int, appHint: String) -> [String: Any] {
+        var pid = rawPid
+        if pid <= 0 && !appHint.isEmpty {
             if let matched = NSWorkspace.shared.runningApplications.first(where: {
-                $0.localizedName?.caseInsensitiveCompare(lastActiveApp) == .orderedSame
+                $0.localizedName?.caseInsensitiveCompare(appHint) == .orderedSame
             }) {
                 pid = Int(matched.processIdentifier)
             }
@@ -1214,9 +1282,9 @@ final class OverlayController: NSObject {
         } else {
             activated = runningApp.activate(options: [.activateIgnoringOtherApps]) || frontSet
         }
-        let appTitle = runningApp.localizedName ?? (lastActiveApp.isEmpty ? "目标应用" : lastActiveApp)
+        let appTitle = runningApp.localizedName ?? (appHint.isEmpty ? "目标应用" : appHint)
         showStatusCapsule(text: "已跳转 · \(appTitle)", aborted: isAbortSentinelActive(abortFilePath), holdSeconds: 2.2)
-        logErr("user clicked capsule -> jumped to pid=\(pid) wid=\(wid) (\(appTitle)) activated=\(activated) frontSet=\(frontSet) raisedExact=\(raisedExactWindow)")
+        logErr("user clicked jump -> jumped to pid=\(pid) wid=\(wid) (\(appTitle)) activated=\(activated) frontSet=\(frontSet) raisedExact=\(raisedExactWindow)")
         return [
             "ok": true,
             "jumped": true,
@@ -1240,12 +1308,14 @@ final class OverlayController: NSObject {
         model.hideNow()
         hidePanelsIfNeeded()
         showStatusCapsule(text: "已急停 · \(reason)", aborted: true, holdSeconds: 5.0)
+        pip.view?.needsDisplay = true
         logErr("EMERGENCY STOP triggered (\(source)): \(reason)")
     }
 
     func resumeOperations() {
         clearAbortSentinel(abortFilePath)
         showStatusCapsule(text: "已恢复后台操控", aborted: false, holdSeconds: 1.8)
+        pip.view?.needsDisplay = true
         logErr("Emergency stop cleared; operations resumed")
     }
 
@@ -1326,7 +1396,7 @@ final class OverlayController: NSObject {
 
         if statusShown {
             if let view = statusView, view.isHovered {
-                // Keep capsule alive while user hovers to click Jump or Stop
+                // Keep capsule alive while user hovers to click Jump, PiP, or Stop
                 statusExpireTime = max(statusExpireTime, now + 1.2)
                 view.pulsePhase = CGFloat(now * 4.5)
                 view.needsDisplay = true
@@ -1337,6 +1407,8 @@ final class OverlayController: NSObject {
                 view.needsDisplay = true
             }
         }
+
+        pip.tickAnimation(now: now)
     }
 
     func checkWatchdog() {
@@ -1350,7 +1422,7 @@ final class OverlayController: NSObject {
         }
         if idleExitSeconds > 0 {
             let elapsed = CACurrentMediaTime() - lastCommandTime
-            if elapsed > idleExitSeconds && !model.isVisible {
+            if elapsed > idleExitSeconds && !model.isVisible && !(pip.isVisible && pip.config.pinned) {
                 logErr("idle timeout (\(Int(idleExitSeconds))s) reached; shutting down cleanly")
                 shutdown()
             }
@@ -1370,6 +1442,7 @@ final class OverlayController: NSObject {
             listenFD = -1
         }
         unlink(socketPath)
+        pip.shutdown()
         hideStatusCapsuleIfNeeded()
         statusPanel?.close()
         statusPanel = nil
@@ -1517,6 +1590,10 @@ final class OverlayController: NSObject {
                 "enabled": model.config.enabled,
                 "visible": model.isVisible,
                 "statusVisible": statusShown,
+                "pipVisible": pip.isVisible,
+                "pipMode": pip.config.mode,
+                "pipLayout": pip.effectiveIsGrid() ? "grid" : "focus",
+                "pipWindows": pip.trackedCount(),
                 "aborted": isAbortSentinelActive(abortFilePath),
                 "abortFile": abortFilePath,
                 "color": model.config.accentHex,
@@ -1533,6 +1610,8 @@ final class OverlayController: NSObject {
                 "idleTimeout": model.config.idleTimeout,
                 "screens": panels.count,
             ]
+        case "pip":
+            return pip.handleIPCCommand(obj)
         case "config":
             if let v = obj["enabled"] as? Bool {
                 model.config.enabled = v
@@ -1582,9 +1661,32 @@ final class OverlayController: NSObject {
                 hideStatusCapsuleIfNeeded()
                 return ["ok": true, "statusVisible": false]
             }
+            if lastActivePid > 0 || lastActiveWid > 0 {
+                pip.recordActivity(
+                    pid: lastActivePid,
+                    wid: lastActiveWid,
+                    app: lastActiveApp,
+                    title: obj["title"] as? String ?? "",
+                    kind: "status",
+                    label: text,
+                    quartzPoint: nil,
+                    quartzRect: nil,
+                    winRect: nil,
+                    relRect: nil,
+                    virtualDisplayHint: (obj["virtualDisplay"] as? Bool) ?? false,
+                    isBrowser: (obj["browser"] as? Bool) ?? false,
+                    source: obj["source"] as? String ?? "status"
+                )
+            }
             showStatusCapsule(text: text, aborted: state == "aborted", holdSeconds: hold)
-            return ["ok": true, "statusVisible": statusShown]
+            return ["ok": true, "statusVisible": statusShown, "pipVisible": pip.isVisible]
         case "jump":
+            let reqPid = (obj["pid"] as? NSNumber)?.intValue ?? 0
+            let reqWid = (obj["wid"] as? NSNumber)?.intValue ?? 0
+            let reqApp = obj["app"] as? String ?? ""
+            if reqPid > 0 || reqWid > 0 || !reqApp.isEmpty {
+                return jumpToWindow(pid: reqPid, wid: reqWid, appHint: reqApp)
+            }
             return jumpToActiveTargetWindow()
         case "abort":
             let reason = obj["reason"] as? String ?? "手动触发急停"
@@ -1598,7 +1700,8 @@ final class OverlayController: NSObject {
             model.hideNow()
             hidePanelsIfNeeded()
             hideStatusCapsuleIfNeeded()
-            return ["ok": true, "visible": false, "statusVisible": false]
+            pip.hide(markUserDismissed: false)
+            return ["ok": true, "visible": false, "statusVisible": false, "pipVisible": false]
         case "quit":
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 self?.shutdown()
@@ -1620,8 +1723,31 @@ final class OverlayController: NSObject {
                     height: arr[3].doubleValue
                 )
             }
+            var winRect: CGRect?
+            if let arr = obj["winRect"] as? [NSNumber], arr.count == 4 {
+                winRect = CGRect(
+                    x: arr[0].doubleValue,
+                    y: arr[1].doubleValue,
+                    width: arr[2].doubleValue,
+                    height: arr[3].doubleValue
+                )
+            }
+            var relRect: CGRect?
+            if let arr = obj["relRect"] as? [NSNumber], arr.count == 4 {
+                relRect = CGRect(
+                    x: arr[0].doubleValue,
+                    y: arr[1].doubleValue,
+                    width: arr[2].doubleValue,
+                    height: arr[3].doubleValue
+                )
+            }
             let label = obj["label"] as? String ?? ""
             let app = obj["app"] as? String ?? ""
+            let title = obj["title"] as? String ?? ""
+            let source = obj["source"] as? String ?? "mac"
+            let virtualDisplay = (obj["virtualDisplay"] as? Bool) ?? false
+            let isBrowser = (obj["browser"] as? Bool) ?? false
+            let silentCursor = (obj["silentCursor"] as? Bool) ?? false
             let dur = (obj["duration"] as? NSNumber)?.doubleValue
             var targetPid = (obj["pid"] as? NSNumber)?.intValue ?? 0
             let targetWid = (obj["wid"] as? NSNumber)?.intValue ?? 0
@@ -1640,11 +1766,15 @@ final class OverlayController: NSObject {
             if !app.isEmpty { lastActiveApp = app }
 
             let mode = model.config.layerMode
-            var suppressedByOcclusion = false
-            if mode != "always_top" {
+            var suppressedByOcclusion = silentCursor
+            var resolvedWid = targetWid
+            if !silentCursor && mode != "always_top" {
                 if targetWid > 0 || targetPid > 0 {
                     let vis = inspectTargetVisibility(targetPid: targetPid, targetWid: targetWid, quartzPoint: qPt, quartzRect: qRect)
-                    if vis.resolvedWid > 0 { lastActiveWid = vis.resolvedWid }
+                    if vis.resolvedWid > 0 {
+                        lastActiveWid = vis.resolvedWid
+                        resolvedWid = vis.resolvedWid
+                    }
                     let shouldSuppress = !vis.foundOnScreen
                         || vis.fullyOccluded
                         || (mode == "visible_only" && vis.centerOccluded)
@@ -1662,7 +1792,27 @@ final class OverlayController: NSObject {
                 }
             }
 
-            // Update compact status capsule AFTER resolving lastActivePid/lastActiveWid so click-to-jump is immediately ready
+            // Always update PiP multi-window tracker (even when target is occluded or on virtual display!)
+            pip.recordActivity(
+                pid: targetPid,
+                wid: resolvedWid,
+                app: app,
+                title: title,
+                kind: kind,
+                label: label,
+                quartzPoint: qPt,
+                quartzRect: qRect,
+                winRect: winRect,
+                relRect: relRect,
+                virtualDisplayHint: virtualDisplay,
+                isBrowser: isBrowser,
+                source: source
+            )
+            if lastActiveWid <= 0, let sel = pip.selectedWindow(), sel.pid == targetPid {
+                lastActiveWid = sel.wid
+            }
+
+            // Update compact status capsule AFTER resolving lastActivePid/lastActiveWid & PiP count
             if model.config.showStatus {
                 let statusLine = [app, label].filter { !$0.isEmpty }.joined(separator: " · ")
                 showStatusCapsule(
@@ -1672,7 +1822,7 @@ final class OverlayController: NSObject {
                 )
             }
 
-            if !suppressedByOcclusion {
+            if !suppressedByOcclusion && !silentCursor {
                 model.handleEvent(kind: kind, quartzPoint: qPt, quartzRect: qRect, label: label, app: app, durationOverride: dur)
                 if model.isVisible {
                     showPanelsIfNeeded()
@@ -1687,6 +1837,8 @@ final class OverlayController: NSObject {
                 "targetWid": currentTargetWid,
                 "enabled": model.config.enabled,
                 "statusVisible": statusShown,
+                "pipVisible": pip.isVisible,
+                "pipWindows": pip.trackedCount(),
             ]
         default:
             return ["ok": false, "error": "unknown cmd: \(cmd)"]
@@ -1750,138 +1902,143 @@ func parseArg(_ name: String) -> String? {
     return nil
 }
 
-// Ignore SIGPIPE globally so abrupt client disconnects never crash the daemon or CLI
-signal(SIGPIPE, SIG_IGN)
+@main
+enum QuietCursorMain {
+    static func main() {
+        // Ignore SIGPIPE globally so abrupt client disconnects never crash the daemon or CLI
+        signal(SIGPIPE, SIG_IGN)
 
-let args = CommandLine.arguments
-let sockPath = parseArg("--socket") ?? defaultSocketPath()
-let abortPath = parseArg("--abort-file") ?? defaultAbortFilePath()
+        let args = CommandLine.arguments
+        let sockPath = parseArg("--socket") ?? defaultSocketPath()
+        let abortPath = parseArg("--abort-file") ?? defaultAbortFilePath()
 
-if args.contains("--abort") {
-    let reason = parseArg("--reason") ?? "CLI 手动急停"
-    writeAbortSentinel(reason: reason, source: "cli", path: abortPath)
-    _ = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"abort\",\"reason\":\"\(reason)\",\"source\":\"cli\"}", timeoutMs: 250)
-    print("aborted: \(abortPath)")
-    exit(0)
-}
-
-if args.contains("--resume") {
-    clearAbortSentinel(abortPath)
-    _ = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"resume\"}", timeoutMs: 250)
-    print("resumed: \(abortPath)")
-    exit(0)
-}
-
-if args.contains("--selftest") {
-    let _ = NSApplication.shared
-    let pH = primaryScreenHeight()
-    print("socket: \(sockPath)")
-    print("primaryHeight: \(Int(pH))")
-    print("screens: \(NSScreen.screens.count)")
-    for (i, s) in NSScreen.screens.enumerated() {
-        let f = s.frame
-        let qOriginY = pH - (f.origin.y + f.height)
-        print("  [\(i)] cocoa=(\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.width))x\(Int(f.height))) quartz=(\(Int(f.origin.x)),\(Int(qOriginY)),\(Int(f.width))x\(Int(f.height)))")
-    }
-    if let pong = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"ping\"}") {
-        print("daemon: running (\(pong))")
-    } else {
-        print("daemon: not running")
-    }
-    exit(0)
-}
-
-if let sendPayload = parseArg("--send") {
-    if let reply = sendSocketCommand(socketPath: sockPath, payload: sendPayload, timeoutMs: 800) {
-        print(reply)
-        exit(0)
-    } else {
-        logErr("could not connect to daemon at \(sockPath)")
-        exit(1)
-    }
-}
-
-let isDemo = args.contains("--demo")
-let replaceExisting = args.contains("--replace")
-let parentPid = pid_t(parseArg("--parent-pid").flatMap(Int.init) ?? 0)
-let idleExit = parseArg("--idle-exit").flatMap(Double.init) ?? 0.0
-let accentColor = parseArg("--color")
-let layerArg = parseArg("--layer") ?? (isDemo ? "always_top" : nil)
-
-if !isDemo {
-    // Check if an instance is already running
-    if let pong = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"ping\"}", timeoutMs: 150), !pong.isEmpty {
-        if replaceExisting {
-            _ = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"quit\"}", timeoutMs: 250)
-            usleep(120_000)
-        } else {
-            logErr("already running at \(sockPath): \(pong)")
+        if args.contains("--abort") {
+            let reason = parseArg("--reason") ?? "CLI 手动急停"
+            writeAbortSentinel(reason: reason, source: "cli", path: abortPath)
+            _ = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"abort\",\"reason\":\"\(reason)\",\"source\":\"cli\"}", timeoutMs: 250)
+            print("aborted: \(abortPath)")
             exit(0)
         }
+
+        if args.contains("--resume") {
+            clearAbortSentinel(abortPath)
+            _ = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"resume\"}", timeoutMs: 250)
+            print("resumed: \(abortPath)")
+            exit(0)
+        }
+
+        if args.contains("--selftest") {
+            let _ = NSApplication.shared
+            let pH = primaryScreenHeight()
+            print("socket: \(sockPath)")
+            print("primaryHeight: \(Int(pH))")
+            print("screens: \(NSScreen.screens.count)")
+            for (i, s) in NSScreen.screens.enumerated() {
+                let f = s.frame
+                let qOriginY = pH - (f.origin.y + f.height)
+                print("  [\(i)] cocoa=(\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.width))x\(Int(f.height))) quartz=(\(Int(f.origin.x)),\(Int(qOriginY)),\(Int(f.width))x\(Int(f.height)))")
+            }
+            if let pong = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"ping\"}") {
+                print("daemon: running (\(pong))")
+            } else {
+                print("daemon: not running")
+            }
+            exit(0)
+        }
+
+        if let sendPayload = parseArg("--send") {
+            if let reply = sendSocketCommand(socketPath: sockPath, payload: sendPayload, timeoutMs: 800) {
+                print(reply)
+                exit(0)
+            } else {
+                logErr("could not connect to daemon at \(sockPath)")
+                exit(1)
+            }
+        }
+
+        let isDemo = args.contains("--demo")
+        let replaceExisting = args.contains("--replace")
+        let parentPid = pid_t(parseArg("--parent-pid").flatMap(Int.init) ?? 0)
+        let idleExit = parseArg("--idle-exit").flatMap(Double.init) ?? 0.0
+        let accentColor = parseArg("--color")
+        let layerArg = parseArg("--layer") ?? (isDemo ? "always_top" : nil)
+
+        if !isDemo {
+            // Check if an instance is already running
+            if let pong = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"ping\"}", timeoutMs: 150), !pong.isEmpty {
+                if replaceExisting {
+                    _ = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"quit\"}", timeoutMs: 250)
+                    usleep(120_000)
+                } else {
+                    logErr("already running at \(sockPath): \(pong)")
+                    exit(0)
+                }
+            }
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+
+        let activeSocket = isDemo ? "/tmp/quiet-cursor-demo-\(getpid()).sock" : sockPath
+        let controller = OverlayController(
+            socketPath: activeSocket,
+            abortFilePath: abortPath,
+            parentPid: parentPid,
+            idleExitSeconds: idleExit,
+            accentHex: accentColor,
+            layerMode: layerArg
+        )
+
+        // Clean signal traps via DispatchSourceSignal
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        sigIntSrc.setEventHandler { controller.shutdown() }
+        sigIntSrc.resume()
+        let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sigTermSrc.setEventHandler { controller.shutdown() }
+        sigTermSrc.resume()
+
+        controller.start()
+
+        if isDemo {
+            let mainBounds = CGDisplayBounds(CGMainDisplayID())
+            let cx = mainBounds.origin.x + mainBounds.width * 0.45
+            let cy = mainBounds.origin.y + mainBounds.height * 0.42
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                _ = controller.processCommandOnMain([
+                    "cmd": "event",
+                    "kind": "move",
+                    "x": cx - 140,
+                    "y": cy - 90,
+                    "label": "定位目标控件",
+                    "app": "Demo",
+                ])
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                _ = controller.processCommandOnMain([
+                    "cmd": "event",
+                    "kind": "press",
+                    "rect": [cx - 60, cy - 20, 120, 40],
+                    "label": "AXPress · 示例按钮",
+                    "app": "Demo",
+                ])
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) {
+                _ = controller.processCommandOnMain([
+                    "cmd": "event",
+                    "kind": "set",
+                    "rect": [cx + 90, cy + 50, 180, 34],
+                    "label": "AXValue · 写入文本",
+                    "app": "Demo",
+                ])
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                controller.shutdown()
+            }
+        }
+
+        app.run()
     }
 }
-
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-
-let activeSocket = isDemo ? "/tmp/quiet-cursor-demo-\(getpid()).sock" : sockPath
-let controller = OverlayController(
-    socketPath: activeSocket,
-    abortFilePath: abortPath,
-    parentPid: parentPid,
-    idleExitSeconds: idleExit,
-    accentHex: accentColor,
-    layerMode: layerArg
-)
-
-// Clean signal traps via DispatchSourceSignal
-signal(SIGINT, SIG_IGN)
-signal(SIGTERM, SIG_IGN)
-let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-sigIntSrc.setEventHandler { controller.shutdown() }
-sigIntSrc.resume()
-let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-sigTermSrc.setEventHandler { controller.shutdown() }
-sigTermSrc.resume()
-
-controller.start()
-
-if isDemo {
-    let mainBounds = CGDisplayBounds(CGMainDisplayID())
-    let cx = mainBounds.origin.x + mainBounds.width * 0.45
-    let cy = mainBounds.origin.y + mainBounds.height * 0.42
-
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-        _ = controller.processCommandOnMain([
-            "cmd": "event",
-            "kind": "move",
-            "x": cx - 140,
-            "y": cy - 90,
-            "label": "定位目标控件",
-            "app": "Demo",
-        ])
-    }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
-        _ = controller.processCommandOnMain([
-            "cmd": "event",
-            "kind": "press",
-            "rect": [cx - 60, cy - 20, 120, 40],
-            "label": "AXPress · 示例按钮",
-            "app": "Demo",
-        ])
-    }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) {
-        _ = controller.processCommandOnMain([
-            "cmd": "event",
-            "kind": "set",
-            "rect": [cx + 90, cy + 50, 180, 34],
-            "label": "AXValue · 写入文本",
-            "app": "Demo",
-        ])
-    }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
-        controller.shutdown()
-    }
-}
-
-app.run()

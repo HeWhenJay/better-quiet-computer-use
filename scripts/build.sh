@@ -20,14 +20,16 @@ swiftc -O \
   "$ROOT_DIR/src/QuietMac.swift" \
   -o "$OUT_DIR/quiet-mac"
 
-echo "[build] Compiling quiet-cursor (Swift -> $OUT_DIR/quiet-cursor)..."
-swiftc -O \
+echo "[build] Compiling quiet-cursor + PiP (Swift -> $OUT_DIR/quiet-cursor)..."
+swiftc -O -parse-as-library \
   -framework Foundation \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
   -framework QuartzCore \
+  -framework ScreenCaptureKit \
   "$ROOT_DIR/src/QuietCursor.swift" \
+  "$ROOT_DIR/src/QuietPiP.swift" \
   -o "$OUT_DIR/quiet-cursor"
 
 echo "[build] Compiling quietwin (Swift -> $OUT_DIR/quietwin)..."
