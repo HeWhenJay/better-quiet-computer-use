@@ -5,7 +5,7 @@
 Zero-intrusion, silent macOS Computer Use and invisible virtual-display GUI / browser automation plugin (with MCP servers) for **Antigravity** and other MCP-compatible AI agents.
 
 > [!IMPORTANT]
-> **Platform Compatibility Notice:** This project has **only been tested on macOS** (verified on macOS 15.3, Apple Silicon `arm64`). It relies directly on macOS-native frameworks (`AXUIElement`, `CGVirtualDisplay`, `CoreGraphics`, `AppKit`, and `Vision`) and has **not** been tested on Windows, Linux, or Intel Macs.
+> **Platform Compatibility Notice:** This project has **only been tested on macOS** (verified on macOS 15.3, Apple Silicon `arm64`). It relies directly on macOS-native frameworks (`AXUIElement`, `CGVirtualDisplay`, `CoreGraphics`, `AppKit`, `ScreenCaptureKit`, and `Vision`) and has **not** been tested on Windows, Linux, or Intel Macs.
 
 ---
 
@@ -21,7 +21,8 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 - **Full 60fps headful Chrome & native GUI isolation**: Confines headful Chrome or any macOS GUI app to the invisible virtual display (`open -g -j` + 0.5s `watchdisp` guard), maintaining `visibilityState = "visible"` and ~60fps rendering with zero pixels on your physical display.
 - **Silent single-window capture & on-device Vision OCR**: Captures background or virtual-display windows by `windowId` (`screencapture -x -o -l <wid>`) without raising them, with optional local Apple Vision OCR (`zh-Hans`, `zh-Hant`, `en-US`).
 - **Dedicated AI Visual Cursor & Trajectory Overlay (`quiet-cursor`)**: Optional zero-intrusion transparent overlay (`NSPanel` `.nonactivatingPanel` + `ignoresMouseEvents = true`) that renders a distinct AI vector pointer with smooth Bezier motion, fading trajectory ribbon, target element highlight box, click ripple, action badge, and idle auto-fade watchdog—letting you visually track AI actions without ever touching your physical mouse or stealing focus.
-- **Floating Status Capsule, Click-to-Jump, Cross-Process Emergency Stop & Sensitive-App Guard**: Non-activating top-center HUD pill shows the live background app & action—click the capsule body (`↗`) to jump straight to the exact window currently being operated, or click Stop / press global passive **double-`ESC`** to immediately halt both `quiet-mac` and `quiet-browser`. Built-in sensitive-app guard protects Keychain Access, Apple Passwords, 1Password, Bitwarden, etc. by default.
+- **Codex-Style Multi-Window Picture-in-Picture (PiP) Live Preview (`QuietPiP`)**: Non-activating floating live monitor powered by native `ScreenCaptureKit` (`SCScreenshotManager`, ~45ms zero-disk frame capture) that tracks every window currently controlled by the Agent across `quiet-mac`, `quiet-browser`, and `quiet-display` (including occluded background windows and invisible virtual-display windows). Supports one-click **Focus** (single large preview + bottom multi-window switcher dock) and **Grid** (2-column live multi-window gallery) layouts, live miniature AI cursor/highlight overlay inside thumbnails, drag positioning, S/M/L sizing, pin, click-to-jump (`↗`), emergency stop, and a synchronized toggle button on the top Status Capsule (`QUIET_PIP=auto|always|manual|off`).
+- **Floating Status Capsule, Click-to-Jump, Cross-Process Emergency Stop & Sensitive-App Guard**: Non-activating top-center HUD pill shows the live background app & action—click the capsule body (`↗`) to jump straight to the exact window currently being operated, click `画中画` to toggle the live PiP preview, or click Stop / press global passive **double-`ESC`** to immediately halt both `quiet-mac` and `quiet-browser`. Built-in sensitive-app guard protects Keychain Access, Apple Passwords, 1Password, Bitwarden, etc. by default.
 - **High-Efficiency Multi-Step Execution (`find` & `batch`)**: Locate controls directly via `find` without dumping large UI trees, and chain up to 50 steps (`find` with `$var` binding -> `press` / `set` / `scroll` / `menu` / `ocr_find` / `assert` / interruptible `wait`) in a single MCP round-trip.
 - **Custom / Electron / WebView Control Compatibility**: Automatically unlocks `AXManualAccessibility` / `AXEnhancedUserInterface` silently for Electron/Chromium/Qt apps, provides Vision OCR bounding-box hit-testing (`ocr_find` + `AXUIElementCopyElementAtPosition`), `AXScrollToVisible`, and smart child/ancestor silent fallbacks—without ever falling back to intrusive `CGEventPost` or focus stealing.
 - **Zero external runtime dependencies**: Native Swift/Objective-C binaries + zero-dependency Node.js (>= 18) MCP servers.
@@ -48,7 +49,8 @@ quiet-computer-use/
 ├── skills/quiet-computer-use/  # Agent skill guide (SKILL.md)
 ├── src/
 │   ├── QuietMac.swift          # Native Accessibility + Vision OCR MCP server
-│   ├── QuietCursor.swift       # Zero-intrusion dedicated AI cursor & trajectory overlay daemon
+│   ├── QuietCursor.swift       # Zero-intrusion dedicated AI cursor, status capsule & IPC daemon
+│   ├── QuietPiP.swift          # Codex-style multi-window Picture-in-Picture (ScreenCaptureKit) module
 │   ├── quietwin.swift          # Fast window/display inspection & confinement CLI
 │   └── vdisplay.m              # Diagonal mouse-safe CGVirtualDisplay daemon
 ├── mcp/
@@ -121,6 +123,7 @@ You can verify permissions anytime via `quiet-mac`'s `info` tool (passing `promp
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)` — Capture a single window silently by `windowId`, optionally returning Apple Vision OCR text or screen-coordinate bounding boxes.
 - `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, layer_mode?, idle_timeout?)` — Inspect, toggle (`on`/`off`), hide, stop, or configure the dedicated AI visual cursor & status capsule overlay. Default `layer_mode: "window"` sandwiches the cursor strictly above the target window (behind your active foreground window) and auto-hides when occluded; set `"always_top"` for topmost demo mode (`QUIET_CURSOR=0` disables desktop overlay; `PI_BROWSER_CURSOR=0` disables in-page browser overlay).
 - `control(action?, reason?, target?)` — Manage cross-process emergency stop (`status` / `abort` / `resume`) and sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`).
+- `pip(action?, mode?, layout?, size?, corner?, wid?, fps?, idle_timeout?, pinned?, auto_follow?)` — Control the Codex-style multi-window Picture-in-Picture live preview (`status` / `show` / `hide` / `toggle` / `grid` / `focus` / `pin` / `unpin` / `select` / `remove` / `clear` / `config`). Tracks all active native, occluded, and virtual-display windows with live `ScreenCaptureKit` frames and miniature AI cursor overlays (`QUIET_PIP=auto|always|manual|off`).
 
 ### `quiet-display`
 - `quiet_status()` / `quiet_check()` — Inspect virtual display diagonal safety, Chrome 60fps rAF health, confined apps, and frontmost app integrity.

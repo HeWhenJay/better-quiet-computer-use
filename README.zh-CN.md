@@ -5,7 +5,7 @@
 专为 **Antigravity** 及其他支持 MCP 的 AI Agent 打造的**零打扰、100% 静默 macOS 桌面操控与虚拟屏浏览器自动化插件**。
 
 > [!IMPORTANT]
-> **平台实测说明**：本项目**仅在 macOS 上实测过**（实测环境：macOS 15.3 / Apple Silicon `arm64`）。底层直接依赖 macOS 原生框架（`AXUIElement`、`CGVirtualDisplay`、`CoreGraphics`、`AppKit`、`Vision`），**未在 Windows、Linux 或 Intel Mac 上测试**，亦不保证非 macOS 环境的兼容性。
+> **平台实测说明**：本项目**仅在 macOS 上实测过**（实测环境：macOS 15.3 / Apple Silicon `arm64`）。底层直接依赖 macOS 原生框架（`AXUIElement`、`CGVirtualDisplay`、`CoreGraphics`、`AppKit`、`ScreenCaptureKit`、`Vision`），**未在 Windows、Linux 或 Intel Mac 上测试**，亦不保证非 macOS 环境的兼容性。
 
 ---
 
@@ -21,7 +21,8 @@
 - **任意原生 GUI 与 60fps 真实 Chrome 后台隔离**：支持用 `open -g -j` 无焦点启动任意 macOS 应用或常驻 headful Chrome，并由 0.5 秒轻量守护进程 `quietwin watchdisp` 锁定在虚拟屏中；保持 `visibilityState = "visible"` 与真实 60fps 渲染，主屏 0 像素打扰。
 - **静音单窗截屏 + 本地 Apple Vision OCR**：通过 `screencapture -x -o -l <wid>` 按窗口 ID 后台静音抓取单窗口（兼容虚拟屏窗口），支持开启 `ocr: true` 直接调用 macOS 本地 Vision 引擎提取中/英文文本，大幅节省视觉 Token。
 - **专属 AI 视觉光标与行动轨迹覆层（`quiet-cursor`）**：内置零打扰原生透明覆层（`.nonactivatingPanel` + `ignoresMouseEvents = true`，100% 鼠标穿透、绝不抢焦点），在后台执行点击/输入/滚动/菜单/截屏时绘制独立 AI 光标、贝塞尔平滑轨迹拖尾、目标控件高亮框、点击波纹与操作标签，空闲后自动淡出且具备父进程退出看门狗，杜绝“幽灵光标”残留。
-- **悬浮状态胶囊、点击直达目标窗、跨进程急停与敏感应用保护**：屏幕顶部非激活玻璃胶囊实时显示当前后台操作的应用与动作——点击胶囊主体（`↗`）可一键精确跳转到当前正在操作的窗口，点击右侧按钮或全局被动**双击 `ESC`** 可通过共享哨兵瞬间阻断 `quiet-mac` 与 `quiet-browser`；默认拦截钥匙串访问、Apple 密码、1Password、Bitwarden 等敏感凭证应用。
+- **Codex 风格多窗口画中画（PiP）实况监视器（`QuietPiP`）**：基于 macOS 原生 `ScreenCaptureKit`（`SCScreenshotManager`，约 45ms 全内存零落盘抓取、零快门声、绝不抢焦点）的非激活悬浮画中画窗口，自动汇总展示 Agent 当前通过 `quiet-mac`、`quiet-browser`、`quiet-display` 正在操控的**全部界面**（涵盖被前台遮挡的后台窗口与虚拟屏窗口）。支持 **聚焦单窗（Focus）+ 底部多窗芯片切换条** 与 **多窗同屏网格（Grid，2 列实况画廊）** 一键切换，在缩略实况画面上实时叠加迷你 AI 光标/元素高亮框/点击波纹，支持自由拖拽、S/M/L 尺寸切换、图钉固定、一键跳转目标窗（`↗`）、急停以及与顶部状态胶囊的 `画中画` 按钮双向联动（环境变量 `QUIET_PIP=auto|always|manual|off`）。
+- **悬浮状态胶囊、点击直达目标窗、跨进程急停与敏感应用保护**：屏幕顶部非激活玻璃胶囊实时显示当前后台操作的应用与动作——点击胶囊主体（`↗`）可一键精确跳转到当前正在操作的窗口，点击 `画中画` 按钮可随时开关多窗实况预览，点击右侧按钮或全局被动**双击 `ESC`** 可通过共享哨兵瞬间阻断 `quiet-mac` 与 `quiet-browser`；默认拦截钥匙串访问、Apple 密码、1Password、Bitwarden 等敏感凭证应用。
 - **多步执行效率大幅优化（`find` + `batch`）**：无需每次导出整棵大树，可直接用 `find` 按关键词/角色秒级定位控件；支持 `batch` 单次往返串联最多 50 步操作（含 `find` 绑定 `$var` 动态引用、`ocr_find`、`assert` 校验与可中断 `wait`），每步前均实时检查急停状态。
 - **自绘 / Electron / WebView 控件静默兼容**：对 Electron / Chromium / Qt 等应用自动静默解锁 `AXManualAccessibility` / `AXEnhancedUserInterface`；提供 Vision OCR 坐标框定位并静默反查底层无障碍节点（`ocr_find` + `AXUIElementCopyElementAtPosition`）、虚拟列表 `AXScrollToVisible` 滚动，以及 `press` / `set` / `scroll` 的智能子/父节点静默回退——全程仍严格遵守零焦点抢占、零 `CGEventPost` 铁律。
 - **零外部第三方依赖**：纯原生 Swift / Objective-C 编译二进制 + 零依赖 Node.js（>= 18）MCP 服务，无需 `npm install`。
@@ -48,7 +49,8 @@ quiet-computer-use/
 ├── skills/quiet-computer-use/  # Agent 技能使用指南 (SKILL.md)
 ├── src/
 │   ├── QuietMac.swift          # 原生无障碍 + Vision OCR MCP 服务源码
-│   ├── QuietCursor.swift       # 零打扰专属 AI 光标与轨迹覆层守护进程源码
+│   ├── QuietCursor.swift       # 零打扰专属 AI 光标、顶部状态胶囊与 IPC 守护进程源码
+│   ├── QuietPiP.swift          # Codex 风格多窗口画中画（ScreenCaptureKit）实时预览模块源码
 │   ├── quietwin.swift          # 毫秒级窗口/屏幕探测与隔离守护 CLI 源码
 │   └── vdisplay.m              # 斜对角防误入 CGVirtualDisplay 守护进程源码
 ├── mcp/
@@ -123,6 +125,7 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静音抓取单窗口，支持返回纯文本 OCR（`ocr: true`）或带屏幕坐标框的 OCR（`ocr_boxes: true`）。
 - `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, layer_mode?, idle_timeout?)`：查看、开关、隐藏、停止或配置专属 AI 光标与顶部状态胶囊；默认 `layer_mode: "window"` 将光标夹层在目标窗口正上方并在被前台窗口遮挡时自动隐藏（绝不浮现在当前工作窗之上），需要录屏演示时可切为 `"always_top"`（环境变量 `QUIET_CURSOR=0` 关闭桌面光标，`PI_BROWSER_CURSOR=0` 关闭浏览器页内光标）。
 - `control(action?, reason?, target?)`：管理跨进程急停（`status` / `abort` / `resume`）与敏感应用保护白/黑名单（`allow_app` / `block_app` / `guard_on` / `guard_off`）。
+- `pip(action?, mode?, layout?, size?, corner?, wid?, fps?, idle_timeout?, pinned?, auto_follow?)`：控制 Codex 风格多窗口实时画中画预览（`status` / `show` / `hide` / `toggle` / `grid` / `focus` / `pin` / `unpin` / `select` / `remove` / `clear` / `config`）；实时追踪并同屏呈现 Agent 正在操控的全部原生后台窗与虚拟屏窗口（支持 `QUIET_PIP=auto|always|manual|off`）。
 
 ### `quiet-display`
 - `quiet_status()` / `quiet_check()`：检查虚拟屏斜对角安全坐标、静默 Chrome 60fps 渲染健康度、受控原生 App 列表及前台应用是否被干扰。
