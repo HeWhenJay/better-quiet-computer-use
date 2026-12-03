@@ -1829,17 +1829,34 @@ func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool, ocrBoxes: 
     return "saved: \(out) (windowId=\(cap.wid), silent, not raised)"
 }
 
-func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool, highlight: Bool, limit: Int) -> (lines: [String], firstRef: String?, summaryLine: String, error: String?) {
-    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return ([], nil, "", err) }
+func normalizeOCRText(_ s: String) -> String {
+    let stripSet = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "·•—–-_…()[]{}「」『』《》【】\"'“”‘’.,:;!?/\\|→←↑↓›»‹«"))
+    return String(s.lowercased().unicodeScalars.filter { !stripSet.contains($0) })
+}
+
+func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool, highlight: Bool, limit: Int) -> (lines: [String], firstRef: String?, summaryLine: String, totalBoxes: Int, sampleTexts: [String], error: String?) {
+    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return ([], nil, "", 0, [], err) }
     let tmpPath = "/tmp/quiet-mac-ocrfind-\(pid)-\(windowIdx).png"
     let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: tmpPath)
-    if let err = cap.error { return ([], nil, "", err) }
+    if let err = cap.error { return ([], nil, "", 0, [], err) }
     defer { try? FileManager.default.removeItem(atPath: tmpPath) }
 
     let allBoxes = visionOCRBoxes(imagePath: tmpPath, windowFrame: cap.frame)
     let qLower = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let matched = qLower.isEmpty ? allBoxes : allBoxes.filter { $0.text.lowercased().contains(qLower) }
+    let qNorm = normalizeOCRText(query)
+    let matched: [OCRBox]
+    if qLower.isEmpty {
+        matched = allBoxes
+    } else {
+        matched = allBoxes.filter { box in
+            if box.text.lowercased().contains(qLower) { return true }
+            if !qNorm.isEmpty && normalizeOCRText(box.text).contains(qNorm) { return true }
+            return false
+        }
+    }
     let capped = Array(matched.prefix(max(1, min(limit, 80))))
+    let sampleTexts = allBoxes.prefix(10).map { oneLine(clamp($0.text, 48)) }
 
     let appEl = axApp(pid)
     let canAX = resolveAX && AXIsProcessTrusted()
@@ -1882,16 +1899,19 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
         CursorBridge.shared.emit(kind: "highlight", rect: r, label: qLower.isEmpty ? "OCR 定位 \(capped.count) 项" : "OCR · \(query)", app: appName(pid), pid: pid, wid: cap.wid)
     }
 
-    let summary = outLines.first ?? "(0 matches)"
-    return (outLines, firstRef, summary, nil)
+    let summary = outLines.first ?? "(0 matches; total_ocr_boxes=\(allBoxes.count))"
+    return (outLines, firstRef, summary, allBoxes.count, sampleTexts, nil)
 }
 
 func toolOCRFind(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool, highlight: Bool, limit: Int) -> String {
     let res = ocrFindMatches(pid, windowIdx: windowIdx, query: query, resolveAX: resolveAX, highlight: highlight, limit: limit)
     if let err = res.error { return err }
-    var out = ["app: \(appName(pid)) (\(pid)) window \(windowIdx) [ocr_matches=\(res.lines.count)]"]
+    var out = ["app: \(appName(pid)) (\(pid)) window \(windowIdx) [ocr_matches=\(res.lines.count), total_ocr_boxes=\(res.totalBoxes)]"]
     if res.lines.isEmpty {
-        out.append("(no matching OCR text found for query='\(query)')")
+        out.append("(no matching OCR text found for query='\(query)' — note: OCR only reads visible in-viewport pixels; if target is scrolled off-screen, in an inactive tab, or an icon-only button, use `find` or `scroll(direction:\"visible\")`)")
+        if !res.sampleTexts.isEmpty {
+            out.append("visible_ocr_sample: " + res.sampleTexts.map { "\"\($0)\"" }.joined(separator: " | "))
+        }
     } else {
         out.append(contentsOf: res.lines)
     }
