@@ -21,7 +21,7 @@
 - **任意原生 GUI 与 60fps 真实 Chrome 后台隔离**：支持用 `open -g -j` 无焦点启动任意 macOS 应用或常驻 headful Chrome，并由 0.5 秒轻量守护进程 `quietwin watchdisp` 锁定在虚拟屏中；保持 `visibilityState = "visible"` 与真实 60fps 渲染，主屏 0 像素打扰。
 - **静音单窗截屏 + 本地 Apple Vision OCR**：通过 `screencapture -x -o -l <wid>` 按窗口 ID 后台静音抓取单窗口（兼容虚拟屏窗口），支持开启 `ocr: true` 直接调用 macOS 本地 Vision 引擎提取中/英文文本，大幅节省视觉 Token。
 - **专属 AI 视觉光标与行动轨迹覆层（`quiet-cursor`）**：内置零打扰原生透明覆层（`.nonactivatingPanel` + `ignoresMouseEvents = true`，100% 鼠标穿透、绝不抢焦点），在后台执行点击/输入/滚动/菜单/截屏时绘制独立 AI 光标、贝塞尔平滑轨迹拖尾、目标控件高亮框、点击波纹与操作标签，空闲后自动淡出且具备父进程退出看门狗，杜绝“幽灵光标”残留。
-- **悬浮状态胶囊、跨进程急停与敏感应用保护**：屏幕顶部非激活玻璃胶囊实时显示当前后台操作的应用与动作，内置一键急停/恢复按钮与全局被动 **双击 `ESC` 急停**（通过共享哨兵文件瞬间阻断 `quiet-mac` 与 `quiet-browser` 后续操作）；默认拦截钥匙串访问、Apple 密码、1Password、Bitwarden 等敏感凭证应用，防止误触。
+- **悬浮状态胶囊、点击直达目标窗、跨进程急停与敏感应用保护**：屏幕顶部非激活玻璃胶囊实时显示当前后台操作的应用与动作——点击胶囊主体（`↗`）可一键精确跳转到当前正在操作的窗口，点击右侧按钮或全局被动**双击 `ESC`** 可通过共享哨兵瞬间阻断 `quiet-mac` 与 `quiet-browser`；默认拦截钥匙串访问、Apple 密码、1Password、Bitwarden 等敏感凭证应用。
 - **多步执行效率大幅优化（`find` + `batch`）**：无需每次导出整棵大树，可直接用 `find` 按关键词/角色秒级定位控件；支持 `batch` 单次往返串联最多 50 步操作（含 `find` 绑定 `$var` 动态引用、`ocr_find`、`assert` 校验与可中断 `wait`），每步前均实时检查急停状态。
 - **自绘 / Electron / WebView 控件静默兼容**：对 Electron / Chromium / Qt 等应用自动静默解锁 `AXManualAccessibility` / `AXEnhancedUserInterface`；提供 Vision OCR 坐标框定位并静默反查底层无障碍节点（`ocr_find` + `AXUIElementCopyElementAtPosition`）、虚拟列表 `AXScrollToVisible` 滚动，以及 `press` / `set` / `scroll` 的智能子/父节点静默回退——全程仍严格遵守零焦点抢占、零 `CGEventPost` 铁律。
 - **零外部第三方依赖**：纯原生 Swift / Objective-C 编译二进制 + 零依赖 Node.js（>= 18）MCP 服务，无需 `npm install`。

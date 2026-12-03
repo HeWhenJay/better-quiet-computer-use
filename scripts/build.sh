@@ -24,6 +24,7 @@ echo "[build] Compiling quiet-cursor (Swift -> $OUT_DIR/quiet-cursor)..."
 swiftc -O \
   -framework Foundation \
   -framework AppKit \
+  -framework ApplicationServices \
   -framework CoreGraphics \
   -framework QuartzCore \
   "$ROOT_DIR/src/QuietCursor.swift" \

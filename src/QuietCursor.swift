@@ -10,6 +10,7 @@
 
 import Foundation
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import QuartzCore
 import Darwin
@@ -768,10 +769,16 @@ final class StatusCapsuleView: NSView {
     var text: String = "AI 静默操控中"
     var accent: NSColor = NSColor(calibratedRed: 0.20, green: 0.61, blue: 1.0, alpha: 1.0)
     var aborted: Bool = false
+    var hasJumpTarget: Bool = false
     var pulsePhase: CGFloat = 0.0
     var onButtonTap: (() -> Void)?
+    var onJumpTap: (() -> Void)?
 
     private var buttonRect: CGRect = .zero
+    private var jumpRect: CGRect = .zero
+    private var hoverZone: Int = 0 // 0=none, 1=jump, 2=stop/resume
+    var isHovered: Bool { hoverZone != 0 }
+    private var tracking: NSTrackingArea?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -781,14 +788,65 @@ final class StatusCapsuleView: NSView {
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(t)
+        tracking = t
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         return true
+    }
+
+    private func updateHover(at pt: CGPoint) {
+        let next: Int
+        if buttonRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            next = 2
+        } else if hasJumpTarget && jumpRect.contains(pt) {
+            next = 1
+        } else {
+            next = 0
+        }
+        if next != hoverZone {
+            hoverZone = next
+            if next != 0 {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            needsDisplay = true
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoverZone != 0 {
+            hoverZone = 0
+            NSCursor.arrow.set()
+            needsDisplay = true
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if buttonRect.insetBy(dx: -4, dy: -4).contains(pt) {
             onButtonTap?()
+        } else if hasJumpTarget && bounds.contains(pt) {
+            onJumpTap?()
         }
     }
 
@@ -801,27 +859,18 @@ final class StatusCapsuleView: NSView {
         ctx.saveGState()
         let bgColor = aborted
             ? NSColor(calibratedRed: 0.36, green: 0.08, blue: 0.11, alpha: 0.92)
-            : NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.88)
+            : NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.90)
         let borderColor = aborted
             ? NSColor(calibratedRed: 0.96, green: 0.26, blue: 0.34, alpha: 0.95)
-            : accent.withAlphaComponent(0.75)
+            : accent.withAlphaComponent(hoverZone == 1 ? 0.98 : 0.78)
 
         ctx.addPath(bgPath)
         ctx.setFillColor(bgColor.cgColor)
         ctx.fillPath()
         ctx.addPath(bgPath)
         ctx.setStrokeColor(borderColor.cgColor)
-        ctx.setLineWidth(1.2)
+        ctx.setLineWidth(hoverZone == 1 ? 1.5 : 1.2)
         ctx.strokePath()
-
-        // Breathing status dot
-        let dotColor = aborted
-            ? NSColor(calibratedRed: 0.98, green: 0.32, blue: 0.38, alpha: 1.0)
-            : accent
-        let pulseAlpha: CGFloat = aborted ? 1.0 : (0.55 + 0.45 * sin(pulsePhase))
-        let dotRect = CGRect(x: b.minX + 12, y: b.midY - 4, width: 8, height: 8)
-        ctx.setFillColor(dotColor.withAlphaComponent(pulseAlpha).cgColor)
-        ctx.fillEllipse(in: dotRect)
 
         // Action button pill on right
         let btnTitle = aborted ? "恢复" : "急停 ESC×2"
@@ -834,18 +883,52 @@ final class StatusCapsuleView: NSView {
         let btnW = btnTextSize.width + 16
         let btnH = b.height - 10
         buttonRect = CGRect(x: b.maxX - btnW - 6, y: b.midY - btnH / 2, width: btnW, height: btnH)
+
+        // Clickable jump zone on left/middle
+        jumpRect = CGRect(x: b.minX + 3, y: b.minY + 3, width: max(20, buttonRect.minX - b.minX - 9), height: b.height - 6)
+        if hasJumpTarget && hoverZone == 1 {
+            let hoverPath = CGPath(roundedRect: jumpRect, cornerWidth: jumpRect.height / 2, cornerHeight: jumpRect.height / 2, transform: nil)
+            ctx.addPath(hoverPath)
+            ctx.setFillColor(accent.withAlphaComponent(0.18).cgColor)
+            ctx.fillPath()
+        }
+
+        // Breathing status dot
+        let dotColor = aborted
+            ? NSColor(calibratedRed: 0.98, green: 0.32, blue: 0.38, alpha: 1.0)
+            : accent
+        let pulseAlpha: CGFloat = aborted ? 1.0 : (0.55 + 0.45 * sin(pulsePhase))
+        let dotRect = CGRect(x: b.minX + 12, y: b.midY - 4, width: 8, height: 8)
+        ctx.setFillColor(dotColor.withAlphaComponent(pulseAlpha).cgColor)
+        ctx.fillEllipse(in: dotRect)
+
+        // Draw right action button
         let btnPath = CGPath(roundedRect: buttonRect, cornerWidth: btnH / 2, cornerHeight: btnH / 2, transform: nil)
+        let btnAlpha: CGFloat = (hoverZone == 2) ? 1.0 : 0.92
         let btnFill = aborted
-            ? NSColor(calibratedRed: 0.15, green: 0.68, blue: 0.42, alpha: 0.95)
-            : NSColor(calibratedRed: 0.88, green: 0.22, blue: 0.28, alpha: 0.92)
+            ? NSColor(calibratedRed: 0.15, green: 0.68, blue: 0.42, alpha: btnAlpha)
+            : NSColor(calibratedRed: 0.88, green: 0.22, blue: 0.28, alpha: btnAlpha)
         ctx.addPath(btnPath)
         ctx.setFillColor(btnFill.cgColor)
         ctx.fillPath()
         btnStr.draw(at: CGPoint(x: buttonRect.midX - btnTextSize.width / 2, y: buttonRect.midY - btnTextSize.height / 2 + 0.5))
 
-        // Status text clipped between dot and button
+        // Optional subtle jump hint icon "↗" at right side of jump zone
+        var jumpHintW: CGFloat = 0
+        if hasJumpTarget {
+            let hintAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: (hoverZone == 1 ? NSColor.white : accent.withAlphaComponent(0.92)),
+            ]
+            let hintStr = NSAttributedString(string: "↗", attributes: hintAttrs)
+            let hsz = hintStr.size()
+            jumpHintW = hsz.width + 8
+            hintStr.draw(at: CGPoint(x: jumpRect.maxX - hsz.width - 6, y: b.midY - hsz.height / 2 + 0.5))
+        }
+
+        // Status text clipped between dot and jump hint/button
         let textLeft = dotRect.maxX + 8
-        let textMaxW = max(20, buttonRect.minX - textLeft - 8)
+        let textMaxW = max(20, jumpRect.maxX - jumpHintW - textLeft - 4)
         let textAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
             .foregroundColor: NSColor.white.withAlphaComponent(0.95),
@@ -888,6 +971,10 @@ final class OverlayController: NSObject {
     var currentTargetWid: Int = 0
     var orderedTargetWid: Int = -1
     var orderedLayerMode: String = ""
+    // Last operated target window (retained even when occluded so clicking status capsule jumps directly to it)
+    var lastActivePid: Int = 0
+    var lastActiveWid: Int = 0
+    var lastActiveApp: String = ""
 
     let socketPath: String
     let abortFilePath: String
@@ -960,7 +1047,7 @@ final class OverlayController: NSObject {
         let mainFrame = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.visibleFrame
             ?? NSScreen.main?.visibleFrame
             ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let w: CGFloat = 340
+        let w: CGFloat = 376
         let h: CGFloat = 34
         let x = mainFrame.midX - w / 2
         let y = mainFrame.maxY - h - 10
@@ -973,6 +1060,9 @@ final class OverlayController: NSObject {
             } else {
                 self.triggerAbort(reason: "用户点击状态胶囊急停按钮", source: "capsule")
             }
+        }
+        view.onJumpTap = { [weak self] in
+            _ = self?.jumpToActiveTargetWindow()
         }
         panel.contentView = view
         statusPanel = panel
@@ -1004,6 +1094,7 @@ final class OverlayController: NSObject {
         guard let panel = statusPanel, let view = statusView else { return }
         view.text = text
         view.aborted = aborted
+        view.hasJumpTarget = (lastActivePid > 0 || lastActiveWid > 0 || !lastActiveApp.isEmpty)
         view.accent = colorFromHex(model.config.accentHex)
         view.needsDisplay = true
         statusExpireTime = CACurrentMediaTime() + holdSeconds
@@ -1011,6 +1102,131 @@ final class OverlayController: NSObject {
             panel.orderFrontRegardless()
             statusShown = true
         }
+    }
+
+    /// 仅在用户主动点击顶部状态胶囊时调用：精确跳转到当前正在操作的目标窗口（多窗口精确聚焦对应 wid）。
+    @discardableResult
+    func jumpToActiveTargetWindow() -> [String: Any] {
+        var pid = lastActivePid
+        let wid = lastActiveWid
+        if pid <= 0 && !lastActiveApp.isEmpty {
+            if let matched = NSWorkspace.shared.runningApplications.first(where: {
+                $0.localizedName?.caseInsensitiveCompare(lastActiveApp) == .orderedSame
+            }) {
+                pid = Int(matched.processIdentifier)
+            }
+        }
+        guard pid > 0, let runningApp = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+            return ["ok": false, "error": "no active target window to jump to"]
+        }
+
+        // Check if target wid resides on an off-screen virtual display
+        var targetCgBounds: CGRect?
+        if wid > 0,
+           let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+           let hit = list.first(where: { ($0[kCGWindowNumber as String] as? Int ?? 0) == wid }),
+           let b = hit[kCGWindowBounds as String] as? [String: Double] {
+            targetCgBounds = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            let center = CGPoint(x: targetCgBounds!.midX, y: targetCgBounds!.midY)
+            // Check whether center falls inside a virtual display
+            let pH = primaryScreenHeight()
+            let cocoaCenter = CGPoint(x: center.x, y: pH - center.y)
+            if let scr = NSScreen.screens.first(where: { $0.frame.contains(cocoaCenter) }) {
+                let sName = scr.localizedName.lowercased()
+                if sName.contains("virtual") || sName.contains("quiet") {
+                    showStatusCapsule(text: "目标在静默虚拟屏 · 用 quiet_release_app 移回", aborted: false, holdSeconds: 3.0)
+                    return ["ok": true, "jumped": false, "virtualDisplay": true, "pid": pid, "wid": wid]
+                }
+            }
+        }
+
+        if runningApp.isHidden {
+            runningApp.unhide()
+        }
+
+        // Raise the exact target window via AXUIElement when multiple windows exist
+        var raisedExactWindow = false
+        if AXIsProcessTrusted() {
+            let appEl = AXUIElementCreateApplication(pid_t(pid))
+            var winsOut: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsOut) == .success,
+               let wins = winsOut as? [AXUIElement], !wins.isEmpty {
+                var chosen: AXUIElement?
+                if wid > 0 {
+                    // 1) Exact AXWindowNumber match
+                    for w in wins {
+                        var numOut: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(w, "AXWindowNumber" as CFString, &numOut) == .success,
+                           let n = numOut as? NSNumber, n.intValue == wid {
+                            chosen = w
+                            break
+                        }
+                    }
+                    // 2) Bounds match against CGWindowBounds
+                    if chosen == nil, let tb = targetCgBounds {
+                        var bestDist = Double.greatestFiniteMagnitude
+                        for w in wins {
+                            var pt = CGPoint.zero
+                            var sz = CGSize.zero
+                            var ptOut: CFTypeRef?
+                            var szOut: CFTypeRef?
+                            guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &ptOut) == .success,
+                                  AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &szOut) == .success,
+                                  AXValueGetValue(ptOut as! AXValue, .cgPoint, &pt),
+                                  AXValueGetValue(szOut as! AXValue, .cgSize, &sz) else { continue }
+                            let dist = abs(Double(pt.x - tb.origin.x)) + abs(Double(pt.y - tb.origin.y))
+                                + abs(Double(sz.width - tb.size.width)) + abs(Double(sz.height - tb.size.height))
+                            if dist < bestDist {
+                                bestDist = dist
+                                chosen = w
+                            }
+                        }
+                        if bestDist > 60.0 { chosen = nil }
+                    }
+                }
+                let targetWin = chosen ?? wins.first!
+                // Unminimize if minimized
+                var minOut: CFTypeRef?
+                if AXUIElementCopyAttributeValue(targetWin, kAXMinimizedAttribute as CFString, &minOut) == .success,
+                   (minOut as? Bool) == true {
+                    _ = AXUIElementSetAttributeValue(targetWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+                _ = AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                if AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString) == .success {
+                    raisedExactWindow = true
+                }
+            }
+        }
+
+        // Bring target application to front (user explicitly clicked jump on status capsule).
+        // On macOS 14/15 cooperative activation, AXFrontmost works reliably even from a non-activating accessory panel.
+        var frontSet = false
+        if AXIsProcessTrusted() {
+            let appEl = AXUIElementCreateApplication(pid_t(pid))
+            if AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success {
+                frontSet = true
+            }
+        }
+        let activated: Bool
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: runningApp)
+            activated = runningApp.activate() || frontSet
+        } else {
+            activated = runningApp.activate(options: [.activateIgnoringOtherApps]) || frontSet
+        }
+        let appTitle = runningApp.localizedName ?? (lastActiveApp.isEmpty ? "目标应用" : lastActiveApp)
+        showStatusCapsule(text: "已跳转 · \(appTitle)", aborted: isAbortSentinelActive(abortFilePath), holdSeconds: 2.2)
+        logErr("user clicked capsule -> jumped to pid=\(pid) wid=\(wid) (\(appTitle)) activated=\(activated) frontSet=\(frontSet) raisedExact=\(raisedExactWindow)")
+        return [
+            "ok": true,
+            "jumped": true,
+            "pid": pid,
+            "wid": wid,
+            "app": appTitle,
+            "activated": activated,
+            "frontSet": frontSet,
+            "raisedExactWindow": raisedExactWindow,
+        ]
     }
 
     func hideStatusCapsuleIfNeeded() {
@@ -1109,7 +1325,12 @@ final class OverlayController: NSObject {
         }
 
         if statusShown {
-            if now >= statusExpireTime {
+            if let view = statusView, view.isHovered {
+                // Keep capsule alive while user hovers to click Jump or Stop
+                statusExpireTime = max(statusExpireTime, now + 1.2)
+                view.pulsePhase = CGFloat(now * 4.5)
+                view.needsDisplay = true
+            } else if now >= statusExpireTime {
                 hideStatusCapsuleIfNeeded()
             } else if let view = statusView {
                 view.pulsePhase = CGFloat(now * 4.5)
@@ -1301,6 +1522,9 @@ final class OverlayController: NSObject {
                 "color": model.config.accentHex,
                 "layerMode": model.config.layerMode,
                 "targetWid": currentTargetWid,
+                "lastActivePid": lastActivePid,
+                "lastActiveWid": lastActiveWid,
+                "lastActiveApp": lastActiveApp,
                 "showLabel": model.config.showLabel,
                 "showTrail": model.config.showTrail,
                 "showBox": model.config.showBox,
@@ -1351,12 +1575,17 @@ final class OverlayController: NSObject {
             let text = obj["text"] as? String ?? "AI 静默操控中"
             let state = (obj["state"] as? String ?? "active").lowercased()
             let hold = (obj["hold"] as? NSNumber)?.doubleValue ?? 3.2
+            if let p = (obj["pid"] as? NSNumber)?.intValue, p > 0 { lastActivePid = p }
+            if let w = (obj["wid"] as? NSNumber)?.intValue, w > 0 { lastActiveWid = w }
+            if let a = obj["app"] as? String, !a.isEmpty { lastActiveApp = a }
             if state == "idle" || state == "hide" {
                 hideStatusCapsuleIfNeeded()
                 return ["ok": true, "statusVisible": false]
             }
             showStatusCapsule(text: text, aborted: state == "aborted", holdSeconds: hold)
             return ["ok": true, "statusVisible": statusShown]
+        case "jump":
+            return jumpToActiveTargetWindow()
         case "abort":
             let reason = obj["reason"] as? String ?? "手动触发急停"
             let source = obj["source"] as? String ?? "ipc"
@@ -1406,21 +1635,16 @@ final class OverlayController: NSObject {
                 }
             }
 
-            // Always update compact status capsule (if enabled) so user knows background AI is active
-            if model.config.showStatus {
-                let statusLine = [app, label].filter { !$0.isEmpty }.joined(separator: " · ")
-                showStatusCapsule(
-                    text: statusLine.isEmpty ? "AI 后台操控中" : "AI · \(statusLine)",
-                    aborted: isAbortSentinelActive(abortFilePath),
-                    holdSeconds: max(2.8, model.config.idleTimeout + 0.6)
-                )
-            }
+            if targetPid > 0 { lastActivePid = targetPid }
+            if targetWid > 0 { lastActiveWid = targetWid }
+            if !app.isEmpty { lastActiveApp = app }
 
             let mode = model.config.layerMode
             var suppressedByOcclusion = false
             if mode != "always_top" {
                 if targetWid > 0 || targetPid > 0 {
                     let vis = inspectTargetVisibility(targetPid: targetPid, targetWid: targetWid, quartzPoint: qPt, quartzRect: qRect)
+                    if vis.resolvedWid > 0 { lastActiveWid = vis.resolvedWid }
                     let shouldSuppress = !vis.foundOnScreen
                         || vis.fullyOccluded
                         || (mode == "visible_only" && vis.centerOccluded)
@@ -1436,6 +1660,16 @@ final class OverlayController: NSObject {
                     // Unbound raw event (no pid/wid): sandwich above frontmost window rather than topmost
                     currentTargetWid = frontmostNormalWindowId()
                 }
+            }
+
+            // Update compact status capsule AFTER resolving lastActivePid/lastActiveWid so click-to-jump is immediately ready
+            if model.config.showStatus {
+                let statusLine = [app, label].filter { !$0.isEmpty }.joined(separator: " · ")
+                showStatusCapsule(
+                    text: statusLine.isEmpty ? "AI 后台操控中" : "AI · \(statusLine)",
+                    aborted: isAbortSentinelActive(abortFilePath),
+                    holdSeconds: max(2.8, model.config.idleTimeout + 0.6)
+                )
             }
 
             if !suppressedByOcclusion {
