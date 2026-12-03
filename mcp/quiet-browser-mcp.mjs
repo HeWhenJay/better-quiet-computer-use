@@ -41,6 +41,10 @@ const HOME_MCP = __dirname;
 const VIEWPORT = { width: 1440, height: 900 };
 const PROXY = process.env.PI_BROWSER_PROXY || "";
 const TOOL_TIMEOUT_MS = Number(process.env.PI_BROWSER_TIMEOUT_MS || 60000);
+const CURSOR_ENABLED = !["0", "false", "off", "no"].includes(
+  String(process.env.PI_BROWSER_CURSOR || "1").trim().toLowerCase(),
+);
+const CURSOR_COLOR = process.env.PI_BROWSER_CURSOR_COLOR || "#339CFF";
 
 const log = (...a) => console.error("[pi-browser]", ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1006,6 +1010,211 @@ function pageInfo() {
   return { url: location.href, title: document.title };
 }
 
+function pageCursorFx(ref, kind, label, accentColor) {
+  /* Self-contained, CSP-safe (no innerHTML / style tags), Shadow-DOM isolated visual AI cursor overlay. */
+  try {
+    if (!document || !document.documentElement) return { ok: false };
+    const color = accentColor || "#339CFF";
+    let rect = null;
+    if (ref) {
+      const docs = [document];
+      for (const f of document.querySelectorAll("iframe,frame")) {
+        try {
+          if (f.contentDocument) docs.push(f.contentDocument);
+        } catch (e) {}
+      }
+      let el = null;
+      let ownerFrame = null;
+      if (/^e\d+$/.test(ref)) {
+        for (let i = 0; i < docs.length; i++) {
+          el = docs[i].querySelector('[data-pi-ref="' + ref + '"]');
+          if (el) {
+            if (i > 0) ownerFrame = document.querySelectorAll("iframe,frame")[i - 1] || null;
+            break;
+          }
+        }
+      }
+      if (!el) {
+        for (let i = 0; i < docs.length; i++) {
+          try {
+            el = docs[i].querySelector(ref);
+            if (el) {
+              if (i > 0) ownerFrame = document.querySelectorAll("iframe,frame")[i - 1] || null;
+              break;
+            }
+          } catch (e) {}
+        }
+      }
+      if (el) {
+        try {
+          el.scrollIntoView({ block: "center", inline: "center" });
+        } catch (e) {}
+        const r = el.getBoundingClientRect();
+        let ox = 0;
+        let oy = 0;
+        if (ownerFrame) {
+          const fr = ownerFrame.getBoundingClientRect();
+          ox = fr.left;
+          oy = fr.top;
+        }
+        if (r.width > 0 && r.height > 0) {
+          rect = { x: r.left + ox, y: r.top + oy, w: r.width, h: r.height };
+        }
+      }
+    }
+
+    const tx = rect ? rect.x + rect.w / 2 : window.innerWidth * 0.5;
+    const ty = rect ? rect.y + rect.h / 2 : window.innerHeight * 0.5;
+
+    let host = document.getElementById("__qcu_cursor_host");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "__qcu_cursor_host";
+      host.setAttribute("aria-hidden", "true");
+      host.style.cssText =
+        "position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;contain:layout style;";
+      const shadow = host.attachShadow({ mode: "open" });
+
+      const layer = document.createElement("div");
+      layer.id = "layer";
+      layer.style.cssText = "position:fixed;inset:0;pointer-events:none;transition:opacity 0.35s ease;opacity:0;";
+
+      const box = document.createElement("div");
+      box.id = "box";
+      box.style.cssText =
+        "position:fixed;pointer-events:none;border-radius:6px;box-sizing:border-box;transition:opacity 0.3s ease;opacity:0;";
+
+      const trail = document.createElement("div");
+      trail.id = "trail";
+      trail.style.cssText = "position:fixed;inset:0;pointer-events:none;";
+
+      const cursor = document.createElement("div");
+      cursor.id = "cursor";
+      cursor.style.cssText =
+        "position:fixed;left:0;top:0;pointer-events:none;will-change:transform;transition:transform 0.24s cubic-bezier(0.22,1,0.36,1);";
+
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("width", "24");
+      svg.setAttribute("height", "28");
+      svg.setAttribute("viewBox", "0 0 24 28");
+      svg.style.cssText = "display:block;filter:drop-shadow(0 2px 5px rgba(0,0,0,0.35));";
+      const poly = document.createElementNS(svgNS, "path");
+      poly.setAttribute("d", "M1 1 L1 22 L7 17 L11 25 L14 23.5 L10 15.5 L17.5 15 Z");
+      poly.setAttribute("fill", color);
+      poly.setAttribute("stroke", "#ffffff");
+      poly.setAttribute("stroke-width", "1.8");
+      poly.setAttribute("stroke-linejoin", "round");
+      svg.appendChild(poly);
+      cursor.appendChild(svg);
+
+      const badge = document.createElement("div");
+      badge.id = "badge";
+      badge.style.cssText =
+        "position:absolute;left:18px;top:22px;padding:3px 9px;border-radius:999px;background:rgba(15,23,42,0.88);color:#fff;font:500 11px/1.3 -apple-system,BlinkMacSystemFont,sans-serif;white-space:nowrap;border:1px solid " +
+        color +
+        ";box-shadow:0 2px 8px rgba(0,0,0,0.28);";
+      cursor.appendChild(badge);
+
+      layer.appendChild(trail);
+      layer.appendChild(box);
+      layer.appendChild(cursor);
+      shadow.appendChild(layer);
+      document.documentElement.appendChild(host);
+    }
+
+    const shadow = host.shadowRoot;
+    if (!shadow) return { ok: false };
+    const layer = shadow.getElementById("layer");
+    const box = shadow.getElementById("box");
+    const trail = shadow.getElementById("trail");
+    const cursor = shadow.getElementById("cursor");
+    const badge = shadow.getElementById("badge");
+
+    const prevX = Number(host.dataset.qcuX || tx - 36);
+    const prevY = Number(host.dataset.qcuY || ty - 28);
+    host.dataset.qcuX = String(tx);
+    host.dataset.qcuY = String(ty);
+
+    layer.style.opacity = "1";
+    cursor.style.transform = "translate3d(" + tx + "px," + ty + "px,0)";
+    badge.textContent = String(label || kind || "AI").slice(0, 36);
+
+    // Draw fading trail dots along travel segment
+    const dist = Math.hypot(tx - prevX, ty - prevY);
+    if (dist > 8) {
+      const steps = Math.min(12, Math.max(4, Math.floor(dist / 24)));
+      for (let i = 1; i < steps; i++) {
+        const f = i / steps;
+        const dot = document.createElement("div");
+        const sz = 3 + f * 4;
+        dot.style.cssText =
+          "position:fixed;border-radius:50%;pointer-events:none;background:" +
+          color +
+          ";left:" +
+          (prevX + (tx - prevX) * f - sz / 2) +
+          "px;top:" +
+          (prevY + (ty - prevY) * f - sz / 2) +
+          "px;width:" +
+          sz +
+          "px;height:" +
+          sz +
+          "px;opacity:" +
+          (0.18 + f * 0.48).toFixed(2) +
+          ";transition:opacity 0.55s ease;";
+        trail.appendChild(dot);
+        setTimeout(() => {
+          dot.style.opacity = "0";
+          setTimeout(() => dot.remove(), 560);
+        }, 40 + i * 18);
+      }
+    }
+
+    // Highlight bounding box
+    if (rect) {
+      const kindColor =
+        kind === "type" ? "#22C55E" : kind === "scroll" ? "#A855F7" : color;
+      box.style.left = rect.x - 2 + "px";
+      box.style.top = rect.y - 2 + "px";
+      box.style.width = rect.w + 4 + "px";
+      box.style.height = rect.h + 4 + "px";
+      box.style.border = "2px solid " + kindColor;
+      box.style.background = kindColor + "1A";
+      box.style.opacity = "1";
+    } else {
+      box.style.opacity = "0";
+    }
+
+    // Expanding ripple at target center
+    const ripple = document.createElement("div");
+    ripple.style.cssText =
+      "position:fixed;border-radius:50%;pointer-events:none;left:" +
+      (tx - 6) +
+      "px;top:" +
+      (ty - 6) +
+      "px;width:12px;height:12px;border:2px solid " +
+      color +
+      ";opacity:0.9;transform:scale(1);transition:transform 0.5s ease-out,opacity 0.5s ease-out;";
+    trail.appendChild(ripple);
+    setTimeout(() => {
+      ripple.style.transform = "scale(3.6)";
+      ripple.style.opacity = "0";
+      setTimeout(() => ripple.remove(), 520);
+    }, 20);
+
+    // Idle auto-fade timer
+    if (window.__qcuFadeTimer) clearTimeout(window.__qcuFadeTimer);
+    window.__qcuFadeTimer = setTimeout(() => {
+      layer.style.opacity = "0";
+      box.style.opacity = "0";
+    }, 2200);
+
+    return { ok: true, x: Math.round(tx), y: Math.round(ty) };
+  } catch (e) {
+    return { ok: false };
+  }
+}
+
 /* --------------------------------------------------------------- waiting ---- */
 
 async function waitForLoad(maxMs = 20000) {
@@ -1190,17 +1399,25 @@ async function callTool(name, args = {}) {
       return text(formatSnapshot(s, args.text));
     }
     case "click": {
-      const r = await run(pageClick, String(args.ref || "").replace(/^@/, ""));
+      const cleanRef = String(args.ref || "").replace(/^@/, "");
+      if (CURSOR_ENABLED) {
+        try {
+          await run(pageCursorFx, cleanRef, "click", `点击 ${cleanRef}`, CURSOR_COLOR);
+        } catch {}
+      }
+      const r = await run(pageClick, cleanRef);
       await sleep(450);
       return json(r);
     }
     case "type": {
-      const r = await run(
-        pageType,
-        String(args.ref || "").replace(/^@/, ""),
-        String(args.text == null ? "" : args.text),
-        Boolean(args.submit),
-      );
+      const cleanRef = String(args.ref || "").replace(/^@/, "");
+      const txt = String(args.text == null ? "" : args.text);
+      if (CURSOR_ENABLED) {
+        try {
+          await run(pageCursorFx, cleanRef, "type", `输入 ${txt.length} 字符`, CURSOR_COLOR);
+        } catch {}
+      }
+      const r = await run(pageType, cleanRef, txt, Boolean(args.submit));
       await sleep(r.submitted ? 900 : 200);
       return json(r);
     }
@@ -1236,8 +1453,16 @@ async function callTool(name, args = {}) {
       await sleep(300);
       return json(r);
     }
-    case "scroll":
-      return json(await run(pageScroll, String(args.direction || "down"), Number(args.pixels || 800)));
+    case "scroll": {
+      const dir = String(args.direction || "down");
+      const px = Number(args.pixels || 800);
+      if (CURSOR_ENABLED) {
+        try {
+          await run(pageCursorFx, "", "scroll", `滚动 ${dir}`, CURSOR_COLOR);
+        } catch {}
+      }
+      return json(await run(pageScroll, dir, px));
+    }
     case "wait": {
       const seconds = Math.min(120, Math.max(0.2, Number(args.seconds || 10)));
       if (!args.selector) {
