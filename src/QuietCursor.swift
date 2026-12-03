@@ -813,6 +813,9 @@ final class OverlayController: NSObject {
 
     private func handleClient(fd: Int32) {
         defer { close(fd) }
+        // On BSD/macOS, accepted sockets inherit O_NONBLOCK from listenFD; clear it so SO_RCVTIMEO works reliably.
+        let cflags = fcntl(fd, F_GETFL, 0)
+        if cflags >= 0 { _ = fcntl(fd, F_SETFL, cflags & ~O_NONBLOCK) }
         var nosig: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 0, tv_usec: 300_000)

@@ -15,6 +15,7 @@ import ApplicationServices
 import AppKit
 import CoreGraphics
 import Vision
+import Darwin
 
 // ---------------------------------------------------------------- utilities --
 
@@ -99,6 +100,175 @@ func axWindows(_ appEl: AXUIElement) -> [AXUIElement] {
 
 func axApp(_ pid: pid_t) -> AXUIElement {
     return AXUIElementCreateApplication(pid)
+}
+
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    var pt = CGPoint.zero
+    var hasPt = false
+    if let v = axCopy(el, kAXPositionAttribute as String) {
+        hasPt = AXValueGetValue(v as! AXValue, .cgPoint, &pt)
+    }
+    var sz = CGSize.zero
+    var hasSz = false
+    if let v = axCopy(el, kAXSizeAttribute as String) {
+        hasSz = AXValueGetValue(v as! AXValue, .cgSize, &sz)
+    }
+    if hasPt && hasSz && sz.width > 1 && sz.height > 1 {
+        return CGRect(origin: pt, size: sz)
+    }
+    if hasPt {
+        return CGRect(x: pt.x - 12, y: pt.y - 12, width: 24, height: 24)
+    }
+    return nil
+}
+
+// ------------------------------------------------------ Visual Cursor IPC --
+
+final class CursorBridge {
+    static let shared = CursorBridge()
+
+    var enabled: Bool
+    let socketPath: String
+    private var lastLaunchAttempt: CFAbsoluteTime = 0
+
+    private init() {
+        let env = ProcessInfo.processInfo.environment
+        if let raw = env["QUIET_CURSOR"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           (raw == "0" || raw == "false" || raw == "off" || raw == "no") {
+            self.enabled = false
+        } else {
+            self.enabled = true
+        }
+        if let s = env["QUIET_CURSOR_SOCKET"], !s.isEmpty {
+            self.socketPath = s
+        } else {
+            self.socketPath = "/tmp/quiet-cursor-\(getuid()).sock"
+        }
+    }
+
+    private func siblingBinaryPath() -> String? {
+        let selfPath = URL(fileURLWithPath: CommandLine.arguments.first ?? "")
+            .resolvingSymlinksInPath()
+        let candidate = selfPath.deletingLastPathComponent().appendingPathComponent("quiet-cursor").path
+        if FileManager.default.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        return nil
+    }
+
+    private func sendRaw(_ obj: [String: Any], timeoutMs: Int = 90) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              var payload = String(data: data, encoding: .utf8) else { return nil }
+        payload += "\n"
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var nosig: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: timeoutMs / 1000, tv_usec: __darwin_suseconds_t((timeoutMs % 1000) * 1000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let bytes = Array(socketPath.utf8)
+        guard bytes.count < maxLen else { return nil }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen) { buf in
+                for i in 0..<bytes.count { buf[i] = bytes[i] }
+                buf[bytes.count] = 0
+            }
+        }
+
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else { return nil }
+
+        _ = payload.withCString { ptr in Darwin.write(fd, ptr, strlen(ptr)) }
+        _ = Darwin.shutdown(fd, SHUT_WR)
+
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 2048)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 { out.append(contentsOf: buf[0..<n]) }
+            else { break }
+        }
+        let str = String(data: out, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (str?.isEmpty == false) ? str : nil
+    }
+
+    @discardableResult
+    func ensureDaemon() -> Bool {
+        if sendRaw(["cmd": "ping"], timeoutMs: 80) != nil {
+            return true
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastLaunchAttempt < 5.0 { return false }
+        lastLaunchAttempt = now
+
+        guard let bin = siblingBinaryPath() else {
+            logErr("quiet-cursor sibling binary not found")
+            return false
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = ["--socket", socketPath, "--parent-pid", String(getpid()), "--idle-exit", "600"]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            logErr("failed to launch quiet-cursor: \(error)")
+            return false
+        }
+        // Poll briefly for AppKit + Unix socket readiness (up to 1.5s on cold start)
+        for _ in 0..<50 {
+            usleep(30_000)
+            if sendRaw(["cmd": "ping"], timeoutMs: 80) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    func emit(kind: String, rect: CGRect?, point: CGPoint? = nil, label: String, app: String) {
+        guard enabled else { return }
+        guard rect != nil || point != nil else { return }
+        var payload: [String: Any] = [
+            "cmd": "event",
+            "kind": kind,
+            "label": clamp(oneLine(label), 42),
+            "app": app,
+        ]
+        if let r = rect {
+            payload["rect"] = [Double(r.origin.x), Double(r.origin.y), Double(r.size.width), Double(r.size.height)]
+        }
+        if let p = point {
+            payload["x"] = Double(p.x)
+            payload["y"] = Double(p.y)
+        }
+        if sendRaw(payload, timeoutMs: 90) == nil {
+            if ensureDaemon() {
+                _ = sendRaw(payload, timeoutMs: 90)
+            }
+        }
+    }
+
+    func command(_ obj: [String: Any], autoStart: Bool = false) -> String? {
+        if let res = sendRaw(obj, timeoutMs: 250) { return res }
+        if autoStart && ensureDaemon() {
+            return sendRaw(obj, timeoutMs: 250)
+        }
+        return nil
+    }
 }
 
 // ------------------------------------------------------------------- refs --
@@ -308,6 +478,21 @@ let TOOLS: [[String: Any]] = [
             "required": ["pid"],
         ],
     ],
+    [
+        "name": "cursor",
+        "description": "Control the zero-intrusion dedicated AI visual cursor overlay (`quiet-cursor`): check status, turn on/off, hide immediately, configure color/trail/box/label/idle_timeout, or stop the overlay daemon.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "action": ["type": "string", "description": "status (default) | on | off | hide | config | stop"],
+                "color": ["type": "string", "description": "Hex accent color such as #339CFF, #22C55E, #A855F7"],
+                "show_label": ["type": "boolean", "description": "Show short floating action badge beside the AI cursor"],
+                "show_trail": ["type": "boolean", "description": "Show fading trajectory ribbon behind AI cursor motion"],
+                "show_box": ["type": "boolean", "description": "Show target element highlight box"],
+                "idle_timeout": ["type": "number", "description": "Seconds before idle cursor auto-fades out (0.3-30.0)"],
+            ],
+        ],
+    ],
 ]
 
 func textResult(_ s: String, isError: Bool = false) -> [String: Any] {
@@ -446,13 +631,19 @@ func toolPress(_ ref: String, action: String) -> String {
     if action == "AXRaise" {
         return "ERROR: AXRaise is blocked by silent-mode policy (never raise windows)"
     }
+    let cleanRef = ref.replacingOccurrences(of: "@", with: "")
     let available = axActions(el)
     let act = action.isEmpty ? (available.contains(kAXPressAction as String) ? "AXPress" : available.first ?? "AXPress") : action
+    let frame = axFrame(el)
+    let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
+    let shortDesc = refDescs[cleanRef] ?? cleanRef
+    CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(act) · \(shortDesc)", app: ownerApp)
+
     let e = AXUIElementPerformAction(el, act as CFString)
     if e != .success {
         return "ERROR: \(act) failed (\(e.rawValue)); available actions: \(available.joined(separator: ", "))"
     }
-    return "ok: \(act) on \(ref) -> \(refDescs[ref.replacingOccurrences(of: "@", with: "")] ?? "")"
+    return "ok: \(act) on \(ref) -> \(shortDesc)"
 }
 
 func toolSet(_ ref: String, text: String) -> String {
@@ -463,6 +654,11 @@ func toolSet(_ ref: String, text: String) -> String {
     if !settable {
         return "ERROR: this element's AXValue is not settable"
     }
+    let cleanRef = ref.replacingOccurrences(of: "@", with: "")
+    let frame = axFrame(el)
+    let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
+    CursorBridge.shared.emit(kind: "set", rect: frame, label: "写入 \(text.count) 字符", app: ownerApp)
+
     let e = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFString)
     if e != .success { return "ERROR: set AXValue failed (\(e.rawValue))" }
     let got = axString(el, kAXValueAttribute as String) ?? ""
@@ -538,6 +734,11 @@ func toolMenu(_ pid: pid_t, clickPath: String) -> String {
     guard let item = findMenuItem(menuBar, parts: parts, index: 0) else {
         return "ERROR: menu path not found: \(parts.joined(separator: " > "))"
     }
+    let menuRect = axFrame(item) ?? axWindows(appEl).first.flatMap { win -> CGRect? in
+        guard let wf = axFrame(win) else { return nil }
+        return CGRect(x: wf.origin.x + 24, y: wf.origin.y + 8, width: 120, height: 24)
+    }
+    CursorBridge.shared.emit(kind: "menu", rect: menuRect, label: "菜单 · \(parts.joined(separator: " > "))", app: appName(pid))
     let rc = AXUIElementPerformAction(item, kAXPressAction as CFString)
     if rc != .success {
         return "ERROR: AXPress on menu item failed (\(rc.rawValue))"
@@ -574,6 +775,10 @@ func toolScroll(_ ref: String, to: Double?, direction: String) -> String {
         default: next = min(1.0, cur + 0.25)
         }
     }
+    let cleanRef = ref.replacingOccurrences(of: "@", with: "")
+    let frame = axFrame(el) ?? axFrame(bar)
+    let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
+    CursorBridge.shared.emit(kind: "scroll", rect: frame, label: "滚动 \(Int(cur * 100))%→\(Int(next * 100))%", app: ownerApp)
     let rc = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
     if rc != .success {
         return "ERROR: setting scrollbar AXValue failed (\(rc.rawValue))"
@@ -583,10 +788,12 @@ func toolScroll(_ ref: String, to: Double?, direction: String) -> String {
 
 func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool) -> String {
     var wid = CGWindowID(0)
+    var winRect: CGRect?
     let appEl = axApp(pid)
     let wins = axWindows(appEl)
     if !wins.isEmpty {
         let idx = max(0, min(windowIdx, wins.count - 1))
+        winRect = axFrame(wins[idx])
         var numOut: CFTypeRef?
         if AXUIElementCopyAttributeValue(wins[idx], "AXWindowNumber" as CFString, &numOut) == .success,
            let n = numOut as? NSNumber {
@@ -600,9 +807,14 @@ func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool) -> String 
             if let n = cgWins[idx][kCGWindowNumber as String] as? Int {
                 wid = CGWindowID(n)
             }
+            if winRect == nil, let b = cgWins[idx][kCGWindowBounds as String] as? [String: Double] {
+                winRect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            }
         }
     }
     guard wid != 0 else { return "ERROR: could not resolve window id for pid \(pid) window \(windowIdx)" }
+
+    CursorBridge.shared.emit(kind: "shot", rect: winRect, label: ocr ? "静音截屏 + OCR" : "静音截屏", app: appName(pid))
 
     let out = path ?? "/tmp/quiet-mac-\(pid)-\(windowIdx).png"
     try? FileManager.default.removeItem(atPath: out)
@@ -619,6 +831,40 @@ func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool) -> String 
         return "saved: \(out) (windowId=\(wid), silent, not raised)\n--- OCR ---\n\(extracted)"
     }
     return "saved: \(out) (windowId=\(wid), silent, not raised)"
+}
+
+func toolCursor(_ a: [String: Any]) -> String {
+    let action = ((a["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let bridge = CursorBridge.shared
+
+    switch action {
+    case "on", "enable":
+        bridge.enabled = true
+        let res = bridge.command(["cmd": "config", "enabled": true], autoStart: true) ?? "(daemon unavailable)"
+        return "ok: visual cursor enabled; daemon=\(res)"
+    case "off", "disable":
+        bridge.enabled = false
+        let res = bridge.command(["cmd": "config", "enabled": false], autoStart: false) ?? "(daemon not running)"
+        return "ok: visual cursor disabled; daemon=\(res)"
+    case "hide":
+        let res = bridge.command(["cmd": "hide"], autoStart: false) ?? "(daemon not running)"
+        return "ok: visual cursor hidden; daemon=\(res)"
+    case "stop":
+        let res = bridge.command(["cmd": "quit"], autoStart: false) ?? "(daemon not running)"
+        return "ok: visual cursor daemon stopped; reply=\(res)"
+    case "config":
+        var cmd: [String: Any] = ["cmd": "config"]
+        if let c = a["color"] as? String, !c.isEmpty { cmd["color"] = c }
+        if let v = a["show_label"] as? Bool { cmd["showLabel"] = v }
+        if let v = a["show_trail"] as? Bool { cmd["showTrail"] = v }
+        if let v = a["show_box"] as? Bool { cmd["showBox"] = v }
+        if let v = (a["idle_timeout"] as? NSNumber)?.doubleValue { cmd["idleTimeout"] = v }
+        let res = bridge.command(cmd, autoStart: bridge.enabled) ?? "(daemon unavailable)"
+        return "ok: cursor config updated; daemon=\(res)"
+    default: // status
+        let ping = bridge.command(["cmd": "ping"], autoStart: false) ?? "not running"
+        return "enabled: \(bridge.enabled)\nsocket: \(bridge.socketPath)\ndaemon: \(ping)"
+    }
 }
 
 // ------------------------------------------------------------- MCP stdio --
@@ -666,6 +912,8 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         guard pid > 0 else { return textResult("ERROR: pid is required", isError: true) }
         let r = toolShot(pid, windowIdx: num("window", 0), path: a["path"] as? String, ocr: flag("ocr"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "cursor":
+        return textResult(toolCursor(a))
     default:
         return textResult("ERROR: unknown tool \(name)", isError: true)
     }
@@ -700,6 +948,8 @@ func handle(_ line: String) {
         send(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "method not found: \(method)"]])
     }
 }
+
+signal(SIGPIPE, SIG_IGN)
 
 if CommandLine.arguments.contains("--selftest") {
     print(toolInfo(prompt: false))
