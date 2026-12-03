@@ -409,6 +409,26 @@ func resetRefs() {
     refSeq = 0
 }
 
+func registerRef(_ el: AXUIElement, desc: String, pid: pid_t) -> String {
+    refSeq += 1
+    let ref = "a\(refSeq)"
+    refEls[ref] = el
+    refDescs[ref] = desc
+    refPids[ref] = pid
+    return ref
+}
+
+func isValueSettable(_ el: AXUIElement) -> Bool {
+    var settableOut: DarwinBoolean = false
+    return AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settableOut) == .success
+        && settableOut.boolValue
+}
+
+func formatFrameBrief(_ r: CGRect?) -> String {
+    guard let r = r else { return "" }
+    return " @\(Int(r.origin.x)),\(Int(r.origin.y)) \(Int(r.size.width))x\(Int(r.size.height))"
+}
+
 func describe(_ el: AXUIElement) -> (text: String, interesting: Bool) {
     let role = axString(el, kAXRoleAttribute as String) ?? "?"
     let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
@@ -439,7 +459,7 @@ func describe(_ el: AXUIElement) -> (text: String, interesting: Bool) {
 }
 
 func walk(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
-          budget: inout Int, out: inout [String]) {
+          budget: inout Int, out: inout [String], includeBounds: Bool = false) {
     if budget <= 0 { return }
     budget -= 1
 
@@ -450,14 +470,11 @@ func walk(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
     let skip = !d.interesting && kids.count == 1 && role != (kAXWindowRole as String)
 
     if !skip {
-        refSeq += 1
-        let ref = "a\(refSeq)"
-        refEls[ref] = el
-        refDescs[ref] = d.text
-        refPids[ref] = pid
+        let ref = registerRef(el, desc: d.text, pid: pid)
         let pad = String(repeating: "  ", count: depth)
         let more = kids.count > 0 ? " (\(kids.count))" : ""
-        out.append("\(pad)@\(ref) \(d.text)\(more)")
+        let bStr = includeBounds ? formatFrameBrief(axFrame(el)) : ""
+        out.append("\(pad)@\(ref) \(d.text)\(more)\(bStr)")
     }
 
     if depth >= maxDepth {
@@ -468,8 +485,61 @@ func walk(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
     }
     for k in kids {
         walk(k, pid: pid, depth: skip ? depth : depth + 1,
-             maxDepth: maxDepth, budget: &budget, out: &out)
+             maxDepth: maxDepth, budget: &budget, out: &out, includeBounds: includeBounds)
         if budget <= 0 { break }
+    }
+}
+
+struct FindMatch {
+    let ref: String
+    let desc: String
+    let role: String
+    let frame: CGRect?
+    let actions: [String]
+    let settable: Bool
+}
+
+func normalizeRoleFilter(_ raw: String) -> String {
+    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if t.isEmpty { return "" }
+    return t.hasPrefix("ax") ? t : "ax" + t
+}
+
+func walkFind(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
+              queryLower: String, roleFilter: String, actionableOnly: Bool,
+              nodeBudget: inout Int, maxMatches: Int, matches: inout [FindMatch]) {
+    if nodeBudget <= 0 || matches.count >= maxMatches { return }
+    nodeBudget -= 1
+
+    let role = axString(el, kAXRoleAttribute as String) ?? ""
+    let d = describe(el)
+
+    var roleOk = true
+    if !roleFilter.isEmpty {
+        let rl = role.lowercased()
+        roleOk = (rl == roleFilter) || rl.contains(roleFilter.dropFirst(2))
+    }
+
+    var queryOk = true
+    if !queryLower.isEmpty {
+        queryOk = d.text.lowercased().contains(queryLower)
+    }
+
+    if roleOk && queryOk {
+        let acts = axActions(el).filter { $0 != "AXRaise" }
+        let settable = isValueSettable(el)
+        if !actionableOnly || !acts.isEmpty || settable {
+            let ref = registerRef(el, desc: d.text, pid: pid)
+            matches.append(FindMatch(ref: ref, desc: d.text, role: role, frame: axFrame(el), actions: acts, settable: settable))
+        }
+    }
+
+    if depth >= maxDepth || matches.count >= maxMatches { return }
+    for k in axChildren(el) {
+        walkFind(k, pid: pid, depth: depth + 1, maxDepth: maxDepth,
+                 queryLower: queryLower, roleFilter: roleFilter, actionableOnly: actionableOnly,
+                 nodeBudget: &nodeBudget, maxMatches: maxMatches, matches: &matches)
+        if nodeBudget <= 0 || matches.count >= maxMatches { break }
     }
 }
 
@@ -527,7 +597,7 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "tree",
-        "description": "Compact text dump of an app window's Accessibility tree with @aN refs. Never raises or steals focus. Refs are consumed by `press`, `set`, and `scroll`.",
+        "description": "Compact text dump of an app window's Accessibility tree with @aN refs. Never raises or steals focus. Optionally filter by `query`/`role` or include `bounds:true`. Refs are consumed by `press`, `set`, `scroll`, and `batch`.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -535,8 +605,47 @@ let TOOLS: [[String: Any]] = [
                 "window": ["type": "number", "description": "Window index from `windows`, default 0"],
                 "limit": ["type": "number", "description": "Max elements, default 300"],
                 "depth": ["type": "number", "description": "Max nesting depth, default 12"],
+                "query": ["type": "string", "description": "Optional case-insensitive substring filter; returns only matching nodes"],
+                "role": ["type": "string", "description": "Optional AX role filter (e.g. Button, TextField, AXMenuItem)"],
+                "bounds": ["type": "boolean", "description": "If true, appends screen coordinates and size to each node"],
             ],
             "required": ["pid"],
+        ],
+    ],
+    [
+        "name": "find",
+        "description": "Fast targeted Accessibility search without dumping the full UI tree. Returns matched @aN refs with bounds, available actions, and settable flags. Preserves existing @aN refs by default (`reset_refs:false`).",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "pid": ["type": "number", "description": "Process id from `apps`"],
+                "window": ["type": "number", "description": "Window index from `windows`, default 0"],
+                "query": ["type": "string", "description": "Case-insensitive text/title/value/placeholder match"],
+                "role": ["type": "string", "description": "Optional role filter, e.g. Button, TextField, CheckBox, StaticText"],
+                "actionable": ["type": "boolean", "description": "If true, only returns interactive/actionable or settable controls"],
+                "limit": ["type": "number", "description": "Max matches to return, default 30 (max 200)"],
+                "max_nodes": ["type": "number", "description": "Max AX nodes to scan, default 1500 (max 5000)"],
+                "depth": ["type": "number", "description": "Max nesting depth, default 16"],
+                "reset_refs": ["type": "boolean", "description": "If true, clears previous @aN refs before searching (default false)"],
+            ],
+            "required": ["pid"],
+        ],
+    ],
+    [
+        "name": "batch",
+        "description": "Execute multiple silent macOS actions in ONE MCP round-trip (`press`, `set`, `scroll`, `menu`, `wait`, `find`, `find_and_press`, `find_and_set`, `assert`, `shot`). Supports binding a `find` result via `as: \"varName\"` and referencing `\"$varName\"` in later steps. Checks emergency stop before every step.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "steps": [
+                    "type": "array",
+                    "description": "Ordered array of step objects, each with an `op` field (`press`|`set`|`scroll`|`menu`|`wait`|`find`|`find_and_press`|`find_and_set`|`assert`|`shot`).",
+                    "items": ["type": "object"],
+                ],
+                "stop_on_error": ["type": "boolean", "description": "Abort remaining steps on first error (default true)"],
+                "step_delay_ms": ["type": "number", "description": "Delay between steps in milliseconds (default 60, max 2000)"],
+            ],
+            "required": ["steps"],
         ],
     ],
     [
@@ -739,11 +848,20 @@ func toolWindows(_ pid: pid_t) -> String {
     }.joined(separator: "\n")
 }
 
-func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int) -> String {
+func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int,
+              query: String = "", role: String = "", bounds: Bool = false) -> String {
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
     if !AXIsProcessTrusted() {
         return "ERROR: Accessibility permission NOT granted. Call `info` with prompt:true and grant permission in System Settings > Privacy & Security > Accessibility."
     }
+    let qTrim = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rTrim = role.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !qTrim.isEmpty || !rTrim.isEmpty {
+        return toolFind(pid, window: window, query: qTrim, role: rTrim, actionable: false,
+                        limit: max(1, min(limit, 200)), maxNodes: max(500, min(limit * 8, 5000)),
+                        depth: max(2, min(depth, 40)), reset: true)
+    }
+
     resetRefs()
     let appEl = axApp(pid)
     let wins = axWindows(appEl)
@@ -754,9 +872,228 @@ func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int) -> String {
     var out: [String] = []
     out.append("app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? ""))")
     var budget = max(20, min(limit, 3000))
-    walk(win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out)
-    if budget <= 0 { out.append("… (truncated at \(limit) elements; increase `limit` or `depth` if needed)") }
+    walk(win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out, includeBounds: bounds)
+    if budget <= 0 { out.append("… (truncated at \(limit) elements; increase `limit` or `depth` or use `find`)") }
     return out.joined(separator: "\n")
+}
+
+func findMatchesInWindow(_ pid: pid_t, window: Int, query: String, role: String,
+                         actionable: Bool, limit: Int, maxNodes: Int, depth: Int,
+                         reset: Bool) -> (header: String?, matches: [FindMatch], scanned: Int, error: String?) {
+    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return (nil, [], 0, err) }
+    if !AXIsProcessTrusted() {
+        return (nil, [], 0, "ERROR: Accessibility permission NOT granted.")
+    }
+    if reset { resetRefs() }
+    let appEl = axApp(pid)
+    let wins = axWindows(appEl)
+    if wins.isEmpty { return (nil, [], 0, "ERROR: no AX windows for pid \(pid) (\(appName(pid)))") }
+    let idx = max(0, min(window, wins.count - 1))
+    let win = wins[idx]
+
+    let capMatches = max(1, min(limit, 200))
+    let startBudget = max(50, min(maxNodes, 5000))
+    var nodeBudget = startBudget
+    var matches: [FindMatch] = []
+    walkFind(
+        win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)),
+        queryLower: query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+        roleFilter: normalizeRoleFilter(role),
+        actionableOnly: actionable,
+        nodeBudget: &nodeBudget, maxMatches: capMatches, matches: &matches
+    )
+    let scanned = startBudget - nodeBudget
+    let header = "app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? "")) [matches=\(matches.count), scanned=\(scanned)]"
+    return (header, matches, scanned, nil)
+}
+
+func toolFind(_ pid: pid_t, window: Int, query: String, role: String,
+              actionable: Bool, limit: Int, maxNodes: Int, depth: Int, reset: Bool) -> String {
+    let res = findMatchesInWindow(pid, window: window, query: query, role: role,
+                                  actionable: actionable, limit: limit, maxNodes: maxNodes,
+                                  depth: depth, reset: reset)
+    if let err = res.error { return err }
+    var out: [String] = [res.header ?? ""]
+    if res.matches.isEmpty {
+        out.append("(no matching elements; try broader `query`, omit `role`, or use `shot(ocr:true)`)")
+    } else {
+        for m in res.matches {
+            var caps: [String] = []
+            if !m.actions.isEmpty { caps.append("actions=" + m.actions.prefix(4).joined(separator: ",")) }
+            if m.settable { caps.append("settable") }
+            let capStr = caps.isEmpty ? "" : " {\(caps.joined(separator: "; "))}"
+            out.append("@\(m.ref) \(m.desc)\(formatFrameBrief(m.frame))\(capStr)")
+        }
+    }
+    return out.joined(separator: "\n")
+}
+
+func interruptibleSleep(ms: Int) -> String? {
+    let clamped = max(0, min(ms, 10_000))
+    var remaining = clamped
+    while remaining > 0 {
+        if let err = SafetyControl.shared.abortErrorIfActive() { return err }
+        let chunk = min(50, remaining)
+        usleep(useconds_t(chunk * 1000))
+        remaining -= chunk
+    }
+    return nil
+}
+
+func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) -> String {
+    guard !steps.isEmpty else { return "ERROR: steps array is empty" }
+    guard steps.count <= 50 else { return "ERROR: max 50 steps per batch call (got \(steps.count))" }
+
+    let t0 = CFAbsoluteTimeGetCurrent()
+    var vars: [String: String] = [:]
+    var lines: [String] = []
+    var okCount = 0
+    var failCount = 0
+    let delay = max(0, min(stepDelayMs, 2000))
+
+    func resolveVarRef(_ raw: String) -> String {
+        if raw.hasPrefix("$") {
+            let key = String(raw.dropFirst())
+            if let bound = vars[key] { return bound }
+        }
+        return raw
+    }
+
+    for (i, step) in steps.enumerated() {
+        if let err = SafetyControl.shared.abortErrorIfActive() {
+            lines.append("[\(i + 1)/\(steps.count)] ABORTED: \(err)")
+            failCount += 1
+            break
+        }
+        let op = ((step["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let stepHint = "步骤 \(i + 1)/\(steps.count) · \(op)"
+        _ = CursorBridge.shared.command(["cmd": "status_bar", "text": "AI 批处理 · \(stepHint)", "state": "active", "hold": 3.5], autoStart: false)
+
+        let res: String
+        switch op {
+        case "press":
+            let ref = resolveVarRef((step["ref"] as? String) ?? "")
+            let act = (step["action"] as? String) ?? ""
+            res = toolPress(ref, action: act)
+        case "set":
+            let ref = resolveVarRef((step["ref"] as? String) ?? "")
+            let txt = (step["text"] as? String) ?? ""
+            res = toolSet(ref, text: txt)
+        case "scroll":
+            let ref = resolveVarRef((step["ref"] as? String) ?? "")
+            let to = (step["to"] as? NSNumber)?.doubleValue
+            let dir = (step["direction"] as? String) ?? ""
+            res = toolScroll(ref, to: to, direction: dir)
+        case "menu":
+            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
+            let path = (step["click_path"] as? String) ?? ""
+            res = pid > 0 ? toolMenu(pid, clickPath: path) : "ERROR: pid is required for menu"
+        case "wait":
+            let ms = (step["ms"] as? NSNumber)?.intValue ?? 250
+            if let abortErr = interruptibleSleep(ms: ms) {
+                res = abortErr
+            } else {
+                res = "ok: waited \(max(0, min(ms, 10_000)))ms"
+            }
+        case "find":
+            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
+            guard pid > 0 else { res = "ERROR: pid is required for find"; break }
+            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let q = (step["query"] as? String) ?? ""
+            let role = (step["role"] as? String) ?? ""
+            let actionable = (step["actionable"] as? Bool) ?? false
+            let f = findMatchesInWindow(pid, window: win, query: q, role: role, actionable: actionable,
+                                        limit: 5, maxNodes: 1500, depth: 16, reset: false)
+            if let err = f.error {
+                res = err
+            } else if let first = f.matches.first {
+                let boundRef = "@\(first.ref)"
+                if let asName = (step["as"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !asName.isEmpty {
+                    vars[asName] = boundRef
+                    res = "ok: found \(boundRef) -> $\(asName) (\(first.desc))"
+                } else {
+                    res = "ok: found \(boundRef) (\(first.desc))"
+                }
+            } else {
+                res = "ERROR: find matched 0 elements (query='\(q)', role='\(role)')"
+            }
+        case "find_and_press":
+            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
+            guard pid > 0 else { res = "ERROR: pid is required for find_and_press"; break }
+            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let q = (step["query"] as? String) ?? ""
+            let role = (step["role"] as? String) ?? ""
+            let act = (step["action"] as? String) ?? ""
+            let f = findMatchesInWindow(pid, window: win, query: q, role: role, actionable: true,
+                                        limit: 3, maxNodes: 1500, depth: 16, reset: false)
+            if let err = f.error {
+                res = err
+            } else if let first = f.matches.first {
+                res = toolPress("@\(first.ref)", action: act)
+            } else {
+                res = "ERROR: find_and_press matched 0 actionable elements (query='\(q)', role='\(role)')"
+            }
+        case "find_and_set":
+            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
+            guard pid > 0 else { res = "ERROR: pid is required for find_and_set"; break }
+            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let q = (step["query"] as? String) ?? ""
+            let role = (step["role"] as? String) ?? ""
+            let txt = (step["text"] as? String) ?? ""
+            let f = findMatchesInWindow(pid, window: win, query: q, role: role, actionable: true,
+                                        limit: 5, maxNodes: 1500, depth: 16, reset: false)
+            if let err = f.error {
+                res = err
+            } else if let target = f.matches.first(where: { $0.settable }) ?? f.matches.first {
+                res = toolSet("@\(target.ref)", text: txt)
+            } else {
+                res = "ERROR: find_and_set matched 0 elements (query='\(q)', role='\(role)')"
+            }
+        case "assert":
+            let ref = resolveVarRef((step["ref"] as? String) ?? "")
+            let expected = (step["contains"] as? String) ?? ""
+            guard let el = resolve(ref) else {
+                res = "ERROR: assert unknown ref \(ref)"
+                break
+            }
+            let d = describe(el).text
+            let val = axString(el, kAXValueAttribute as String) ?? ""
+            if expected.isEmpty || d.localizedCaseInsensitiveContains(expected) || val.localizedCaseInsensitiveContains(expected) {
+                res = "ok: assert passed on \(ref) (\(clamp(d, 60)))"
+            } else {
+                res = "ERROR: assert failed on \(ref); expected '\(expected)', got '\(clamp(d, 80))'"
+            }
+        case "shot":
+            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
+            guard pid > 0 else { res = "ERROR: pid is required for shot"; break }
+            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let path = step["path"] as? String
+            let ocr = (step["ocr"] as? Bool) ?? false
+            res = toolShot(pid, windowIdx: win, path: path, ocr: ocr)
+        default:
+            res = "ERROR: unknown batch op '\(op)'"
+        }
+
+        let failed = res.hasPrefix("ERROR")
+        if failed { failCount += 1 } else { okCount += 1 }
+        lines.append("[\(i + 1)/\(steps.count)] \(op): \(oneLine(res))")
+
+        if failed && stopOnError { break }
+        if i + 1 < steps.count && delay > 0 && op != "wait" {
+            if let abortErr = interruptibleSleep(ms: delay) {
+                lines.append("[\(i + 1)/\(steps.count)] ABORTED: \(abortErr)")
+                failCount += 1
+                break
+            }
+        }
+    }
+
+    let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+    let summary = "batch complete: ok=\(okCount) failed=\(failCount) total=\(steps.count) elapsed=\(elapsedMs)ms"
+    if failCount > 0 && stopOnError {
+        return "ERROR: \(summary)\n" + lines.joined(separator: "\n")
+    }
+    return summary + "\n" + lines.joined(separator: "\n")
 }
 
 func resolve(_ ref: String) -> AXUIElement? {
@@ -1075,7 +1412,23 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
     case "tree":
         let pid = pid_t(num("pid", 0))
         guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
-        return textResult(toolTree(pid, window: num("window", 0), limit: num("limit", 300), depth: num("depth", 12)))
+        let r = toolTree(pid, window: num("window", 0), limit: num("limit", 300), depth: num("depth", 12),
+                         query: str("query"), role: str("role"), bounds: flag("bounds"))
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "find":
+        let pid = pid_t(num("pid", 0))
+        guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
+        let r = toolFind(pid, window: num("window", 0), query: str("query"), role: str("role"),
+                         actionable: flag("actionable"), limit: num("limit", 30),
+                         maxNodes: num("max_nodes", 1500), depth: num("depth", 16),
+                         reset: flag("reset_refs"))
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "batch":
+        let steps = (a["steps"] as? [[String: Any]]) ?? []
+        let stopOnError = (a["stop_on_error"] as? Bool) ?? true
+        let delayMs = num("step_delay_ms", 60)
+        let r = toolBatch(steps, stopOnError: stopOnError, stepDelayMs: delayMs)
+        return textResult(r, isError: r.hasPrefix("ERROR"))
     case "press":
         let r = toolPress(str("ref"), action: str("action"))
         return textResult(r, isError: r.hasPrefix("ERROR"))

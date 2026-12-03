@@ -1357,6 +1357,23 @@ const TOOLS = [
     },
   },
   {
+    name: "batch",
+    description:
+      "Execute multiple browser steps (`navigate`, `click`, `type`, `press`, `scroll`, `wait`, `snapshot`) in a single MCP round-trip. Checks emergency stop before every step.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        steps: {
+          type: "array",
+          description: "Ordered array of step objects, each with `op` and tool-specific fields.",
+          items: { type: "object" },
+        },
+        stop_on_error: { type: "boolean", description: "Stop on first error (default true)" },
+      },
+      required: ["steps"],
+    },
+  },
+  {
     name: "quit",
     description: "Close Chrome entirely (stops the browser this server launched).",
     inputSchema: { type: "object", properties: {} },
@@ -1539,6 +1556,43 @@ async function callTool(name, args = {}) {
         return text(`closed tab ${args.index}`);
       }
       throw new Error(`unknown action: ${action}`);
+    }
+    case "batch": {
+      const steps = Array.isArray(args.steps) ? args.steps : [];
+      if (!steps.length) throw new Error("steps array is empty");
+      if (steps.length > 30) throw new Error(`max 30 steps per batch (got ${steps.length})`);
+      const stopOnError = args.stop_on_error !== false;
+      const t0 = Date.now();
+      const results = [];
+      let okCount = 0;
+      let failCount = 0;
+      const allowed = new Set(["navigate", "click", "type", "press", "scroll", "wait", "snapshot", "back"]);
+      for (let i = 0; i < steps.length; i++) {
+        checkEmergencyStop(`batch[${i + 1}]`);
+        const step = steps[i] || {};
+        const op = String(step.op || "").trim().toLowerCase();
+        if (!allowed.has(op)) {
+          failCount++;
+          results.push(`[${i + 1}/${steps.length}] ${op || "?"}: ERROR unknown/disallowed batch op`);
+          if (stopOnError) break;
+          continue;
+        }
+        try {
+          const r = await callTool(op, step);
+          const summary = (r && r.content && r.content[0] && r.content[0].text) || "ok";
+          okCount++;
+          results.push(`[${i + 1}/${steps.length}] ${op}: ${String(summary).replace(/\s+/g, " ").slice(0, 160)}`);
+        } catch (err) {
+          failCount++;
+          results.push(`[${i + 1}/${steps.length}] ${op}: ERROR ${(err && err.message) || err}`);
+          if (stopOnError) break;
+        }
+      }
+      const header = `batch complete: ok=${okCount} failed=${failCount} total=${steps.length} elapsed=${Date.now() - t0}ms`;
+      if (failCount > 0 && stopOnError) {
+        throw new Error(`${header}\n${results.join("\n")}`);
+      }
+      return text(`${header}\n${results.join("\n")}`);
     }
     case "quit": {
       try {
