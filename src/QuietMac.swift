@@ -264,19 +264,36 @@ final class CursorBridge {
         return false
     }
 
-    func emit(kind: String, rect: CGRect?, point: CGPoint? = nil, label: String, app: String, pid: pid_t = 0, wid: CGWindowID = 0) {
-        guard enabled else { return }
-        guard rect != nil || point != nil else { return }
+    func emit(
+        kind: String,
+        rect: CGRect?,
+        point: CGPoint? = nil,
+        label: String,
+        app: String,
+        pid: pid_t = 0,
+        wid: CGWindowID = 0,
+        title: String = "",
+        winRect: CGRect? = nil,
+        silentCursor: Bool = false
+    ) {
+        guard enabled || silentCursor else { return }
+        guard rect != nil || point != nil || silentCursor else { return }
         var payload: [String: Any] = [
             "cmd": "event",
             "kind": kind,
             "label": clamp(oneLine(label), 42),
             "app": app,
+            "source": "mac",
         ]
         if pid > 0 { payload["pid"] = Int(pid) }
         if wid > 0 { payload["wid"] = Int(wid) }
+        if !title.isEmpty { payload["title"] = clamp(oneLine(title), 60) }
+        if silentCursor { payload["silentCursor"] = true }
         if let r = rect {
             payload["rect"] = [Double(r.origin.x), Double(r.origin.y), Double(r.size.width), Double(r.size.height)]
+        }
+        if let wr = winRect, wr.width > 40, wr.height > 40 {
+            payload["winRect"] = [Double(wr.origin.x), Double(wr.origin.y), Double(wr.size.width), Double(wr.size.height)]
         }
         if let p = point {
             payload["x"] = Double(p.x)
@@ -287,6 +304,22 @@ final class CursorBridge {
                 _ = sendRaw(payload, timeoutMs: 90)
             }
         }
+    }
+
+    func touchWindow(pid: pid_t, wid: CGWindowID, title: String, winRect: CGRect?, label: String) {
+        guard pid > 0 || wid > 0 else { return }
+        emit(
+            kind: "inspect",
+            rect: nil,
+            point: nil,
+            label: label,
+            app: pid > 0 ? appName(pid) : "",
+            pid: pid,
+            wid: wid,
+            title: title,
+            winRect: winRect,
+            silentCursor: true
+        )
     }
 
     func command(_ obj: [String: Any], autoStart: Bool = false) -> String? {
@@ -951,6 +984,25 @@ let TOOLS: [[String: Any]] = [
             ],
         ],
     ],
+    [
+        "name": "pip",
+        "description": "Control the Codex-style zero-intrusion multi-window Picture-in-Picture (PiP) live preview (`quiet-cursor`) to watch all windows currently controlled by the Agent (including occluded and virtual-display windows) in Focus or multi-window Grid layout.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "action": ["type": "string", "description": "status (default) | show | hide | toggle | grid | focus | pin | unpin | select | remove | clear | config"],
+                "mode": ["type": "string", "description": "auto (default: show on activity unless user dismissed) | always | manual | off"],
+                "layout": ["type": "string", "description": "auto (default) | focus (single preview + multi-window dock) | grid (2-column live multi-window gallery)"],
+                "size": ["type": "string", "description": "compact | medium (default) | large"],
+                "corner": ["type": "string", "description": "bottom_right (default) | bottom_left | top_right | top_left"],
+                "wid": ["type": "number", "description": "Window ID for action=select or action=remove"],
+                "fps": ["type": "number", "description": "Live capture refresh rate when active (0.5-4.0, default 2.0)"],
+                "idle_timeout": ["type": "number", "description": "Seconds of inactivity before auto-hiding in mode=auto (5-600, default 35)"],
+                "pinned": ["type": "boolean", "description": "Keep PiP open without idle auto-hide"],
+                "auto_follow": ["type": "boolean", "description": "Automatically switch Focus preview to the most recently operated window"],
+            ],
+        ],
+    ],
 ]
 
 func textResult(_ s: String, isError: Bool = false) -> [String: Any] {
@@ -1130,10 +1182,13 @@ func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int,
     if wins.isEmpty { return "ERROR: no AX windows for pid \(pid) (\(appName(pid)))" }
     let idx = max(0, min(window, wins.count - 1))
     let win = wins[idx]
-    let targetWid = resolveWindowIdAndFrame(pid, windowIdx: idx).wid
+    let winInfo = resolveWindowIdAndFrame(pid, windowIdx: idx)
+    let targetWid = winInfo.wid
+    let winTitle = oneLine(axString(win, kAXTitleAttribute as String) ?? "")
+    CursorBridge.shared.touchWindow(pid: pid, wid: targetWid, title: winTitle, winRect: winInfo.frame ?? axFrame(win), label: "读取控件树")
 
     var out: [String] = []
-    out.append("app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? ""))")
+    out.append("app: \(appName(pid)) (\(pid)) window \(idx): \(winTitle)")
     var budget = max(20, min(limit, 3000))
     walk(win, pid: pid, wid: targetWid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out, includeBounds: bounds)
 
@@ -1168,6 +1223,11 @@ func findMatchesInWindow(_ pid: pid_t, window: Int, query: String, role: String,
     let winInfo = resolveWindowIdAndFrame(pid, windowIdx: idx)
     let targetWid = winInfo.wid
     let winFrame = winInfo.frame ?? axFrame(win)
+    let winTitle = oneLine(axString(win, kAXTitleAttribute as String) ?? "")
+    let findLabel = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ? (role.isEmpty ? "检索控件" : "检索 \(role)")
+        : "查找 · \(clamp(oneLine(query), 20))"
+    CursorBridge.shared.touchWindow(pid: pid, wid: targetWid, title: winTitle, winRect: winFrame, label: findLabel)
 
     let capMatches = max(1, min(limit, 200))
     let poolCap = max(capMatches * 6, 150)
@@ -1835,7 +1895,15 @@ func captureWindowSilent(_ pid: pid_t, windowIdx: Int, path: String?) -> (wid: C
 func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool, ocrBoxes: Bool = false) -> String {
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
     let info = resolveWindowIdAndFrame(pid, windowIdx: windowIdx)
-    CursorBridge.shared.emit(kind: "shot", rect: info.frame, label: (ocr || ocrBoxes) ? "静音截屏 + OCR" : "静音截屏", app: appName(pid), pid: pid, wid: info.wid)
+    CursorBridge.shared.emit(
+        kind: "shot",
+        rect: info.frame,
+        label: (ocr || ocrBoxes) ? "静音截屏 + OCR" : "静音截屏",
+        app: appName(pid),
+        pid: pid,
+        wid: info.wid,
+        winRect: info.frame
+    )
     let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: path)
     if let err = cap.error { return err }
     let out = cap.path!
@@ -1921,7 +1989,23 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
     }
 
     if highlight, let r = firstRect {
-        CursorBridge.shared.emit(kind: "highlight", rect: r, label: qLower.isEmpty ? "OCR 定位 \(capped.count) 项" : "OCR · \(query)", app: appName(pid), pid: pid, wid: cap.wid)
+        CursorBridge.shared.emit(
+            kind: "highlight",
+            rect: r,
+            label: qLower.isEmpty ? "OCR 定位 \(capped.count) 项" : "OCR · \(query)",
+            app: appName(pid),
+            pid: pid,
+            wid: cap.wid,
+            winRect: cap.frame
+        )
+    } else {
+        CursorBridge.shared.touchWindow(
+            pid: pid,
+            wid: cap.wid,
+            title: "",
+            winRect: cap.frame,
+            label: qLower.isEmpty ? "OCR 扫描" : "OCR · \(clamp(oneLine(query), 20))"
+        )
     }
 
     let summary = outLines.first ?? "(0 matches; total_ocr_boxes=\(allBoxes.count))"
@@ -1978,6 +2062,27 @@ func toolCursor(_ a: [String: Any]) -> String {
         let ping = bridge.command(["cmd": "ping"], autoStart: false) ?? "not running"
         return "enabled: \(bridge.enabled)\nsocket: \(bridge.socketPath)\ndaemon: \(ping)"
     }
+}
+
+func toolPiP(_ a: [String: Any]) -> String {
+    let action = ((a["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var cmd: [String: Any] = ["cmd": "pip", "action": action]
+    if let m = a["mode"] as? String, !m.isEmpty { cmd["mode"] = m }
+    if let l = a["layout"] as? String, !l.isEmpty { cmd["layout"] = l }
+    if let s = a["size"] as? String, !s.isEmpty { cmd["size"] = s }
+    if let c = a["corner"] as? String, !c.isEmpty { cmd["corner"] = c }
+    if let w = (a["wid"] as? NSNumber)?.intValue, w > 0 { cmd["wid"] = w }
+    if let f = (a["fps"] as? NSNumber)?.doubleValue { cmd["fps"] = f }
+    if let t = (a["idle_timeout"] as? NSNumber)?.doubleValue { cmd["idleTimeout"] = t }
+    if let p = a["pinned"] as? Bool { cmd["pinned"] = p }
+    if let af = a["auto_follow"] as? Bool { cmd["autoFollow"] = af }
+
+    let shouldAutoStart = !["hide", "off", "clear"].contains(action)
+    let reply = CursorBridge.shared.command(cmd, autoStart: shouldAutoStart)
+    if let reply = reply {
+        return reply
+    }
+    return "pip: daemon not running (call `pip(action: \"show\")` or run any window action to start it)"
 }
 
 func toolControl(_ a: [String: Any]) -> String {
@@ -2089,6 +2194,9 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         return textResult(toolCursor(a))
     case "control":
         let r = toolControl(a)
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "pip":
+        let r = toolPiP(a)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     default:
         return textResult("ERROR: unknown tool \(name)", isError: true)
