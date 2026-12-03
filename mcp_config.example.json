@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "quiet-mac": {
+      "command": "/ABSOLUTE/PATH/TO/quiet-computer-use/bin/quiet-mac"
+    },
+    "quiet-display": {
+      "command": "/bin/sh",
+      "args": [
+        "/ABSOLUTE/PATH/TO/quiet-computer-use/mcp/run-node.sh",
+        "/ABSOLUTE/PATH/TO/quiet-computer-use/mcp/quiet-display-mcp.mjs"
+      ]
+    },
+    "quiet-browser": {
+      "command": "/bin/sh",
+      "args": [
+        "/ABSOLUTE/PATH/TO/quiet-computer-use/mcp/run-node.sh",
+        "/ABSOLUTE/PATH/TO/quiet-computer-use/mcp/quiet-browser-mcp.mjs"
+      ],
+      "env": {
+        "PI_BROWSER_HEADLESS": "0",
+        "PI_BROWSER_QUIET": "1"
+      }
+    }
+  }
+}

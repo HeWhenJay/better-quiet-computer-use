@@ -1,0 +1,16 @@
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Compiled local binaries (build with ./scripts/build.sh)
+bin/
+
+# Machine-specific MCP config containing absolute paths (generate with ./scripts/install.sh)
+mcp_config.json
+
+# Logs and temporary artifacts
+*.log
+tmp/
+.tmp/

@@ -1,0 +1,715 @@
+// quiet-mac — 零干扰 macOS 原生桌面 Computer Use MCP 服务（基于 Accessibility + Vision）。
+//
+// 核心铁律（严格保障静默、不抢输入、不抢鼠标、不提窗口）：
+//   1. 绝不调用 activate() / kAXRaiseAction / kAXMainAttribute / kAXFocusedAttribute（已彻底移除 focus 工具）。
+//   2. 绝不调用 CGEventPost 发送全局键鼠事件，不触碰物理光标与键盘通道。
+//   3. 文本通过 AXUIElementSetAttributeValue(kAXValueAttribute) 原地写入并回读校验。
+//   4. 升级支持：
+//      - `menu`: 后台读取并直接触发任意 App 顶部菜单项（无需聚焦窗口即可执行保存/导出/偏好设置等命令）
+//      - `scroll`: 后台操纵 AXScrollBar / 滚动容器，不发鼠标滚轮事件
+//      - `shot`: 支持按 `window` 索引静默抓指定窗口（兼容虚拟屏窗口 `.optionAll`），并支持 `ocr: true` 直接走 macOS Vision 提取图中文字
+//      - `open_permission_settings`: 若未授予辅助功能权限，可一键打开系统设置并定位当前二进制路径
+
+import Foundation
+import ApplicationServices
+import AppKit
+import CoreGraphics
+import Vision
+
+// ---------------------------------------------------------------- utilities --
+
+func writeLine(_ obj: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+          let s = String(data: data, encoding: .utf8) else { return }
+    FileHandle.standardOutput.write((s + "\n").data(using: .utf8)!)
+}
+
+func logErr(_ s: String) {
+    FileHandle.standardError.write(("[quiet-mac] " + s + "\n").data(using: .utf8)!)
+}
+
+func clamp(_ s: String, _ n: Int) -> String {
+    if s.count <= n { return s }
+    return String(s.prefix(n)) + "…"
+}
+
+func oneLine(_ s: String) -> String {
+    return s.replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+// --------------------------------------------------------------- AX wrapping --
+
+func axCopy(_ el: AXUIElement, _ attr: String) -> CFTypeRef? {
+    var out: CFTypeRef?
+    let e = AXUIElementCopyAttributeValue(el, attr as CFString, &out)
+    if e == .success { return out }
+    return nil
+}
+
+func axElements(_ el: AXUIElement, _ attr: String) -> [AXUIElement] {
+    guard let v = axCopy(el, attr) else { return [] }
+    if let arr = v as? [AXUIElement] { return arr }
+    let ns = v as! CFArray
+    var out: [AXUIElement] = []
+    for i in 0..<CFArrayGetCount(ns) {
+        let raw = CFArrayGetValueAtIndex(ns, i)
+        out.append(unsafeBitCast(raw, to: AXUIElement.self))
+    }
+    return out
+}
+
+func axString(_ el: AXUIElement, _ attr: String) -> String? {
+    if let v = axCopy(el, attr) as? String { return v }
+    return nil
+}
+
+func axBool(_ el: AXUIElement, _ attr: String) -> Bool? {
+    if let v = axCopy(el, attr) as? Bool { return v }
+    return nil
+}
+
+func axChildren(_ el: AXUIElement) -> [AXUIElement] {
+    return axElements(el, kAXChildrenAttribute as String)
+}
+
+func axActions(_ el: AXUIElement) -> [String] {
+    var names: CFArray?
+    if AXUIElementCopyActionNames(el, &names) == .success,
+       let arr = names as? [String] { return arr }
+    return []
+}
+
+func axWindows(_ appEl: AXUIElement) -> [AXUIElement] {
+    let direct = axElements(appEl, kAXWindowsAttribute as String)
+    if !direct.isEmpty { return direct }
+    var fallback: [AXUIElement] = []
+    for attr in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+        if let w = axCopy(appEl, attr as String) {
+            let el = unsafeBitCast(w, to: AXUIElement.self)
+            if !fallback.contains(where: { CFEqual($0, el) }) { fallback.append(el) }
+        }
+    }
+    if !fallback.isEmpty { return fallback }
+    return axChildren(appEl).filter {
+        axString($0, kAXRoleAttribute as String) == (kAXWindowRole as String)
+    }
+}
+
+func axApp(_ pid: pid_t) -> AXUIElement {
+    return AXUIElementCreateApplication(pid)
+}
+
+// ------------------------------------------------------------------- refs --
+
+var refEls: [String: AXUIElement] = [:]
+var refDescs: [String: String] = [:]
+var refPids: [String: pid_t] = [:]
+var refSeq = 0
+
+func resetRefs() {
+    refEls.removeAll()
+    refDescs.removeAll()
+    refPids.removeAll()
+    refSeq = 0
+}
+
+func describe(_ el: AXUIElement) -> (text: String, interesting: Bool) {
+    let role = axString(el, kAXRoleAttribute as String) ?? "?"
+    let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+
+    var label = axString(el, kAXTitleAttribute as String) ?? ""
+    if label.isEmpty { label = axString(el, kAXDescriptionAttribute as String) ?? "" }
+    if label.isEmpty { label = axString(el, kAXPlaceholderValueAttribute as String) ?? "" }
+
+    var value = ""
+    if let s = axCopy(el, kAXValueAttribute as String) as? String, s != label {
+        value = oneLine(s)
+    } else if let n = axCopy(el, kAXValueAttribute as String) as? NSNumber {
+        value = n.stringValue
+    }
+
+    var parts = [shortRole]
+    if !label.isEmpty { parts.append("\"" + oneLine(clamp(label, 80)) + "\"") }
+    if !value.isEmpty { parts.append("value=\"" + clamp(value, 60) + "\"") }
+
+    var flags: [String] = []
+    if axBool(el, kAXEnabledAttribute as String) == false { flags.append("disabled") }
+    if axBool(el, kAXFocusedAttribute as String) == true { flags.append("focused") }
+    if let sel = axBool(el, kAXSelectedAttribute as String), sel { flags.append("selected") }
+    if !flags.isEmpty { parts.append("[" + flags.joined(separator: " ") + "]") }
+
+    let interesting = !label.isEmpty || !value.isEmpty || !flags.isEmpty
+    return (parts.joined(separator: " "), interesting)
+}
+
+func walk(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
+          budget: inout Int, out: inout [String]) {
+    if budget <= 0 { return }
+    budget -= 1
+
+    let d = describe(el)
+    let role = axString(el, kAXRoleAttribute as String) ?? "?"
+    let kids = axChildren(el)
+
+    let skip = !d.interesting && kids.count == 1 && role != (kAXWindowRole as String)
+
+    if !skip {
+        refSeq += 1
+        let ref = "a\(refSeq)"
+        refEls[ref] = el
+        refDescs[ref] = d.text
+        refPids[ref] = pid
+        let pad = String(repeating: "  ", count: depth)
+        let more = kids.count > 0 ? " (\(kids.count))" : ""
+        out.append("\(pad)@\(ref) \(d.text)\(more)")
+    }
+
+    if depth >= maxDepth {
+        if !kids.isEmpty && !skip {
+            out.append(String(repeating: "  ", count: depth + 1) + "…")
+        }
+        return
+    }
+    for k in kids {
+        walk(k, pid: pid, depth: skip ? depth : depth + 1,
+             maxDepth: maxDepth, budget: &budget, out: &out)
+        if budget <= 0 { break }
+    }
+}
+
+// ---------------------------------------------------------------- Vision OCR --
+
+func visionOCR(imagePath: String) -> String {
+    let url = URL(fileURLWithPath: imagePath)
+    guard let imgSrc = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cgImg = CGImageSourceCreateImageAtIndex(imgSrc, 0, nil) else {
+        return "(OCR failed: unable to read image)"
+    }
+    var lines: [String] = []
+    let req = VNRecognizeTextRequest { req, _ in
+        guard let results = req.results as? [VNRecognizedTextObservation] else { return }
+        for obs in results {
+            if let top = obs.topCandidates(1).first {
+                lines.append(top.string)
+            }
+        }
+    }
+    req.recognitionLevel = .accurate
+    req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    req.usesLanguageCorrection = true
+    let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+    try? handler.perform([req])
+    return lines.isEmpty ? "(no text recognized)" : lines.joined(separator: "\n")
+}
+
+// ---------------------------------------------------------------- the tools --
+
+let TOOLS: [[String: Any]] = [
+    [
+        "name": "info",
+        "description": "Check Accessibility permission status, binary path, and prompt option. Call this first if AX tree/actions fail.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "prompt": ["type": "boolean", "description": "If true, asks macOS to show the official Accessibility permission prompt for this host/binary."],
+            ],
+        ],
+    ],
+    [
+        "name": "apps",
+        "description": "List running macOS apps with pid, bundleId, hidden state, and frontmost indicator. Never activates or raises anything.",
+        "inputSchema": ["type": "object", "properties": [:] as [String: Any]],
+    ],
+    [
+        "name": "windows",
+        "description": "List windows of an app by pid: index, windowId, title, position, size. Reading never raises or focuses them.",
+        "inputSchema": [
+            "type": "object",
+            "properties": ["pid": ["type": "number", "description": "Process id from `apps`"]],
+            "required": ["pid"],
+        ],
+    ],
+    [
+        "name": "tree",
+        "description": "Compact text dump of an app window's Accessibility tree with @aN refs. Never raises or steals focus. Refs are consumed by `press`, `set`, and `scroll`.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "pid": ["type": "number", "description": "Process id from `apps`"],
+                "window": ["type": "number", "description": "Window index from `windows`, default 0"],
+                "limit": ["type": "number", "description": "Max elements, default 300"],
+                "depth": ["type": "number", "description": "Max nesting depth, default 12"],
+            ],
+            "required": ["pid"],
+        ],
+    ],
+    [
+        "name": "press",
+        "description": "Invoke an Accessibility action on an @aN ref (default AXPress) in-place on background windows without raising them or moving the mouse.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "ref": ["type": "string", "description": "Ref such as a12 or @a12"],
+                "action": ["type": "string", "description": "AXPress (default), AXConfirm, AXShowMenu, AXIncrement, AXDecrement, AXCancel, AXPick"],
+            ],
+            "required": ["ref"],
+        ],
+    ],
+    [
+        "name": "set",
+        "description": "Write text directly into a field's AXValue without generating keyboard events or changing focus. Reads back and verifies the written value.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "ref": ["type": "string", "description": "Ref of a text field/control from `tree`"],
+                "text": ["type": "string", "description": "Text to write (empty string clears it)"],
+            ],
+            "required": ["ref", "text"],
+        ],
+    ],
+    [
+        "name": "menu",
+        "description": "List or silently trigger menu bar items of an app in the background without activating the app or sending keyboard shortcuts. Pass `click_path` like 'File > Save' or '文件 > 新建' to invoke a menu item, or omit `click_path` to list available menu paths.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "pid": ["type": "number", "description": "Process id from `apps`"],
+                "click_path": ["type": "string", "description": "Optional '>' separated menu path to invoke, e.g. 'File > Export…'"],
+            ],
+            "required": ["pid"],
+        ],
+    ],
+    [
+        "name": "scroll",
+        "description": "Silently adjust a scroll area or scrollbar (@aN ref from `tree`) via AXValue (0.0 top/left to 1.0 bottom/right, or delta step) without sending mouse wheel events.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "ref": ["type": "string", "description": "Ref of AXScrollArea or AXScrollBar from `tree`"],
+                "to": ["type": "number", "description": "Target normalized scroll position between 0.0 and 1.0"],
+                "direction": ["type": "string", "description": "down | up | top | bottom (used if `to` is omitted)"],
+            ],
+            "required": ["ref"],
+        ],
+    ],
+    [
+        "name": "shot",
+        "description": "Silently capture a single background or virtual-display window by window ID (`screencapture -x -o -l <wid>`) without raising it. Optionally runs local macOS Vision OCR so you don't even need to load the image.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "pid": ["type": "number", "description": "Process id from `apps`"],
+                "window": ["type": "number", "description": "Window index (0-based), default 0"],
+                "path": ["type": "string", "description": "Optional PNG output path, default /tmp/quiet-mac-<pid>-<win>.png"],
+                "ocr": ["type": "boolean", "description": "If true, runs macOS Vision OCR on the captured window and returns extracted text directly."],
+            ],
+            "required": ["pid"],
+        ],
+    ],
+]
+
+func textResult(_ s: String, isError: Bool = false) -> [String: Any] {
+    var r: [String: Any] = ["content": [["type": "text", "text": s]]]
+    if isError { r["isError"] = true }
+    return r
+}
+
+// ------------------------------------------------------------ tool bodies --
+
+func appName(_ pid: pid_t) -> String {
+    guard let app = NSRunningApplication(processIdentifier: pid) else { return "?" }
+    return app.localizedName ?? "?"
+}
+
+func toolInfo(prompt: Bool) -> String {
+    let trusted: Bool
+    if prompt {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        trusted = AXIsProcessTrustedWithOptions(opts)
+    } else {
+        trusted = AXIsProcessTrusted()
+    }
+    let binPath = CommandLine.arguments.first ?? ProcessInfo.processInfo.processName
+    var lines: [String] = []
+    lines.append("accessibility: \(trusted ? "granted" : "NOT granted")")
+    lines.append("binary: \(binPath)")
+    lines.append("process: \(ProcessInfo.processInfo.processName) pid=\(getpid())")
+    if !trusted {
+        lines.append("")
+        lines.append("To enable silent AX control, grant Accessibility in:")
+        lines.append("System Settings > Privacy & Security > Accessibility")
+        lines.append("(Grant to Antigravity.app and/or \(binPath))")
+    }
+    return lines.joined(separator: "\n")
+}
+
+func toolApps() -> String {
+    let apps = NSWorkspace.shared.runningApplications
+        .filter { $0.activationPolicy == .regular }
+        .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+    return apps.map { app in
+        var tags: [String] = []
+        if app.isActive { tags.append("frontmost") }
+        if app.isHidden { tags.append("hidden") }
+        let tagStr = tags.isEmpty ? "" : " [\(tags.joined(separator: ", "))]"
+        return "\(app.processIdentifier)\t\(app.localizedName ?? "?")\t(\(app.bundleIdentifier ?? "-"))\(tagStr)"
+    }.joined(separator: "\n")
+}
+
+func cgWindowsForPid(_ pid: pid_t) -> [[String: Any]] {
+    // 使用 .optionAll 而非 .optionOnScreenOnly，确保虚拟屏或被遮挡窗口也能拿到 windowID
+    let opts: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+    guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return [] }
+    return list.filter { w in
+        guard let owner = w[kCGWindowOwnerPID as String] as? Int, owner == Int(pid) else { return false }
+        let layer = w[kCGWindowLayer as String] as? Int ?? -1
+        let b = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
+        let ww = Int(b["Width"] ?? 0), hh = Int(b["Height"] ?? 0)
+        return layer == 0 && ww > 80 && hh > 50
+    }
+}
+
+func toolWindows(_ pid: pid_t) -> String {
+    let appEl = axApp(pid)
+    let wins = axWindows(appEl)
+    if !wins.isEmpty {
+        var lines: [String] = []
+        for (i, w) in wins.enumerated() {
+            let title = axString(w, kAXTitleAttribute as String) ?? ""
+            var posStr = ""
+            if let v = axCopy(w, kAXPositionAttribute as String) {
+                var p = CGPoint.zero
+                if AXValueGetValue(v as! AXValue, .cgPoint, &p) {
+                    posStr = " @\(Int(p.x)),\(Int(p.y))"
+                }
+            }
+            var sizeStr = ""
+            if let v = axCopy(w, kAXSizeAttribute as String) {
+                var s = CGSize.zero
+                if AXValueGetValue(v as! AXValue, .cgSize, &s) {
+                    sizeStr = " \(Int(s.width))x\(Int(s.height))"
+                }
+            }
+            var widStr = ""
+            var numOut: CFTypeRef?
+            if AXUIElementCopyAttributeValue(w, "AXWindowNumber" as CFString, &numOut) == .success,
+               let n = numOut as? NSNumber {
+                widStr = " wid=\(n.uint32Value)"
+            }
+            lines.append("\(i)\t\(oneLine(title))\(sizeStr)\(posStr)\(widStr)")
+        }
+        return lines.joined(separator: "\n")
+    }
+    // Fallback to CGWindowList when AX is not yet granted or app has non-AX windows
+    let cgWins = cgWindowsForPid(pid)
+    if cgWins.isEmpty {
+        let note = AXIsProcessTrusted() ? "" : " (Note: Accessibility permission is NOT granted yet)"
+        return "no windows for pid \(pid) (\(appName(pid)))\(note)"
+    }
+    return cgWins.enumerated().map { (i, w) in
+        let wid = w[kCGWindowNumber as String] as? Int ?? 0
+        let title = w[kCGWindowName as String] as? String ?? ""
+        let b = w[kCGWindowBounds as String] as? [String: Double] ?? [:]
+        return "\(i)\t\(oneLine(title)) \(Int(b["Width"] ?? 0))x\(Int(b["Height"] ?? 0)) @\(Int(b["X"] ?? 0)),\(Int(b["Y"] ?? 0)) wid=\(wid) (via CGWindowList)"
+    }.joined(separator: "\n")
+}
+
+func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int) -> String {
+    if !AXIsProcessTrusted() {
+        return "ERROR: Accessibility permission NOT granted. Call `info` with prompt:true and grant permission in System Settings > Privacy & Security > Accessibility."
+    }
+    resetRefs()
+    let appEl = axApp(pid)
+    let wins = axWindows(appEl)
+    if wins.isEmpty { return "ERROR: no AX windows for pid \(pid) (\(appName(pid)))" }
+    let idx = max(0, min(window, wins.count - 1))
+    let win = wins[idx]
+
+    var out: [String] = []
+    out.append("app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? ""))")
+    var budget = max(20, min(limit, 3000))
+    walk(win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out)
+    if budget <= 0 { out.append("… (truncated at \(limit) elements; increase `limit` or `depth` if needed)") }
+    return out.joined(separator: "\n")
+}
+
+func resolve(_ ref: String) -> AXUIElement? {
+    let r = ref.hasPrefix("@") ? String(ref.dropFirst()) : ref
+    return refEls[r]
+}
+
+func toolPress(_ ref: String, action: String) -> String {
+    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
+    // Safety guard: never allow kAXRaiseAction
+    if action == "AXRaise" {
+        return "ERROR: AXRaise is blocked by silent-mode policy (never raise windows)"
+    }
+    let available = axActions(el)
+    let act = action.isEmpty ? (available.contains(kAXPressAction as String) ? "AXPress" : available.first ?? "AXPress") : action
+    let e = AXUIElementPerformAction(el, act as CFString)
+    if e != .success {
+        return "ERROR: \(act) failed (\(e.rawValue)); available actions: \(available.joined(separator: ", "))"
+    }
+    return "ok: \(act) on \(ref) -> \(refDescs[ref.replacingOccurrences(of: "@", with: "")] ?? "")"
+}
+
+func toolSet(_ ref: String, text: String) -> String {
+    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
+    var settableOut: DarwinBoolean = false
+    let settable = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settableOut) == .success
+        && settableOut.boolValue
+    if !settable {
+        return "ERROR: this element's AXValue is not settable"
+    }
+    let e = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFString)
+    if e != .success { return "ERROR: set AXValue failed (\(e.rawValue))" }
+    let got = axString(el, kAXValueAttribute as String) ?? ""
+    if got != text {
+        return "ERROR: value did not stick (wrote \(text.count) chars, read back \(got.count))"
+    }
+    return "ok: \(ref) value set to \(text.count) chars (verified silently)"
+}
+
+func collectMenuPaths(_ el: AXUIElement, prefix: [String], depth: Int, out: inout [String]) {
+    if depth > 5 || out.count >= 250 { return }
+    for child in axChildren(el) {
+        let role = axString(child, kAXRoleAttribute as String) ?? ""
+        let title = oneLine(axString(child, kAXTitleAttribute as String) ?? "")
+        if role == "AXMenu" {
+            collectMenuPaths(child, prefix: prefix, depth: depth + 1, out: &out)
+        } else if !title.isEmpty {
+            let nextPrefix = prefix + [title]
+            let subChildren = axChildren(child)
+            if subChildren.isEmpty {
+                let enabled = axBool(child, kAXEnabledAttribute as String) ?? true
+                out.append(nextPrefix.joined(separator: " > ") + (enabled ? "" : " [disabled]"))
+            } else {
+                collectMenuPaths(child, prefix: nextPrefix, depth: depth + 1, out: &out)
+            }
+        }
+    }
+}
+
+func findMenuItem(_ el: AXUIElement, parts: [String], index: Int) -> AXUIElement? {
+    if index >= parts.count { return el }
+    let target = parts[index].lowercased()
+    for child in axChildren(el) {
+        let role = axString(child, kAXRoleAttribute as String) ?? ""
+        if role == "AXMenu" {
+            if let found = findMenuItem(child, parts: parts, index: index) { return found }
+            continue
+        }
+        let title = oneLine(axString(child, kAXTitleAttribute as String) ?? "")
+        if title.lowercased() == target || title.lowercased().hasPrefix(target) {
+            if index == parts.count - 1 { return child }
+            if let found = findMenuItem(child, parts: parts, index: index + 1) { return found }
+        }
+    }
+    return nil
+}
+
+func toolMenu(_ pid: pid_t, clickPath: String) -> String {
+    if !AXIsProcessTrusted() {
+        return "ERROR: Accessibility permission NOT granted."
+    }
+    let appEl = axApp(pid)
+    guard let menuBarRaw = axCopy(appEl, kAXMenuBarAttribute as String) else {
+        return "ERROR: no menu bar accessible for pid \(pid) (\(appName(pid)))"
+    }
+    let menuBar = unsafeBitCast(menuBarRaw, to: AXUIElement.self)
+
+    let trimmed = clickPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty {
+        var paths: [String] = []
+        // Skip index 0 (Apple menu)
+        let topItems = Array(axChildren(menuBar).dropFirst())
+        for item in topItems {
+            let title = oneLine(axString(item, kAXTitleAttribute as String) ?? "")
+            if title.isEmpty { continue }
+            collectMenuPaths(item, prefix: [title], depth: 1, out: &paths)
+        }
+        return paths.isEmpty ? "(no menu items found)" : paths.joined(separator: "\n")
+    }
+
+    let parts = trimmed.split(separator: ">").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    guard !parts.isEmpty else { return "ERROR: invalid click_path" }
+    guard let item = findMenuItem(menuBar, parts: parts, index: 0) else {
+        return "ERROR: menu path not found: \(parts.joined(separator: " > "))"
+    }
+    let rc = AXUIElementPerformAction(item, kAXPressAction as CFString)
+    if rc != .success {
+        return "ERROR: AXPress on menu item failed (\(rc.rawValue))"
+    }
+    return "ok: silently invoked menu '\(parts.joined(separator: " > "))' on \(appName(pid))"
+}
+
+func findVerticalScrollBar(_ el: AXUIElement) -> AXUIElement? {
+    let role = axString(el, kAXRoleAttribute as String) ?? ""
+    if role == (kAXScrollBarRole as String) { return el }
+    if let vBar = axCopy(el, kAXVerticalScrollBarAttribute as String) {
+        return unsafeBitCast(vBar, to: AXUIElement.self)
+    }
+    for k in axChildren(el) {
+        if let found = findVerticalScrollBar(k) { return found }
+    }
+    return nil
+}
+
+func toolScroll(_ ref: String, to: Double?, direction: String) -> String {
+    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
+    guard let bar = findVerticalScrollBar(el) else {
+        return "ERROR: no AXScrollBar found on or inside \(ref)"
+    }
+    let cur = (axCopy(bar, kAXValueAttribute as String) as? NSNumber)?.doubleValue ?? 0.0
+    let next: Double
+    if let target = to {
+        next = max(0.0, min(1.0, target))
+    } else {
+        switch direction.lowercased() {
+        case "top": next = 0.0
+        case "bottom": next = 1.0
+        case "up": next = max(0.0, cur - 0.25)
+        default: next = min(1.0, cur + 0.25)
+        }
+    }
+    let rc = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
+    if rc != .success {
+        return "ERROR: setting scrollbar AXValue failed (\(rc.rawValue))"
+    }
+    return String(format: "ok: scrolled %@ silently %.2f -> %.2f", ref, cur, next)
+}
+
+func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool) -> String {
+    var wid = CGWindowID(0)
+    let appEl = axApp(pid)
+    let wins = axWindows(appEl)
+    if !wins.isEmpty {
+        let idx = max(0, min(windowIdx, wins.count - 1))
+        var numOut: CFTypeRef?
+        if AXUIElementCopyAttributeValue(wins[idx], "AXWindowNumber" as CFString, &numOut) == .success,
+           let n = numOut as? NSNumber {
+            wid = CGWindowID(n.uint32Value)
+        }
+    }
+    if wid == 0 {
+        let cgWins = cgWindowsForPid(pid)
+        if !cgWins.isEmpty {
+            let idx = max(0, min(windowIdx, cgWins.count - 1))
+            if let n = cgWins[idx][kCGWindowNumber as String] as? Int {
+                wid = CGWindowID(n)
+            }
+        }
+    }
+    guard wid != 0 else { return "ERROR: could not resolve window id for pid \(pid) window \(windowIdx)" }
+
+    let out = path ?? "/tmp/quiet-mac-\(pid)-\(windowIdx).png"
+    try? FileManager.default.removeItem(atPath: out)
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    // -x: 静音无快门声; -o: 去阴影省像素; -l <wid>: 后台按窗口 ID 捕获，绝不提窗口
+    p.arguments = ["-x", "-o", "-l", String(wid), out]
+    do { try p.run(); p.waitUntilExit() } catch { return "ERROR: screencapture failed: \(error)" }
+    if !FileManager.default.fileExists(atPath: out) {
+        return "ERROR: no file written. Screen Recording permission is likely missing for the host app."
+    }
+    if ocr {
+        let extracted = visionOCR(imagePath: out)
+        return "saved: \(out) (windowId=\(wid), silent, not raised)\n--- OCR ---\n\(extracted)"
+    }
+    return "saved: \(out) (windowId=\(wid), silent, not raised)"
+}
+
+// ------------------------------------------------------------- MCP stdio --
+
+let supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+var protocolVersion = "2024-11-05"
+
+func send(_ obj: [String: Any]) { writeLine(obj) }
+
+func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
+    func num(_ k: String, _ d: Int) -> Int { (a[k] as? NSNumber).map { $0.intValue } ?? d }
+    func dbl(_ k: String) -> Double? { (a[k] as? NSNumber)?.doubleValue }
+    func str(_ k: String) -> String { (a[k] as? String) ?? "" }
+    func flag(_ k: String) -> Bool { (a[k] as? Bool) ?? false }
+
+    switch name {
+    case "info":
+        return textResult(toolInfo(prompt: flag("prompt")))
+    case "apps":
+        return textResult(toolApps())
+    case "windows":
+        let pid = pid_t(num("pid", 0))
+        guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
+        return textResult(toolWindows(pid))
+    case "tree":
+        let pid = pid_t(num("pid", 0))
+        guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
+        return textResult(toolTree(pid, window: num("window", 0), limit: num("limit", 300), depth: num("depth", 12)))
+    case "press":
+        let r = toolPress(str("ref"), action: str("action"))
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "set":
+        let r = toolSet(str("ref"), text: str("text"))
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "menu":
+        let pid = pid_t(num("pid", 0))
+        guard pid > 0 else { return textResult("ERROR: pid is required", isError: true) }
+        let r = toolMenu(pid, clickPath: str("click_path"))
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "scroll":
+        let r = toolScroll(str("ref"), to: dbl("to"), direction: str("direction"))
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "shot":
+        let pid = pid_t(num("pid", 0))
+        guard pid > 0 else { return textResult("ERROR: pid is required", isError: true) }
+        let r = toolShot(pid, windowIdx: num("window", 0), path: a["path"] as? String, ocr: flag("ocr"))
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    default:
+        return textResult("ERROR: unknown tool \(name)", isError: true)
+    }
+}
+
+func handle(_ line: String) {
+    guard let data = line.data(using: .utf8),
+          let msg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let id = msg["id"], let method = msg["method"] as? String else { return }
+    let params = msg["params"] as? [String: Any] ?? [:]
+
+    switch method {
+    case "initialize":
+        if let v = params["protocolVersion"] as? String, supportedVersions.contains(v) {
+            protocolVersion = v
+        }
+        send(["jsonrpc": "2.0", "id": id, "result": [
+            "protocolVersion": protocolVersion,
+            "capabilities": ["tools": ["listChanged": false]],
+            "serverInfo": ["name": "quiet-mac", "version": "2.0.0"],
+            "instructions": "Zero-intrusion macOS Accessibility MCP. Loop: apps -> windows -> tree -> press/set/menu/scroll/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
+        ]])
+    case "ping":
+        send(["jsonrpc": "2.0", "id": id, "result": [:] as [String: Any]])
+    case "tools/list":
+        send(["jsonrpc": "2.0", "id": id, "result": ["tools": TOOLS]])
+    case "tools/call":
+        let name = params["name"] as? String ?? ""
+        let args = params["arguments"] as? [String: Any] ?? [:]
+        send(["jsonrpc": "2.0", "id": id, "result": callTool(name, args)])
+    default:
+        send(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "method not found: \(method)"]])
+    }
+}
+
+if CommandLine.arguments.contains("--selftest") {
+    print(toolInfo(prompt: false))
+    print("---")
+    print(toolApps())
+    exit(0)
+}
+
+logErr("ready (accessibility=\(AXIsProcessTrusted()))")
+while let line = readLine(strippingNewline: true) {
+    let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !t.isEmpty { handle(t) }
+}

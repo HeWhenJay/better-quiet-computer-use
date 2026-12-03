@@ -1,0 +1,135 @@
+# Quiet Computer Use（零打扰静默 macOS Computer Use 插件）
+
+[English](./README.md) | **简体中文**
+
+专为 **Antigravity** 及其他支持 MCP 的 AI Agent 打造的**零打扰、100% 静默 macOS 桌面操控与虚拟屏浏览器自动化插件**。
+
+> [!IMPORTANT]
+> **平台实测说明**：本项目**仅在 macOS 上实测过**（实测环境：macOS 15.3 / Apple Silicon `arm64`）。底层直接依赖 macOS 原生框架（`AXUIElement`、`CGVirtualDisplay`、`CoreGraphics`、`AppKit`、`Vision`），**未在 Windows、Linux 或 Intel Mac 上测试**，亦不保证非 macOS 环境的兼容性。
+
+---
+
+## 为什么做 Quiet Computer Use？
+
+常见的桌面自动化工具通常会强行置顶窗口、抢走你的物理鼠标、往你正在打字的前台窗口乱塞键盘事件，或者把虚拟显示器紧贴主屏右边缘导致鼠标一甩就“掉进黑洞”。
+
+**Quiet Computer Use** 围绕“绝对零打扰”设计：
+
+- **绝不抢焦点、绝不置顶窗口**：代码层彻底禁用 `NSRunningApplication.activate`、`AXRaise`、`kAXMainAttribute` 与前台 `open -a`。
+- **绝不触碰物理鼠标与键盘**：不发送全局 `CGEventPost`，不依赖 `cliclick` 或 AppleScript `keystroke`。原生应用控件完全通过 `AXUIElement` 原地操控（`AXPress`、`AXValue` 写入回读校验、`AXMenuBar` 后台菜单调用、`AXScrollBar` 静默滚动）。
+- **右下斜对角防鼠标误入虚拟显示器**：通过 `CGVirtualDisplay` 创建 1920×1080 虚拟屏，并自动摆放在所有物理屏幕右下斜对角偏移 `(maxRightX + 120, maxBottomY + 120)` 处——与物理屏幕**不共享任何水平或垂直边**，物理鼠标绝不会滑入虚拟屏。
+- **任意原生 GUI 与 60fps 真实 Chrome 后台隔离**：支持用 `open -g -j` 无焦点启动任意 macOS 应用或常驻 headful Chrome，并由 0.5 秒轻量守护进程 `quietwin watchdisp` 锁定在虚拟屏中；保持 `visibilityState = "visible"` 与真实 60fps 渲染，主屏 0 像素打扰。
+- **静音单窗截屏 + 本地 Apple Vision OCR**：通过 `screencapture -x -o -l <wid>` 按窗口 ID 后台静音抓取单窗口（兼容虚拟屏窗口），支持开启 `ocr: true` 直接调用 macOS 本地 Vision 引擎提取中/英文文本，大幅节省视觉 Token。
+- **零外部第三方依赖**：纯原生 Swift / Objective-C 编译二进制 + 零依赖 Node.js（>= 18）MCP 服务，无需 `npm install`。
+
+---
+
+## 架构与三大 MCP 服务
+
+插件内置三个协同工作的 MCP 服务：
+
+| MCP 服务 | 实现源码 | 核心职责 |
+| :--- | :--- | :--- |
+| **`quiet-mac`** | `src/QuietMac.swift` → `bin/quiet-mac` | 基于 macOS 无障碍树的后台原生 App 操控：窗口枚举、紧凑 `@aN` 控件树、`AXPress` 点击、`AXValue` 写入校验、后台顶部菜单触发、无滚轮滚动、静音截屏与本地 Vision OCR。 |
+| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/vdisplay.m` + `src/quietwin.swift` | 创建并维护斜对角防误入 `CGVirtualDisplay`，管理虚拟屏常驻静默 Chrome 以及任意 macOS GUI 应用的无焦点启动、关押守护与释放。 |
+| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` | 零依赖 Chrome DevTools Protocol (CDP) MCP 服务，自动挂载虚拟屏上的常驻 headful Chrome，提供紧凑网页 DOM 快照与 `@eN` 交互操作。 |
+
+### 目录结构
+
+```text
+quiet-computer-use/
+├── plugin.json                 # Antigravity 插件清单
+├── mcp_config.example.json     # MCP 服务配置示例
+├── rules/AGENTS.md             # Agent 静默操控铁律
+├── skills/quiet-computer-use/  # Agent 技能使用指南 (SKILL.md)
+├── src/
+│   ├── QuietMac.swift          # 原生无障碍 + Vision OCR MCP 服务源码
+│   ├── quietwin.swift          # 毫秒级窗口/屏幕探测与隔离守护 CLI 源码
+│   └── vdisplay.m              # 斜对角防误入 CGVirtualDisplay 守护进程源码
+├── mcp/
+│   ├── quiet-display-mcp.mjs   # 虚拟屏与 App 静默隔离 MCP 服务
+│   ├── quiet-browser-mcp.mjs   # 零依赖 CDP 静默浏览器 MCP 服务
+│   └── run-node.sh             # 自适应 Node.js (>=18) 启动包装脚本
+└── scripts/
+    ├── build.sh                # 原生编译脚本（输出至 bin/）
+    └── install.sh              # 一键编译并生成本机绝对路径 mcp_config.json
+```
+
+---
+
+## 环境要求
+
+- **macOS**（仅在 macOS 15.3 / Apple Silicon 实测通过；需安装 Xcode Command Line Tools 以提供 `swiftc` 与 `clang`）
+- **Node.js >= 18**（用于运行 `quiet-display` 与 `quiet-browser`）
+- **Google Chrome**（可选，使用 `quiet-browser` 和 `quiet_start` / `quiet_check` 时需要）
+
+---
+
+## 快速安装与配置
+
+### 1. 作为 Antigravity 插件安装
+
+```bash
+git clone https://github.com/HeWhenJay/quiet-computer-use.git ~/.gemini/config/plugins/quiet-computer-use
+cd ~/.gemini/config/plugins/quiet-computer-use
+./scripts/install.sh
+```
+
+执行 `./scripts/install.sh` 会自动完成：
+1. 原生编译 `bin/quiet-mac`、`bin/quietwin`、`bin/vdisplay`；
+2. 根据当前目录路径自动生成 `mcp_config.json`。
+
+### 2. 接入其他 MCP 客户端
+
+如果你使用其他支持 MCP 的客户端（如 Cursor、Claude Desktop、Codex CLI 等）：
+
+1. 将本仓库克隆到本地任意路径，执行 `./scripts/build.sh` 编译原生二进制；
+2. 参考 `mcp_config.example.json` 将配置复制到客户端的 MCP 配置中，并将 `/ABSOLUTE/PATH/TO/quiet-computer-use` 替换为你的本地绝对路径。
+
+### 3. 授予 macOS 系统权限
+
+由于底层依赖 macOS 辅助功能与窗口截图能力，请在 **系统设置 → 隐私与安全性** 中为你的 **宿主应用**（如 `Antigravity.app`、终端或对应 MCP 客户端）开启以下权限：
+
+1. **辅助功能（Accessibility）**：`quiet-mac` 与 `quietwin` 后台操控必需；
+2. **录屏与系统录音（Screen & System Audio Recording）**：`quiet-mac` 的 `shot` 单窗截图与 Vision OCR 必需。
+
+可通过命令行快速自检权限与环境：
+
+```bash
+./bin/quiet-mac --selftest
+```
+
+---
+
+## MCP 工具清单
+
+### `quiet-mac`
+- `info(prompt?)`：检查辅助功能授权状态与当前二进制路径；传 `prompt: true` 可唤起系统授权引导。
+- `apps()`：列出正在运行的常规 macOS 应用（`pid`、`bundleId`、隐藏/前台状态）。
+- `windows(pid)`：列出指定应用的所有窗口（索引、`wid`、标题、坐标、尺寸，兼容虚拟屏窗口）。
+- `tree(pid, window?, limit?, depth?)`：导出目标窗口的紧凑无障碍树并分配 `@aN` 引用。
+- `press(ref, action?)`：后台原地触发控件动作（默认 `AXPress`，支持 `AXConfirm` / `AXShowMenu` 等，已显式封禁 `AXRaise`）。
+- `set(ref, text)`：直接写入控件 `AXValue` 并自动回读校验。
+- `menu(pid, click_path?)`：列出或直接在后台触发应用顶部菜单项（如 `"文件 > 导出…"`）。
+- `scroll(ref, to?, direction?)`：直接调整 `AXScrollBar` 的 `AXValue`，不产生鼠标滚轮事件。
+- `shot(pid, window?, path?, ocr?)`：按 `windowId` 静音抓取单窗口，设 `ocr: true` 直接返回本地 Vision OCR 识别文本。
+
+### `quiet-display`
+- `quiet_status()` / `quiet_check()`：检查虚拟屏斜对角安全坐标、静默 Chrome 60fps 渲染健康度、受控原生 App 列表及前台应用是否被干扰。
+- `quiet_start(url?, size?, profile?)` / `quiet_stop()`：启动或关闭虚拟屏上的常驻静默 headful Chrome 与虚拟显示器。
+- `quiet_launch_app(app, args?)`：通过 `open -g -j` 无焦点启动任意 macOS 应用并立即关入虚拟屏守护。
+- `quiet_confine_app(target)` / `quiet_release_app(target)`：将已运行应用搬入虚拟屏守护，或解除守护移回主屏。
+
+### `quiet-browser`
+- `navigate`、`snapshot`、`click`、`type`、`press`、`scroll`、`wait`、`eval`、`back`、`tabs`、`quit`。
+
+---
+
+## 注意事项
+
+- `src/vdisplay.m` 通过 Objective-C 运行时调用 macOS 私有类 `CGVirtualDisplay*`，未来 macOS 大版本更新可能会导致私有接口行为变化。
+- 再次提醒：**目前仅在 macOS 上实测过**，欢迎提交 Issue 或 PR 交流改进！
+
+## 开源协议
+
+[MIT](./LICENSE)
