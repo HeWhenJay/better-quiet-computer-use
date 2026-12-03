@@ -219,7 +219,12 @@ final class CursorBridge {
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: bin)
-        proc.arguments = ["--socket", socketPath, "--parent-pid", String(getpid()), "--idle-exit", "600"]
+        proc.arguments = [
+            "--socket", socketPath,
+            "--abort-file", SafetyControl.shared.abortFilePath,
+            "--parent-pid", String(getpid()),
+            "--idle-exit", "600",
+        ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -268,6 +273,125 @@ final class CursorBridge {
             return sendRaw(obj, timeoutMs: 250)
         }
         return nil
+    }
+}
+
+// ----------------------------------------- Emergency Stop & Sensitive Guard --
+
+final class SafetyControl {
+    static let shared = SafetyControl()
+
+    let abortFilePath: String
+    var guardEnabled: Bool
+    var blockedTargets: Set<String>
+    var allowedOverrides: Set<String> = []
+
+    private init() {
+        let env = ProcessInfo.processInfo.environment
+        if let f = env["QUIET_ABORT_FILE"], !f.isEmpty {
+            self.abortFilePath = f
+        } else {
+            self.abortFilePath = "/tmp/quiet-computer-use-abort-\(getuid())"
+        }
+
+        if let raw = env["QUIET_SENSITIVE_GUARD"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           (raw == "0" || raw == "false" || raw == "off" || raw == "no") {
+            self.guardEnabled = false
+        } else {
+            self.guardEnabled = true
+        }
+
+        var defaults: Set<String> = [
+            "com.apple.keychainaccess",
+            "com.apple.securityagent",
+            "com.apple.passwords",
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "com.agilebits.onepassword-osx",
+            "com.bitwarden.desktop",
+            "com.lastpass.lastpass",
+            "com.dashlane.dashlane",
+            "org.keepassxc.keepassxc",
+            "keychain access",
+            "passwords",
+            "钥匙串访问",
+            "密码",
+        ]
+        if let extra = env["QUIET_BLOCKLIST"], !extra.isEmpty {
+            for item in extra.split(separator: ",") {
+                let s = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !s.isEmpty { defaults.insert(s) }
+            }
+        }
+        self.blockedTargets = defaults
+    }
+
+    func abortErrorIfActive() -> String? {
+        guard FileManager.default.fileExists(atPath: abortFilePath) else { return nil }
+        var reason = "emergency stop sentinel active"
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: abortFilePath)),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let r = obj["reason"] as? String, !r.isEmpty {
+            reason = r
+        }
+        return "ERROR: EMERGENCY_STOP active (\(reason)). Call `control(action: \"resume\")` or click 恢复 on the status capsule to resume."
+    }
+
+    func triggerAbort(reason: String) -> String {
+        let payload: [String: Any] = [
+            "aborted": true,
+            "reason": reason,
+            "source": "mcp",
+            "ts": Int(Date().timeIntervalSince1970),
+            "pid": Int(getpid()),
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload) {
+            let tmp = abortFilePath + ".tmp.\(getpid())"
+            try? data.write(to: URL(fileURLWithPath: tmp), options: .atomic)
+            chmod(tmp, 0o600)
+            _ = Darwin.rename(tmp, abortFilePath)
+        }
+        _ = CursorBridge.shared.command(["cmd": "abort", "reason": reason, "source": "mcp"], autoStart: false)
+        return "ok: EMERGENCY_STOP activated (\(reason)); sentinel=\(abortFilePath)"
+    }
+
+    func resume() -> String {
+        unlink(abortFilePath)
+        _ = CursorBridge.shared.command(["cmd": "resume"], autoStart: false)
+        return "ok: EMERGENCY_STOP cleared; operations resumed"
+    }
+
+    func sensitiveBlockError(pid: pid_t) -> String? {
+        guard guardEnabled else { return nil }
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        let bundle = (app.bundleIdentifier ?? "").lowercased()
+        let name = (app.localizedName ?? "").lowercased()
+        if (!bundle.isEmpty && allowedOverrides.contains(bundle)) || (!name.isEmpty && allowedOverrides.contains(name)) {
+            return nil
+        }
+        if (!bundle.isEmpty && blockedTargets.contains(bundle)) || (!name.isEmpty && blockedTargets.contains(name)) {
+            return "ERROR: BLOCKED by sensitive-app guard (\(app.localizedName ?? "?") / \(app.bundleIdentifier ?? "-")). Call `control(action: \"allow_app\", target: \"\(bundle.isEmpty ? name : bundle)\")` if you explicitly want to allow access."
+        }
+        return nil
+    }
+
+    func sensitiveBlockError(ref: String) -> String? {
+        let clean = ref.replacingOccurrences(of: "@", with: "")
+        guard let pid = refPids[clean] else { return nil }
+        return sensitiveBlockError(pid: pid)
+    }
+
+    func statusSummary() -> String {
+        let aborted = FileManager.default.fileExists(atPath: abortFilePath)
+        var lines: [String] = []
+        lines.append("emergency_stop: \(aborted ? "ACTIVE" : "inactive")")
+        lines.append("abort_file: \(abortFilePath)")
+        lines.append("sensitive_guard: \(guardEnabled ? "enabled" : "disabled")")
+        lines.append("blocked_count: \(blockedTargets.count)")
+        if !allowedOverrides.isEmpty {
+            lines.append("allowed_overrides: \(allowedOverrides.sorted().joined(separator: ", "))")
+        }
+        return lines.joined(separator: "\n")
     }
 }
 
@@ -480,7 +604,7 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "cursor",
-        "description": "Control the zero-intrusion dedicated AI visual cursor overlay (`quiet-cursor`): check status, turn on/off, hide immediately, configure color/trail/box/label/idle_timeout, or stop the overlay daemon.",
+        "description": "Control the zero-intrusion dedicated AI visual cursor & status capsule overlay (`quiet-cursor`): check status, turn on/off, hide immediately, configure color/trail/box/label/status_capsule/esc_abort/idle_timeout, or stop the overlay daemon.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -489,7 +613,21 @@ let TOOLS: [[String: Any]] = [
                 "show_label": ["type": "boolean", "description": "Show short floating action badge beside the AI cursor"],
                 "show_trail": ["type": "boolean", "description": "Show fading trajectory ribbon behind AI cursor motion"],
                 "show_box": ["type": "boolean", "description": "Show target element highlight box"],
+                "show_status": ["type": "boolean", "description": "Show compact top-center status capsule with emergency-stop button"],
+                "esc_abort": ["type": "boolean", "description": "Enable global passive double-ESC emergency stop while AI is active"],
                 "idle_timeout": ["type": "number", "description": "Seconds before idle cursor auto-fades out (0.3-30.0)"],
+            ],
+        ],
+    ],
+    [
+        "name": "control",
+        "description": "Manage safety controls: check status, trigger/clear cross-process emergency stop (`abort` / `resume`), or manage sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`).",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "action": ["type": "string", "description": "status (default) | abort | resume | allow_app | block_app | guard_on | guard_off"],
+                "reason": ["type": "string", "description": "Optional reason when action=abort"],
+                "target": ["type": "string", "description": "Bundle ID or app name when action=allow_app or block_app"],
             ],
         ],
     ],
@@ -602,6 +740,7 @@ func toolWindows(_ pid: pid_t) -> String {
 }
 
 func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int) -> String {
+    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
     if !AXIsProcessTrusted() {
         return "ERROR: Accessibility permission NOT granted. Call `info` with prompt:true and grant permission in System Settings > Privacy & Security > Accessibility."
     }
@@ -626,6 +765,8 @@ func resolve(_ ref: String) -> AXUIElement? {
 }
 
 func toolPress(_ ref: String, action: String) -> String {
+    if let err = SafetyControl.shared.abortErrorIfActive() { return err }
+    if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
     guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
     // Safety guard: never allow kAXRaiseAction
     if action == "AXRaise" {
@@ -647,6 +788,8 @@ func toolPress(_ ref: String, action: String) -> String {
 }
 
 func toolSet(_ ref: String, text: String) -> String {
+    if let err = SafetyControl.shared.abortErrorIfActive() { return err }
+    if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
     guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
     var settableOut: DarwinBoolean = false
     let settable = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settableOut) == .success
@@ -707,6 +850,9 @@ func findMenuItem(_ el: AXUIElement, parts: [String], index: Int) -> AXUIElement
 }
 
 func toolMenu(_ pid: pid_t, clickPath: String) -> String {
+    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
+    let trimmedCheck = clickPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedCheck.isEmpty, let err = SafetyControl.shared.abortErrorIfActive() { return err }
     if !AXIsProcessTrusted() {
         return "ERROR: Accessibility permission NOT granted."
     }
@@ -759,6 +905,8 @@ func findVerticalScrollBar(_ el: AXUIElement) -> AXUIElement? {
 }
 
 func toolScroll(_ ref: String, to: Double?, direction: String) -> String {
+    if let err = SafetyControl.shared.abortErrorIfActive() { return err }
+    if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
     guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
     guard let bar = findVerticalScrollBar(el) else {
         return "ERROR: no AXScrollBar found on or inside \(ref)"
@@ -787,6 +935,7 @@ func toolScroll(_ ref: String, to: Double?, direction: String) -> String {
 }
 
 func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool) -> String {
+    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
     var wid = CGWindowID(0)
     var winRect: CGRect?
     let appEl = axApp(pid)
@@ -858,12 +1007,46 @@ func toolCursor(_ a: [String: Any]) -> String {
         if let v = a["show_label"] as? Bool { cmd["showLabel"] = v }
         if let v = a["show_trail"] as? Bool { cmd["showTrail"] = v }
         if let v = a["show_box"] as? Bool { cmd["showBox"] = v }
+        if let v = a["show_status"] as? Bool { cmd["showStatus"] = v }
+        if let v = a["esc_abort"] as? Bool { cmd["escAbort"] = v }
         if let v = (a["idle_timeout"] as? NSNumber)?.doubleValue { cmd["idleTimeout"] = v }
         let res = bridge.command(cmd, autoStart: bridge.enabled) ?? "(daemon unavailable)"
         return "ok: cursor config updated; daemon=\(res)"
     default: // status
         let ping = bridge.command(["cmd": "ping"], autoStart: false) ?? "not running"
         return "enabled: \(bridge.enabled)\nsocket: \(bridge.socketPath)\ndaemon: \(ping)"
+    }
+}
+
+func toolControl(_ a: [String: Any]) -> String {
+    let action = ((a["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let safety = SafetyControl.shared
+
+    switch action {
+    case "abort", "stop":
+        let reason = (a["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return safety.triggerAbort(reason: (reason?.isEmpty == false) ? reason! : "MCP 触发急停")
+    case "resume", "clear":
+        return safety.resume()
+    case "allow_app":
+        let t = ((a["target"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !t.isEmpty else { return "ERROR: target (bundleId or app name) is required" }
+        safety.allowedOverrides.insert(t)
+        return "ok: temporarily allowed '\(t)' in sensitive-app guard"
+    case "block_app":
+        let t = ((a["target"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !t.isEmpty else { return "ERROR: target (bundleId or app name) is required" }
+        safety.allowedOverrides.remove(t)
+        safety.blockedTargets.insert(t)
+        return "ok: added '\(t)' to sensitive-app guard blocklist"
+    case "guard_on":
+        safety.guardEnabled = true
+        return "ok: sensitive-app guard enabled"
+    case "guard_off":
+        safety.guardEnabled = false
+        return "ok: sensitive-app guard disabled"
+    default:
+        return safety.statusSummary()
     }
 }
 
@@ -914,6 +1097,9 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "cursor":
         return textResult(toolCursor(a))
+    case "control":
+        let r = toolControl(a)
+        return textResult(r, isError: r.hasPrefix("ERROR"))
     default:
         return textResult("ERROR: unknown tool \(name)", isError: true)
     }

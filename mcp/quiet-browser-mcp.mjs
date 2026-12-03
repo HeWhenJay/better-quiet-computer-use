@@ -45,6 +45,20 @@ const CURSOR_ENABLED = !["0", "false", "off", "no"].includes(
   String(process.env.PI_BROWSER_CURSOR || "1").trim().toLowerCase(),
 );
 const CURSOR_COLOR = process.env.PI_BROWSER_CURSOR_COLOR || "#339CFF";
+const ABORT_FILE =
+  process.env.QUIET_ABORT_FILE || `/tmp/quiet-computer-use-abort-${typeof process.getuid === "function" ? process.getuid() : 0}`;
+
+function checkEmergencyStop(toolName) {
+  if (!existsSync(ABORT_FILE)) return;
+  let reason = "emergency stop sentinel active";
+  try {
+    const parsed = JSON.parse(readFileSync(ABORT_FILE, "utf8"));
+    if (parsed && parsed.reason) reason = String(parsed.reason);
+  } catch {}
+  throw new Error(
+    `EMERGENCY_STOP active (${reason}) while running '${toolName}'. Clear via quiet-mac control(action:'resume') or quiet-cursor --resume.`,
+  );
+}
 
 const log = (...a) => console.error("[pi-browser]", ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1377,6 +1391,9 @@ async function listTabs() {
 }
 
 async function callTool(name, args = {}) {
+  if (name !== "quit" && name !== "tabs" && name !== "snapshot") {
+    checkEmergencyStop(name);
+  }
   if (name !== "quit") await ensureBrowser();
 
   switch (name) {

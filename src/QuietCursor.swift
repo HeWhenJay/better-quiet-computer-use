@@ -22,6 +22,8 @@ struct CursorConfig {
     var showLabel: Bool = true
     var showTrail: Bool = true
     var showBox: Bool = true
+    var showStatus: Bool = true
+    var escAbort: Bool = true
     var idleTimeout: Double = 2.8
     var fadeDuration: Double = 0.45
 }
@@ -31,6 +33,37 @@ func defaultSocketPath() -> String {
         return env
     }
     return "/tmp/quiet-cursor-\(getuid()).sock"
+}
+
+func defaultAbortFilePath() -> String {
+    if let env = ProcessInfo.processInfo.environment["QUIET_ABORT_FILE"], !env.isEmpty {
+        return env
+    }
+    return "/tmp/quiet-computer-use-abort-\(getuid())"
+}
+
+func isAbortSentinelActive(_ path: String = defaultAbortFilePath()) -> Bool {
+    return FileManager.default.fileExists(atPath: path)
+}
+
+func writeAbortSentinel(reason: String, source: String, path: String = defaultAbortFilePath()) {
+    let payload: [String: Any] = [
+        "aborted": true,
+        "reason": reason,
+        "source": source,
+        "ts": Int(Date().timeIntervalSince1970),
+        "pid": Int(getpid()),
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload) {
+        let tmp = path + ".tmp.\(getpid())"
+        try? data.write(to: URL(fileURLWithPath: tmp), options: .atomic)
+        chmod(tmp, 0o600)
+        _ = Darwin.rename(tmp, path)
+    }
+}
+
+func clearAbortSentinel(_ path: String = defaultAbortFilePath()) {
+    unlink(path)
 }
 
 func colorFromHex(_ hex: String, alpha: CGFloat = 1.0) -> NSColor {
@@ -603,16 +636,155 @@ final class CursorCanvasView: NSView {
     }
 }
 
+// --------------------------------------------------- Floating Status Capsule --
+
+final class StatusCapsulePanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(frame: CGRect) {
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        ignoresMouseEvents = false
+        becomesKeyOnlyIfNeeded = true
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) - 1)
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
+}
+
+final class StatusCapsuleView: NSView {
+    var text: String = "AI 静默操控中"
+    var accent: NSColor = NSColor(calibratedRed: 0.20, green: 0.61, blue: 1.0, alpha: 1.0)
+    var aborted: Bool = false
+    var pulsePhase: CGFloat = 0.0
+    var onButtonTap: (() -> Void)?
+
+    private var buttonRect: CGRect = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if buttonRect.insetBy(dx: -4, dy: -4).contains(pt) {
+            onButtonTap?()
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let b = bounds.insetBy(dx: 2, dy: 2)
+        let radius = b.height / 2
+        let bgPath = CGPath(roundedRect: b, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        ctx.saveGState()
+        let bgColor = aborted
+            ? NSColor(calibratedRed: 0.36, green: 0.08, blue: 0.11, alpha: 0.92)
+            : NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.88)
+        let borderColor = aborted
+            ? NSColor(calibratedRed: 0.96, green: 0.26, blue: 0.34, alpha: 0.95)
+            : accent.withAlphaComponent(0.75)
+
+        ctx.addPath(bgPath)
+        ctx.setFillColor(bgColor.cgColor)
+        ctx.fillPath()
+        ctx.addPath(bgPath)
+        ctx.setStrokeColor(borderColor.cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.strokePath()
+
+        // Breathing status dot
+        let dotColor = aborted
+            ? NSColor(calibratedRed: 0.98, green: 0.32, blue: 0.38, alpha: 1.0)
+            : accent
+        let pulseAlpha: CGFloat = aborted ? 1.0 : (0.55 + 0.45 * sin(pulsePhase))
+        let dotRect = CGRect(x: b.minX + 12, y: b.midY - 4, width: 8, height: 8)
+        ctx.setFillColor(dotColor.withAlphaComponent(pulseAlpha).cgColor)
+        ctx.fillEllipse(in: dotRect)
+
+        // Action button pill on right
+        let btnTitle = aborted ? "恢复" : "急停 ESC×2"
+        let btnAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ]
+        let btnStr = NSAttributedString(string: btnTitle, attributes: btnAttrs)
+        let btnTextSize = btnStr.size()
+        let btnW = btnTextSize.width + 16
+        let btnH = b.height - 10
+        buttonRect = CGRect(x: b.maxX - btnW - 6, y: b.midY - btnH / 2, width: btnW, height: btnH)
+        let btnPath = CGPath(roundedRect: buttonRect, cornerWidth: btnH / 2, cornerHeight: btnH / 2, transform: nil)
+        let btnFill = aborted
+            ? NSColor(calibratedRed: 0.15, green: 0.68, blue: 0.42, alpha: 0.95)
+            : NSColor(calibratedRed: 0.88, green: 0.22, blue: 0.28, alpha: 0.92)
+        ctx.addPath(btnPath)
+        ctx.setFillColor(btnFill.cgColor)
+        ctx.fillPath()
+        btnStr.draw(at: CGPoint(x: buttonRect.midX - btnTextSize.width / 2, y: buttonRect.midY - btnTextSize.height / 2 + 0.5))
+
+        // Status text clipped between dot and button
+        let textLeft = dotRect.maxX + 8
+        let textMaxW = max(20, buttonRect.minX - textLeft - 8)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+        ]
+        var displayText = text
+        let fullStr = NSAttributedString(string: displayText, attributes: textAttrs)
+        if fullStr.size().width > textMaxW {
+            while displayText.count > 4 {
+                displayText.removeLast()
+                let cand = NSAttributedString(string: displayText + "…", attributes: textAttrs)
+                if cand.size().width <= textMaxW {
+                    displayText += "…"
+                    break
+                }
+            }
+        }
+        let drawStr = NSAttributedString(string: displayText, attributes: textAttrs)
+        let sz = drawStr.size()
+        drawStr.draw(at: CGPoint(x: textLeft, y: b.midY - sz.height / 2 + 0.5))
+
+        ctx.restoreGState()
+    }
+}
+
 // ------------------------------------------------------ Overlay Controller --
 
 final class OverlayController: NSObject {
     let model = CursorVisualModel()
     var panels: [(panel: PassiveOverlayPanel, view: CursorCanvasView)] = []
+    var statusPanel: StatusCapsulePanel?
+    var statusView: StatusCapsuleView?
+    var statusShown: Bool = false
+    var statusExpireTime: CFTimeInterval = -100
+    var globalKeyMonitor: Any?
+    var lastEscPressTime: CFTimeInterval = -100
+
     var renderTimer: Timer?
     var watchdogTimer: Timer?
     var panelsShown: Bool = false
 
     let socketPath: String
+    let abortFilePath: String
     let parentPid: pid_t
     let idleExitSeconds: Double
     var lastCommandTime: CFTimeInterval = CACurrentMediaTime()
@@ -620,8 +792,9 @@ final class OverlayController: NSObject {
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
 
-    init(socketPath: String, parentPid: pid_t, idleExitSeconds: Double, accentHex: String?) {
+    init(socketPath: String, abortFilePath: String, parentPid: pid_t, idleExitSeconds: Double, accentHex: String?) {
         self.socketPath = socketPath
+        self.abortFilePath = abortFilePath
         self.parentPid = parentPid
         self.idleExitSeconds = idleExitSeconds
         super.init()
@@ -632,6 +805,8 @@ final class OverlayController: NSObject {
 
     func start() {
         rebuildPanels()
+        rebuildStatusCapsule()
+        setupPassiveEscMonitor()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screensChanged),
@@ -641,7 +816,7 @@ final class OverlayController: NSObject {
 
         setupUnixSocket()
 
-        // 60Hz lightweight animation tick (only redraws when model.isVisible)
+        // 60Hz lightweight animation tick (only redraws when model.isVisible or statusShown)
         renderTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.tickFrame()
         }
@@ -656,6 +831,90 @@ final class OverlayController: NSObject {
 
     @objc func screensChanged() {
         rebuildPanels()
+        rebuildStatusCapsule()
+    }
+
+    func rebuildStatusCapsule() {
+        statusPanel?.orderOut(nil)
+        statusPanel?.close()
+        statusPanel = nil
+        statusView = nil
+        statusShown = false
+
+        let mainFrame = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let w: CGFloat = 340
+        let h: CGFloat = 34
+        let x = mainFrame.midX - w / 2
+        let y = mainFrame.maxY - h - 10
+        let panel = StatusCapsulePanel(frame: CGRect(x: x, y: y, width: w, height: h))
+        let view = StatusCapsuleView(frame: CGRect(origin: .zero, size: CGSize(width: w, height: h)))
+        view.onButtonTap = { [weak self] in
+            guard let self = self else { return }
+            if isAbortSentinelActive(self.abortFilePath) {
+                self.resumeOperations()
+            } else {
+                self.triggerAbort(reason: "用户点击状态胶囊急停按钮", source: "capsule")
+            }
+        }
+        panel.contentView = view
+        statusPanel = panel
+        statusView = view
+    }
+
+    private func setupPassiveEscMonitor() {
+        // Passive global monitor: never intercepts/blocks normal user keystrokes.
+        // Only reacts to double-ESC (keyCode 53 within 0.55s) while AI automation was active recently.
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self, self.model.config.escAbort else { return }
+            guard event.keyCode == 53 else { return }
+            let now = CACurrentMediaTime()
+            let recentlyActive = self.model.isVisible || self.statusShown || (now - self.lastCommandTime < 8.0)
+            guard recentlyActive else { return }
+            if now - self.lastEscPressTime <= 0.55 {
+                self.lastEscPressTime = -100
+                DispatchQueue.main.async {
+                    self.triggerAbort(reason: "双击 ESC 触发全局急停", source: "double-esc")
+                }
+            } else {
+                self.lastEscPressTime = now
+            }
+        }
+    }
+
+    func showStatusCapsule(text: String, aborted: Bool, holdSeconds: Double) {
+        guard model.config.showStatus || aborted else { return }
+        guard let panel = statusPanel, let view = statusView else { return }
+        view.text = text
+        view.aborted = aborted
+        view.accent = colorFromHex(model.config.accentHex)
+        view.needsDisplay = true
+        statusExpireTime = CACurrentMediaTime() + holdSeconds
+        if !statusShown {
+            panel.orderFrontRegardless()
+            statusShown = true
+        }
+    }
+
+    func hideStatusCapsuleIfNeeded() {
+        guard statusShown else { return }
+        statusPanel?.orderOut(nil)
+        statusShown = false
+    }
+
+    func triggerAbort(reason: String, source: String) {
+        writeAbortSentinel(reason: reason, source: source, path: abortFilePath)
+        model.hideNow()
+        hidePanelsIfNeeded()
+        showStatusCapsule(text: "已急停 · \(reason)", aborted: true, holdSeconds: 5.0)
+        logErr("EMERGENCY STOP triggered (\(source)): \(reason)")
+    }
+
+    func resumeOperations() {
+        clearAbortSentinel(abortFilePath)
+        showStatusCapsule(text: "已恢复后台操控", aborted: false, holdSeconds: 1.8)
+        logErr("Emergency stop cleared; operations resumed")
     }
 
     func rebuildPanels() {
@@ -705,6 +964,15 @@ final class OverlayController: NSObject {
         } else {
             hidePanelsIfNeeded()
         }
+
+        if statusShown {
+            if now >= statusExpireTime {
+                hideStatusCapsuleIfNeeded()
+            } else if let view = statusView {
+                view.pulsePhase = CGFloat(now * 4.5)
+                view.needsDisplay = true
+            }
+        }
     }
 
     func checkWatchdog() {
@@ -728,12 +996,19 @@ final class OverlayController: NSObject {
     func shutdown() {
         renderTimer?.invalidate()
         watchdogTimer?.invalidate()
+        if let mon = globalKeyMonitor {
+            NSEvent.removeMonitor(mon)
+            globalKeyMonitor = nil
+        }
         acceptSource?.cancel()
         if listenFD >= 0 {
             close(listenFD)
             listenFD = -1
         }
         unlink(socketPath)
+        hideStatusCapsuleIfNeeded()
+        statusPanel?.close()
+        statusPanel = nil
         hidePanelsIfNeeded()
         for item in panels {
             item.panel.close()
@@ -877,10 +1152,15 @@ final class OverlayController: NSObject {
                 "pid": Int(getpid()),
                 "enabled": model.config.enabled,
                 "visible": model.isVisible,
+                "statusVisible": statusShown,
+                "aborted": isAbortSentinelActive(abortFilePath),
+                "abortFile": abortFilePath,
                 "color": model.config.accentHex,
                 "showLabel": model.config.showLabel,
                 "showTrail": model.config.showTrail,
                 "showBox": model.config.showBox,
+                "showStatus": model.config.showStatus,
+                "escAbort": model.config.escAbort,
                 "idleTimeout": model.config.idleTimeout,
                 "screens": panels.count,
             ]
@@ -893,6 +1173,11 @@ final class OverlayController: NSObject {
             if let v = obj["showLabel"] as? Bool { model.config.showLabel = v }
             if let v = obj["showTrail"] as? Bool { model.config.showTrail = v }
             if let v = obj["showBox"] as? Bool { model.config.showBox = v }
+            if let v = obj["showStatus"] as? Bool {
+                model.config.showStatus = v
+                if !v { hideStatusCapsuleIfNeeded() }
+            }
+            if let v = obj["escAbort"] as? Bool { model.config.escAbort = v }
             if let v = (obj["idleTimeout"] as? NSNumber)?.doubleValue, v >= 0.3, v <= 30.0 {
                 model.config.idleTimeout = v
             }
@@ -903,12 +1188,33 @@ final class OverlayController: NSObject {
                 "showLabel": model.config.showLabel,
                 "showTrail": model.config.showTrail,
                 "showBox": model.config.showBox,
+                "showStatus": model.config.showStatus,
+                "escAbort": model.config.escAbort,
                 "idleTimeout": model.config.idleTimeout,
             ]
+        case "status_bar":
+            let text = obj["text"] as? String ?? "AI 静默操控中"
+            let state = (obj["state"] as? String ?? "active").lowercased()
+            let hold = (obj["hold"] as? NSNumber)?.doubleValue ?? 3.2
+            if state == "idle" || state == "hide" {
+                hideStatusCapsuleIfNeeded()
+                return ["ok": true, "statusVisible": false]
+            }
+            showStatusCapsule(text: text, aborted: state == "aborted", holdSeconds: hold)
+            return ["ok": true, "statusVisible": statusShown]
+        case "abort":
+            let reason = obj["reason"] as? String ?? "手动触发急停"
+            let source = obj["source"] as? String ?? "ipc"
+            triggerAbort(reason: reason, source: source)
+            return ["ok": true, "aborted": true, "abortFile": abortFilePath]
+        case "resume":
+            resumeOperations()
+            return ["ok": true, "aborted": false]
         case "hide":
             model.hideNow()
             hidePanelsIfNeeded()
-            return ["ok": true, "visible": false]
+            hideStatusCapsuleIfNeeded()
+            return ["ok": true, "visible": false, "statusVisible": false]
         case "quit":
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 self?.shutdown()
@@ -939,7 +1245,15 @@ final class OverlayController: NSObject {
                 showPanelsIfNeeded()
                 for item in panels { item.view.needsDisplay = true }
             }
-            return ["ok": true, "visible": model.isVisible, "enabled": model.config.enabled]
+            if model.config.showStatus {
+                let statusLine = [app, label].filter { !$0.isEmpty }.joined(separator: " · ")
+                showStatusCapsule(
+                    text: statusLine.isEmpty ? "AI 后台操控中" : "AI · \(statusLine)",
+                    aborted: isAbortSentinelActive(abortFilePath),
+                    holdSeconds: max(2.8, model.config.idleTimeout + 0.6)
+                )
+            }
+            return ["ok": true, "visible": model.isVisible, "enabled": model.config.enabled, "statusVisible": statusShown]
         default:
             return ["ok": false, "error": "unknown cmd: \(cmd)"]
         }
@@ -1007,6 +1321,22 @@ signal(SIGPIPE, SIG_IGN)
 
 let args = CommandLine.arguments
 let sockPath = parseArg("--socket") ?? defaultSocketPath()
+let abortPath = parseArg("--abort-file") ?? defaultAbortFilePath()
+
+if args.contains("--abort") {
+    let reason = parseArg("--reason") ?? "CLI 手动急停"
+    writeAbortSentinel(reason: reason, source: "cli", path: abortPath)
+    _ = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"abort\",\"reason\":\"\(reason)\",\"source\":\"cli\"}", timeoutMs: 250)
+    print("aborted: \(abortPath)")
+    exit(0)
+}
+
+if args.contains("--resume") {
+    clearAbortSentinel(abortPath)
+    _ = sendSocketCommand(socketPath: sockPath, payload: "{\"cmd\":\"resume\"}", timeoutMs: 250)
+    print("resumed: \(abortPath)")
+    exit(0)
+}
 
 if args.contains("--selftest") {
     let _ = NSApplication.shared
@@ -1062,6 +1392,7 @@ app.setActivationPolicy(.accessory)
 let activeSocket = isDemo ? "/tmp/quiet-cursor-demo-\(getpid()).sock" : sockPath
 let controller = OverlayController(
     socketPath: activeSocket,
+    abortFilePath: abortPath,
     parentPid: parentPid,
     idleExitSeconds: idleExit,
     accentHex: accentColor
