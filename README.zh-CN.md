@@ -20,6 +20,7 @@
 - **右下斜对角防鼠标误入虚拟显示器**：通过 `CGVirtualDisplay` 创建 1920×1080 虚拟屏，并自动摆放在所有物理屏幕右下斜对角偏移 `(maxRightX + 120, maxBottomY + 120)` 处——与物理屏幕**不共享任何水平或垂直边**，物理鼠标绝不会滑入虚拟屏。
 - **任意原生 GUI 与 60fps 真实 Chrome 后台隔离**：支持用 `open -g -j` 无焦点启动任意 macOS 应用或常驻 headful Chrome，并由 0.5 秒轻量守护进程 `quietwin watchdisp` 锁定在虚拟屏中；保持 `visibilityState = "visible"` 与真实 60fps 渲染，主屏 0 像素打扰。
 - **静音单窗截屏 + 本地 Apple Vision OCR**：通过 `screencapture -x -o -l <wid>` 按窗口 ID 后台静音抓取单窗口（兼容虚拟屏窗口），支持开启 `ocr: true` 直接调用 macOS 本地 Vision 引擎提取中/英文文本，大幅节省视觉 Token。
+- **专属 AI 视觉光标与行动轨迹覆层（`quiet-cursor`）**：内置零打扰原生透明覆层（`.nonactivatingPanel` + `ignoresMouseEvents = true`，100% 鼠标穿透、绝不抢焦点），在后台执行点击/输入/滚动/菜单/截屏时绘制独立 AI 光标、贝塞尔平滑轨迹拖尾、目标控件高亮框、点击波纹与操作标签，空闲后自动淡出且具备父进程退出看门狗，杜绝“幽灵光标”残留。
 - **零外部第三方依赖**：纯原生 Swift / Objective-C 编译二进制 + 零依赖 Node.js（>= 18）MCP 服务，无需 `npm install`。
 
 ---
@@ -44,6 +45,7 @@ quiet-computer-use/
 ├── skills/quiet-computer-use/  # Agent 技能使用指南 (SKILL.md)
 ├── src/
 │   ├── QuietMac.swift          # 原生无障碍 + Vision OCR MCP 服务源码
+│   ├── QuietCursor.swift       # 零打扰专属 AI 光标与轨迹覆层守护进程源码
 │   ├── quietwin.swift          # 毫秒级窗口/屏幕探测与隔离守护 CLI 源码
 │   └── vdisplay.m              # 斜对角防误入 CGVirtualDisplay 守护进程源码
 ├── mcp/
@@ -113,6 +115,7 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 - `menu(pid, click_path?)`：列出或直接在后台触发应用顶部菜单项（如 `"文件 > 导出…"`）。
 - `scroll(ref, to?, direction?)`：直接调整 `AXScrollBar` 的 `AXValue`，不产生鼠标滚轮事件。
 - `shot(pid, window?, path?, ocr?)`：按 `windowId` 静音抓取单窗口，设 `ocr: true` 直接返回本地 Vision OCR 识别文本。
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, idle_timeout?)`：查看、开关（`on`/`off`）、隐藏、停止或自定义专属 AI 光标覆层样式（环境变量 `QUIET_CURSOR=0` 可关闭桌面光标，`PI_BROWSER_CURSOR=0` 可关闭页内浏览器光标）。
 
 ### `quiet-display`
 - `quiet_status()` / `quiet_check()`：检查虚拟屏斜对角安全坐标、静默 Chrome 60fps 渲染健康度、受控原生 App 列表及前台应用是否被干扰。

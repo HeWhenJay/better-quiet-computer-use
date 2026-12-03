@@ -20,6 +20,7 @@ description: Zero-intrusion silent macOS Computer Use and virtual-display GUI/br
 - `menu(pid, click_path?)`：不传 `click_path` 时列出目标 App 顶部菜单栏完整路径；传入如 `"File > Save"` 或 `"文件 > 导出…"` 时直接在后台触发菜单命令，无需前置窗口或发送快捷键！
 - `scroll(ref, to?, direction?)`：直接修改后台滚动条 `AXValue`（`0.0`~`1.0` 或 `up`/`down`/`top`/`bottom`），不产生鼠标滚轮事件。
 - `shot(pid, window?, path?, ocr?)`：按 `windowId` 静默截取单个后台/虚拟屏窗口（`screencapture -x -o -l <wid>`）。设 `ocr: true` 时直接用 macOS Vision 提取中文/英文文本返回，无需加载图片附件。
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, idle_timeout?)`：控制原生专属 AI 视觉光标覆层（`quiet-cursor`），支持 `status`/`on`/`off`/`hide`/`config`/`stop`；全程鼠标穿透、不抢焦点、空闲自动淡出。
 
 ### 2. `quiet-display`（右下对角防误入虚拟显示器 + 任意 App 静默沙盒）
 通过 `CGVirtualDisplay` 创建一块物理屏幕不显示的 1920x1080 虚拟屏，并自动放置在所有物理屏幕**右下对角偏移 `(maxRightX + 120, maxBottomY + 120)`**（与物理屏无共享边，用户甩鼠标绝不会滑进虚拟屏！）：

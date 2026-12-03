@@ -20,6 +20,7 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 - **Diagonal mouse-safe virtual display**: Creates a 1920×1080 `CGVirtualDisplay` positioned diagonally beyond all physical screens `(maxRightX + 120, maxBottomY + 120)` so it shares **zero edges** with your physical monitor—your physical cursor can never accidentally slide into it.
 - **Full 60fps headful Chrome & native GUI isolation**: Confines headful Chrome or any macOS GUI app to the invisible virtual display (`open -g -j` + 0.5s `watchdisp` guard), maintaining `visibilityState = "visible"` and ~60fps rendering with zero pixels on your physical display.
 - **Silent single-window capture & on-device Vision OCR**: Captures background or virtual-display windows by `windowId` (`screencapture -x -o -l <wid>`) without raising them, with optional local Apple Vision OCR (`zh-Hans`, `zh-Hant`, `en-US`).
+- **Dedicated AI Visual Cursor & Trajectory Overlay (`quiet-cursor`)**: Optional zero-intrusion transparent overlay (`NSPanel` `.nonactivatingPanel` + `ignoresMouseEvents = true`) that renders a distinct AI vector pointer with smooth Bezier motion, fading trajectory ribbon, target element highlight box, click ripple, action badge, and idle auto-fade watchdog—letting you visually track AI actions without ever touching your physical mouse or stealing focus.
 - **Zero external runtime dependencies**: Native Swift/Objective-C binaries + zero-dependency Node.js (>= 18) MCP servers.
 
 ---
@@ -44,6 +45,7 @@ quiet-computer-use/
 ├── skills/quiet-computer-use/  # Agent skill guide (SKILL.md)
 ├── src/
 │   ├── QuietMac.swift          # Native Accessibility + Vision OCR MCP server
+│   ├── QuietCursor.swift       # Zero-intrusion dedicated AI cursor & trajectory overlay daemon
 │   ├── quietwin.swift          # Fast window/display inspection & confinement CLI
 │   └── vdisplay.m              # Diagonal mouse-safe CGVirtualDisplay daemon
 ├── mcp/
@@ -111,6 +113,7 @@ You can verify permissions anytime via `quiet-mac`'s `info` tool (passing `promp
 - `menu(pid, click_path?)` — List or silently trigger top menu bar items (e.g. `"File > Export…"`).
 - `scroll(ref, to?, direction?)` — Adjust `AXScrollBar` `AXValue` silently without wheel events.
 - `shot(pid, window?, path?, ocr?)` — Capture a single window silently by `windowId`, optionally returning Apple Vision OCR text.
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, idle_timeout?)` — Inspect, toggle (`on`/`off`), hide, stop, or style the dedicated AI visual cursor overlay (`QUIET_CURSOR=0` disables by default; `PI_BROWSER_CURSOR=0` disables in-page browser overlay).
 
 ### `quiet-display`
 - `quiet_status()` / `quiet_check()` — Inspect virtual display diagonal safety, Chrome 60fps rAF health, confined apps, and frontmost app integrity.
