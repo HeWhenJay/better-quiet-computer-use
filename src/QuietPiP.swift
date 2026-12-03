@@ -873,12 +873,13 @@ final class PiPContentView: NSView {
             ctx.interpolationQuality = .high
             ctx.draw(cgImg, in: drawnImgRect)
         } else {
-            // Placeholder before first frame arrives (~50ms)
+            // Placeholder before first frame arrives (~50ms) or when window is minimized/in another Space
+            let phText = win.captureFailures >= 2 ? "窗口未在当前桌面 · 点击 ↗ 唤回" : "正在同步窗口画面…"
             let phAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.5),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.55),
             ]
-            let ph = NSAttributedString(string: "正在同步窗口画面…", attributes: phAttrs)
+            let ph = NSAttributedString(string: phText, attributes: phAttrs)
             let sz = ph.size()
             ph.draw(at: CGPoint(x: imageArea.midX - sz.width / 2, y: imageArea.midY - sz.height / 2))
         }

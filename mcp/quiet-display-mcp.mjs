@@ -12,6 +12,7 @@
 
 import { createInterface } from "node:readline";
 import { spawn, execFile, execFileSync } from "node:child_process";
+import net from "node:net";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
@@ -24,6 +25,60 @@ const PLUGIN_ROOT = dirname(__dirname);
 const BIN_DIR = join(PLUGIN_ROOT, "bin");
 const VDISP = join(BIN_DIR, "vdisplay");
 const QWIN = join(BIN_DIR, "quietwin");
+const CURSOR_BIN = join(BIN_DIR, "quiet-cursor");
+const CURSOR_SOCKET =
+  process.env.QUIET_CURSOR_SOCKET ||
+  `/tmp/quiet-cursor-${typeof process.getuid === "function" ? process.getuid() : 0}.sock`;
+const ABORT_FILE =
+  process.env.QUIET_ABORT_FILE ||
+  `/tmp/quiet-computer-use-abort-${typeof process.getuid === "function" ? process.getuid() : 0}`;
+const PIP_ENABLED = !["0", "false", "off", "no"].includes(
+  String(process.env.QUIET_PIP || "auto").trim().toLowerCase(),
+);
+let lastCursorSpawnAt = 0;
+
+function sendCursorSocket(payloadObj, timeoutMs = 120) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (!settled) { settled = true; resolve(ok); }
+    };
+    try {
+      const sock = net.createConnection(CURSOR_SOCKET);
+      sock.setTimeout(timeoutMs);
+      sock.on("connect", () => {
+        try { sock.end(JSON.stringify(payloadObj) + "\n"); } catch {}
+      });
+      sock.on("data", () => finish(true));
+      sock.on("end", () => finish(true));
+      sock.on("timeout", () => { sock.destroy(); finish(false); });
+      sock.on("error", () => { sock.destroy(); finish(false); });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function notifyPiP(payloadObj, autoStart = true) {
+  if (!PIP_ENABLED) return;
+  if (await sendCursorSocket(payloadObj, 100)) return;
+  if (!autoStart) return;
+  const now = Date.now();
+  if (now - lastCursorSpawnAt < 5000 || !existsSync(CURSOR_BIN)) return;
+  lastCursorSpawnAt = now;
+  try {
+    const child = spawn(
+      CURSOR_BIN,
+      ["--socket", CURSOR_SOCKET, "--abort-file", ABORT_FILE, "--idle-exit", "600"],
+      { detached: true, stdio: "ignore" }
+    );
+    child.unref();
+    for (let i = 0; i < 12; i++) {
+      await sleep(60);
+      if (await sendCursorSocket(payloadObj, 100)) return;
+    }
+  } catch {}
+}
 
 // 与 ~/.pi/agent/quietchrome 共享状态目录，做到无缝认领与复用同一个常驻虚拟屏/静默 Chrome，绝不多占 CGVirtualDisplay 槽位！
 const STATE_DIR = join(homedir(), ".pi", "agent", "quietchrome");
@@ -369,6 +424,17 @@ export async function quietStart(opts = {}) {
     size,
   };
   writeJson(STATE, st);
+  notifyPiP({
+    cmd: "pip",
+    action: "register",
+    pid,
+    app: "Google Chrome",
+    title: "静默浏览器",
+    label: "虚拟屏浏览器已就绪",
+    virtualDisplay: true,
+    browser: true,
+    source: "display",
+  }).catch(() => {});
 
   return {
     ok: true,
@@ -537,6 +603,18 @@ export async function quietConfineApp(target) {
     display: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height },
   };
   writeJson(APPS_STATE, appsMap);
+  if (resolvedPid > 0) {
+    notifyPiP({
+      cmd: "pip",
+      action: "register",
+      pid: resolvedPid,
+      app: /^\d+$/.test(String(target)) ? "" : String(target),
+      label: "虚拟屏后台运行",
+      virtualDisplay: true,
+      browser: false,
+      source: "display",
+    }).catch(() => {});
+  }
 
   return {
     ok: true,
@@ -586,6 +664,9 @@ export async function quietReleaseApp(target) {
     }
     delete appsMap[resolvedPid];
     writeJson(APPS_STATE, appsMap);
+  }
+  if (resolvedPid > 0) {
+    notifyPiP({ cmd: "pip", action: "release", pid: resolvedPid }, false).catch(() => {});
   }
   return { ok: true, pid: resolvedPid, message: showRes.out };
 }

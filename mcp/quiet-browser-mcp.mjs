@@ -47,6 +47,96 @@ const CURSOR_ENABLED = !["0", "false", "off", "no"].includes(
 const CURSOR_COLOR = process.env.PI_BROWSER_CURSOR_COLOR || "#339CFF";
 const ABORT_FILE =
   process.env.QUIET_ABORT_FILE || `/tmp/quiet-computer-use-abort-${typeof process.getuid === "function" ? process.getuid() : 0}`;
+const CURSOR_SOCKET =
+  process.env.QUIET_CURSOR_SOCKET || `/tmp/quiet-cursor-${typeof process.getuid === "function" ? process.getuid() : 0}.sock`;
+const CURSOR_BIN = join(dirname(__dirname), "bin", "quiet-cursor");
+const PIP_ENABLED = !["0", "false", "off", "no"].includes(
+  String(process.env.QUIET_PIP || "auto").trim().toLowerCase(),
+);
+let lastCursorSpawnAt = 0;
+
+function getBrowserPid() {
+  if (state.proc && state.proc.pid) return state.proc.pid;
+  try {
+    if (existsSync(QUIET_STATE)) {
+      const s = JSON.parse(readFileSync(QUIET_STATE, "utf8"));
+      if (s && Number(s.chromePid) > 0) return Number(s.chromePid);
+    }
+  } catch {}
+  return 0;
+}
+
+function sendCursorSocket(payloadObj, timeoutMs = 120) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    try {
+      const sock = net.createConnection(CURSOR_SOCKET);
+      sock.setTimeout(timeoutMs);
+      sock.on("connect", () => {
+        try {
+          sock.end(JSON.stringify(payloadObj) + "\n");
+        } catch {}
+      });
+      sock.on("data", () => finish(true));
+      sock.on("end", () => finish(true));
+      sock.on("timeout", () => {
+        sock.destroy();
+        finish(false);
+      });
+      sock.on("error", () => {
+        sock.destroy();
+        finish(false);
+      });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function emitPiPBrowserEvent(kind, label, opts = {}) {
+  if (!PIP_ENABLED && !CURSOR_ENABLED) return;
+  const pid = getBrowserPid();
+  if (!pid) return;
+  const payload = {
+    cmd: "event",
+    kind: kind || "click",
+    pid,
+    app: QUIET ? "Google Chrome" : "Chrome",
+    title: String(opts.title || "").slice(0, 60),
+    label: String(label || "").slice(0, 42),
+    virtualDisplay: Boolean(QUIET),
+    browser: true,
+    source: "browser",
+    silentCursor: true,
+  };
+  if (Array.isArray(opts.relRect) && opts.relRect.length === 4) {
+    payload.relRect = opts.relRect;
+  }
+  const sent = await sendCursorSocket(payload, 90);
+  if (sent) return;
+  // Auto-launch quiet-cursor once if not running yet (non-blocking best-effort)
+  const now = Date.now();
+  if (now - lastCursorSpawnAt < 5000 || !existsSync(CURSOR_BIN)) return;
+  lastCursorSpawnAt = now;
+  try {
+    const child = spawn(
+      CURSOR_BIN,
+      ["--socket", CURSOR_SOCKET, "--abort-file", ABORT_FILE, "--idle-exit", "600"],
+      { detached: true, stdio: "ignore" },
+    );
+    child.unref();
+    for (let i = 0; i < 12; i++) {
+      await sleep(60);
+      if (await sendCursorSocket(payload, 90)) return;
+    }
+  } catch {}
+}
 
 function checkEmergencyStop(toolName) {
   if (!existsSync(ABORT_FILE)) return;
@@ -1223,7 +1313,26 @@ function pageCursorFx(ref, kind, label, accentColor) {
       box.style.opacity = "0";
     }, 2200);
 
-    return { ok: true, x: Math.round(tx), y: Math.round(ty) };
+    const vw = Math.max(1, window.innerWidth || 1440);
+    const vh = Math.max(1, window.innerHeight || 900);
+    // Map viewport coords into Chrome window coords (reserving ~9% top chrome tab/toolbar area)
+    let relRect = null;
+    if (rect && rect.w > 0 && rect.h > 0) {
+      relRect = [
+        Math.max(0, Math.min(0.98, rect.x / vw)),
+        Math.max(0.08, Math.min(0.98, 0.09 + 0.91 * (rect.y / vh))),
+        Math.max(0.02, Math.min(1, rect.w / vw)),
+        Math.max(0.02, Math.min(0.91, 0.91 * (rect.h / vh))),
+      ];
+    } else {
+      relRect = [
+        Math.max(0, Math.min(0.96, (tx - 16) / vw)),
+        Math.max(0.08, Math.min(0.96, 0.09 + 0.91 * ((ty - 16) / vh))),
+        0.04,
+        0.04,
+      ];
+    }
+    return { ok: true, x: Math.round(tx), y: Math.round(ty), relRect, title: document.title || "" };
   } catch (e) {
     return { ok: false };
   }
@@ -1419,9 +1528,13 @@ async function callTool(name, args = {}) {
       if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url))
         throw new Error("url must be absolute, e.g. https://example.com");
       const sid = await activeSession();
+      let hostLabel = url;
+      try { hostLabel = new URL(url).hostname || url; } catch {}
+      emitPiPBrowserEvent("inspect", `打开 ${hostLabel}`).catch(() => {});
       await state.cdp.send("Page.navigate", { url }, sid);
       const ok = await waitForLoad();
       const info = await run(pageInfo);
+      emitPiPBrowserEvent("inspect", `已加载 ${hostLabel}`, { title: info?.title || hostLabel }).catch(() => {});
       return text(
         `${ok ? "loaded" : "load timed out (page may still be usable)"}\n${JSON.stringify(info)}`,
       );
@@ -1430,15 +1543,18 @@ async function callTool(name, args = {}) {
       const want = Number(args.limit);
       const limit = Math.min(1000, Math.max(1, Number.isFinite(want) && want > 0 ? want : 300));
       const s = await run(pageSnapshot, limit);
+      emitPiPBrowserEvent("inspect", "读取页面快照", { title: s?.title || "" }).catch(() => {});
       return text(formatSnapshot(s, args.text));
     }
     case "click": {
       const cleanRef = String(args.ref || "").replace(/^@/, "");
+      let fx = null;
       if (CURSOR_ENABLED) {
         try {
-          await run(pageCursorFx, cleanRef, "click", `点击 ${cleanRef}`, CURSOR_COLOR);
+          fx = await run(pageCursorFx, cleanRef, "click", `点击 ${cleanRef}`, CURSOR_COLOR);
         } catch {}
       }
+      emitPiPBrowserEvent("press", `点击 @${cleanRef}`, { title: fx?.title || "", relRect: fx?.relRect }).catch(() => {});
       const r = await run(pageClick, cleanRef);
       await sleep(450);
       return json(r);
@@ -1446,17 +1562,20 @@ async function callTool(name, args = {}) {
     case "type": {
       const cleanRef = String(args.ref || "").replace(/^@/, "");
       const txt = String(args.text == null ? "" : args.text);
+      let fx = null;
       if (CURSOR_ENABLED) {
         try {
-          await run(pageCursorFx, cleanRef, "type", `输入 ${txt.length} 字符`, CURSOR_COLOR);
+          fx = await run(pageCursorFx, cleanRef, "type", `输入 ${txt.length} 字符`, CURSOR_COLOR);
         } catch {}
       }
+      emitPiPBrowserEvent("set", `输入 ${txt.length} 字符`, { title: fx?.title || "", relRect: fx?.relRect }).catch(() => {});
       const r = await run(pageType, cleanRef, txt, Boolean(args.submit));
       await sleep(r.submitted ? 900 : 200);
       return json(r);
     }
     case "press": {
       const key = String(args.key || "Enter");
+      emitPiPBrowserEvent("press", `按键 ${key}`).catch(() => {});
       const spec = KEY_SPEC[key];
       const sid = await activeSession();
       let viaCdp = false;
@@ -1490,11 +1609,13 @@ async function callTool(name, args = {}) {
     case "scroll": {
       const dir = String(args.direction || "down");
       const px = Number(args.pixels || 800);
+      let fx = null;
       if (CURSOR_ENABLED) {
         try {
-          await run(pageCursorFx, "", "scroll", `滚动 ${dir}`, CURSOR_COLOR);
+          fx = await run(pageCursorFx, "", "scroll", `滚动 ${dir}`, CURSOR_COLOR);
         } catch {}
       }
+      emitPiPBrowserEvent("scroll", `滚动 ${dir}`, { title: fx?.title || "" }).catch(() => {});
       return json(await run(pageScroll, dir, px));
     }
     case "wait": {
