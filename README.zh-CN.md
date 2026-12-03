@@ -1,4 +1,4 @@
-# Quiet Computer Use（零打扰静默 macOS Computer Use 插件）
+# Better Quiet Computer Use（零打扰静默 macOS Computer Use 插件）
 
 [English](./README.md) | **简体中文**
 
@@ -70,7 +70,7 @@ quiet-computer-use/
 ### 1. 作为 Antigravity 插件安装
 
 ```bash
-git clone https://github.com/HeWhenJay/quiet-computer-use.git ~/.gemini/config/plugins/quiet-computer-use
+git clone https://github.com/HeWhenJay/better-quiet-computer-use.git ~/.gemini/config/plugins/quiet-computer-use
 cd ~/.gemini/config/plugins/quiet-computer-use
 ./scripts/install.sh
 ```

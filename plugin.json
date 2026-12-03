@@ -2,7 +2,7 @@
   "name": "quiet-computer-use",
   "displayName": "Quiet Computer Use",
   "version": "2.0.0",
-  "repository": "https://github.com/HeWhenJay/quiet-computer-use",
+  "repository": "https://github.com/HeWhenJay/better-quiet-computer-use",
   "description": "Zero-intrusion silent macOS Computer Use & invisible virtual-display browser/app automation. Never steals keyboard/mouse input, never raises windows, and isolates headful GUI windows onto a diagonal mouse-safe CGVirtualDisplay.",
   "suggestedPrompts": [
     "Run quiet_check to verify the silent virtual display and background Chrome status",

@@ -1,4 +1,4 @@
-# Quiet Computer Use
+# Better Quiet Computer Use
 
 **English** | [简体中文](./README.zh-CN.md)
 
@@ -70,7 +70,7 @@ quiet-computer-use/
 ### 1. Clone into Antigravity Plugins Directory
 
 ```bash
-git clone https://github.com/HeWhenJay/quiet-computer-use.git ~/.gemini/config/plugins/quiet-computer-use
+git clone https://github.com/HeWhenJay/better-quiet-computer-use.git ~/.gemini/config/plugins/quiet-computer-use
 cd ~/.gemini/config/plugins/quiet-computer-use
 ./scripts/install.sh
 ```
