@@ -20,6 +20,15 @@ swiftc -O \
   "$ROOT_DIR/src/QuietMac.swift" \
   -o "$OUT_DIR/quiet-mac"
 
+echo "[build] Compiling quiet-cursor (Swift -> $OUT_DIR/quiet-cursor)..."
+swiftc -O \
+  -framework Foundation \
+  -framework AppKit \
+  -framework CoreGraphics \
+  -framework QuartzCore \
+  "$ROOT_DIR/src/QuietCursor.swift" \
+  -o "$OUT_DIR/quiet-cursor"
+
 echo "[build] Compiling quietwin (Swift -> $OUT_DIR/quietwin)..."
 swiftc -O \
   -framework Foundation \
@@ -36,5 +45,5 @@ clang -O2 -fobjc-arc \
   "$ROOT_DIR/src/vdisplay.m" \
   -o "$OUT_DIR/vdisplay"
 
-chmod +x "$OUT_DIR/quiet-mac" "$OUT_DIR/quietwin" "$OUT_DIR/vdisplay" "$ROOT_DIR/mcp/run-node.sh"
+chmod +x "$OUT_DIR/quiet-mac" "$OUT_DIR/quiet-cursor" "$OUT_DIR/quietwin" "$OUT_DIR/vdisplay" "$ROOT_DIR/mcp/run-node.sh"
 echo "[build] Done. Binaries are ready in: $OUT_DIR"
