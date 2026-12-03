@@ -543,21 +543,96 @@ func walkFind(_ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int,
     }
 }
 
+// -------------------------------------------- Custom Control Compatibility --
+
+var unlockedAXPids: Set<pid_t> = []
+
+func axParent(_ el: AXUIElement) -> AXUIElement? {
+    guard let p = axCopy(el, kAXParentAttribute as String) else { return nil }
+    return unsafeBitCast(p, to: AXUIElement.self)
+}
+
+/// 静默解锁 Electron / Chromium / Qt / WebView 应用的完整无障碍树（绝不激活或置顶窗口）。
+@discardableResult
+func ensureAppAccessibilityEnabled(_ pid: pid_t, appEl: AXUIElement, force: Bool = false) -> Bool {
+    if !force && unlockedAXPids.contains(pid) { return false }
+    let r1 = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    let r2 = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    unlockedAXPids.insert(pid)
+    if r1 == .success || r2 == .success {
+        usleep(60_000)
+        return true
+    }
+    return false
+}
+
+func nearestActionableElement(_ el: AXUIElement, maxHops: Int = 4) -> (element: AXUIElement, actions: [String], settable: Bool, hops: Int) {
+    var cur: AXUIElement = el
+    for hop in 0...maxHops {
+        let role = axString(cur, kAXRoleAttribute as String) ?? ""
+        if hop > 0 && (role == (kAXWindowRole as String) || role == (kAXApplicationRole as String)) {
+            break
+        }
+        let acts = axActions(cur).filter { $0 != "AXRaise" }
+        let settable = isValueSettable(cur)
+        if !acts.isEmpty || settable {
+            return (cur, acts, settable, hop)
+        }
+        guard let parent = axParent(cur) else { break }
+        cur = parent
+    }
+    return (el, axActions(el).filter { $0 != "AXRaise" }, isValueSettable(el), 0)
+}
+
+func findSettableDescendant(_ el: AXUIElement, maxDepth: Int = 3) -> AXUIElement? {
+    if maxDepth <= 0 { return nil }
+    for child in axChildren(el) {
+        if isValueSettable(child) {
+            let role = axString(child, kAXRoleAttribute as String) ?? ""
+            if role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String) ||
+               role == (kAXComboBoxRole as String) || role == "AXSearchField" {
+                return child
+            }
+        }
+        if let deeper = findSettableDescendant(child, maxDepth: maxDepth - 1) {
+            return deeper
+        }
+    }
+    for child in axChildren(el) {
+        if isValueSettable(child) { return child }
+    }
+    return nil
+}
+
 // ---------------------------------------------------------------- Vision OCR --
 
-func visionOCR(imagePath: String) -> String {
+struct OCRBox {
+    let text: String
+    let confidence: Float
+    let winRect: CGRect      // Top-left relative to window (points)
+    let screenRect: CGRect   // Quartz global coordinates (points)
+}
+
+func visionOCRBoxes(imagePath: String, windowFrame: CGRect?) -> [OCRBox] {
     let url = URL(fileURLWithPath: imagePath)
     guard let imgSrc = CGImageSourceCreateWithURL(url as CFURL, nil),
           let cgImg = CGImageSourceCreateImageAtIndex(imgSrc, 0, nil) else {
-        return "(OCR failed: unable to read image)"
+        return []
     }
-    var lines: [String] = []
+    let wf = windowFrame ?? CGRect(x: 0, y: 0, width: CGFloat(cgImg.width), height: CGFloat(cgImg.height))
+    var out: [OCRBox] = []
     let req = VNRecognizeTextRequest { req, _ in
         guard let results = req.results as? [VNRecognizedTextObservation] else { return }
         for obs in results {
-            if let top = obs.topCandidates(1).first {
-                lines.append(top.string)
-            }
+            guard let top = obs.topCandidates(1).first else { continue }
+            let bb = obs.boundingBox // normalized [0..1], bottom-left origin
+            let rx = bb.origin.x * wf.size.width
+            let ry = (1.0 - bb.origin.y - bb.size.height) * wf.size.height
+            let rw = bb.size.width * wf.size.width
+            let rh = bb.size.height * wf.size.height
+            let wr = CGRect(x: rx, y: ry, width: rw, height: rh)
+            let sr = CGRect(x: wf.origin.x + rx, y: wf.origin.y + ry, width: rw, height: rh)
+            out.append(OCRBox(text: top.string, confidence: top.confidence, winRect: wr, screenRect: sr))
         }
     }
     req.recognitionLevel = .accurate
@@ -565,7 +640,19 @@ func visionOCR(imagePath: String) -> String {
     req.usesLanguageCorrection = true
     let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
     try? handler.perform([req])
-    return lines.isEmpty ? "(no text recognized)" : lines.joined(separator: "\n")
+    // Sort naturally top-to-bottom, left-to-right
+    out.sort {
+        if abs($0.winRect.origin.y - $1.winRect.origin.y) > 8 {
+            return $0.winRect.origin.y < $1.winRect.origin.y
+        }
+        return $0.winRect.origin.x < $1.winRect.origin.x
+    }
+    return out
+}
+
+func visionOCR(imagePath: String) -> String {
+    let boxes = visionOCRBoxes(imagePath: imagePath, windowFrame: nil)
+    return boxes.isEmpty ? "(no text recognized)" : boxes.map { $0.text }.joined(separator: "\n")
 }
 
 // ---------------------------------------------------------------- the tools --
@@ -639,7 +726,7 @@ let TOOLS: [[String: Any]] = [
             "properties": [
                 "steps": [
                     "type": "array",
-                    "description": "Ordered array of step objects, each with an `op` field (`press`|`set`|`scroll`|`menu`|`wait`|`find`|`find_and_press`|`find_and_set`|`assert`|`shot`).",
+                    "description": "Ordered array of step objects, each with an `op` field (`press`|`set`|`scroll`|`menu`|`wait`|`find`|`find_and_press`|`find_and_set`|`ocr_find`|`assert`|`shot`).",
                     "items": ["type": "object"],
                 ],
                 "stop_on_error": ["type": "boolean", "description": "Abort remaining steps on first error (default true)"],
@@ -649,25 +736,43 @@ let TOOLS: [[String: Any]] = [
         ],
     ],
     [
+        "name": "ocr_find",
+        "description": "Locate visible text on custom-drawn / Electron / Canvas / WebView controls via silent window capture + Apple Vision OCR bounding boxes, then silently hit-test the underlying AX element (`AXUIElementCopyElementAtPosition`) and register an actionable @aN ref without raising windows or touching the physical mouse.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "pid": ["type": "number", "description": "Process id from `apps`"],
+                "window": ["type": "number", "description": "Window index (0-based), default 0"],
+                "query": ["type": "string", "description": "Case-insensitive text to locate (omit to list all OCR text boxes with screen coordinates)"],
+                "resolve_ax": ["type": "boolean", "description": "If true (default), silently resolves underlying AX element at match center into an @aN ref"],
+                "highlight": ["type": "boolean", "description": "If true (default), highlights the first match with quiet-cursor"],
+                "limit": ["type": "number", "description": "Max matches to return, default 15"],
+            ],
+            "required": ["pid"],
+        ],
+    ],
+    [
         "name": "press",
-        "description": "Invoke an Accessibility action on an @aN ref (default AXPress) in-place on background windows without raising them or moving the mouse.",
+        "description": "Invoke an Accessibility action on an @aN ref (default AXPress) in-place on background windows without raising them or moving the mouse. Automatically falls back to semantic alternatives or nearest clickable child/parent for custom composite controls unless `auto_fallback:false`.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "ref": ["type": "string", "description": "Ref such as a12 or @a12"],
                 "action": ["type": "string", "description": "AXPress (default), AXConfirm, AXShowMenu, AXIncrement, AXDecrement, AXCancel, AXPick"],
+                "auto_fallback": ["type": "boolean", "description": "Try alternative actions or clickable child/ancestor on custom controls (default true)"],
             ],
             "required": ["ref"],
         ],
     ],
     [
         "name": "set",
-        "description": "Write text directly into a field's AXValue without generating keyboard events or changing focus. Reads back and verifies the written value.",
+        "description": "Write text directly into a field's AXValue without generating keyboard events or changing focus. Reads back and verifies the written value. Automatically resolves wrapped editable descendants on custom controls unless `auto_fallback:false`.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "ref": ["type": "string", "description": "Ref of a text field/control from `tree`"],
+                "ref": ["type": "string", "description": "Ref of a text field/control from `tree` or `find`"],
                 "text": ["type": "string", "description": "Text to write (empty string clears it)"],
+                "auto_fallback": ["type": "boolean", "description": "Try editable descendant or AXSelectedText fallback for custom containers (default true)"],
             ],
             "required": ["ref", "text"],
         ],
@@ -686,20 +791,21 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "scroll",
-        "description": "Silently adjust a scroll area or scrollbar (@aN ref from `tree`) via AXValue (0.0 top/left to 1.0 bottom/right, or delta step) without sending mouse wheel events.",
+        "description": "Silently adjust a scroll area/scrollbar (@aN ref) via AXValue (vertical or horizontal), or pass `direction:\"visible\"` to invoke `AXScrollToVisible` on any element in virtualized/custom lists without sending mouse wheel events.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "ref": ["type": "string", "description": "Ref of AXScrollArea or AXScrollBar from `tree`"],
+                "ref": ["type": "string", "description": "Ref of AXScrollArea, AXScrollBar, or any element (when direction='visible')"],
                 "to": ["type": "number", "description": "Target normalized scroll position between 0.0 and 1.0"],
-                "direction": ["type": "string", "description": "down | up | top | bottom (used if `to` is omitted)"],
+                "direction": ["type": "string", "description": "down | up | top | bottom | visible (AXScrollToVisible on target ref)"],
+                "axis": ["type": "string", "description": "vertical (default) | horizontal"],
             ],
             "required": ["ref"],
         ],
     ],
     [
         "name": "shot",
-        "description": "Silently capture a single background or virtual-display window by window ID (`screencapture -x -o -l <wid>`) without raising it. Optionally runs local macOS Vision OCR so you don't even need to load the image.",
+        "description": "Silently capture a single background or virtual-display window by window ID (`screencapture -x -o -l <wid>`) without raising it. Optionally runs local macOS Vision OCR (`ocr:true`) or returns bounding boxes (`ocr_boxes:true`).",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -707,6 +813,7 @@ let TOOLS: [[String: Any]] = [
                 "window": ["type": "number", "description": "Window index (0-based), default 0"],
                 "path": ["type": "string", "description": "Optional PNG output path, default /tmp/quiet-mac-<pid>-<win>.png"],
                 "ocr": ["type": "boolean", "description": "If true, runs macOS Vision OCR on the captured window and returns extracted text directly."],
+                "ocr_boxes": ["type": "boolean", "description": "If true, returns OCR text lines annotated with Quartz screen coordinates (@x,y wxh)."],
             ],
             "required": ["pid"],
         ],
@@ -864,7 +971,12 @@ func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int,
 
     resetRefs()
     let appEl = axApp(pid)
-    let wins = axWindows(appEl)
+    var wins = axWindows(appEl)
+    if wins.isEmpty {
+        if ensureAppAccessibilityEnabled(pid, appEl: appEl) {
+            wins = axWindows(appEl)
+        }
+    }
     if wins.isEmpty { return "ERROR: no AX windows for pid \(pid) (\(appName(pid)))" }
     let idx = max(0, min(window, wins.count - 1))
     let win = wins[idx]
@@ -873,6 +985,15 @@ func toolTree(_ pid: pid_t, window: Int, limit: Int, depth: Int,
     out.append("app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? ""))")
     var budget = max(20, min(limit, 3000))
     walk(win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out, includeBounds: bounds)
+
+    // Auto-unlock AXManualAccessibility for Electron/Chromium/Qt/WebView apps exposing shallow root trees
+    if out.count <= 5 && ensureAppAccessibilityEnabled(pid, appEl: appEl) {
+        resetRefs()
+        out = ["app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? "")) [AX unlocked]"]
+        budget = max(20, min(limit, 3000))
+        walk(win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)), budget: &budget, out: &out, includeBounds: bounds)
+    }
+
     if budget <= 0 { out.append("… (truncated at \(limit) elements; increase `limit` or `depth` or use `find`)") }
     return out.joined(separator: "\n")
 }
@@ -886,7 +1007,10 @@ func findMatchesInWindow(_ pid: pid_t, window: Int, query: String, role: String,
     }
     if reset { resetRefs() }
     let appEl = axApp(pid)
-    let wins = axWindows(appEl)
+    var wins = axWindows(appEl)
+    if wins.isEmpty && ensureAppAccessibilityEnabled(pid, appEl: appEl) {
+        wins = axWindows(appEl)
+    }
     if wins.isEmpty { return (nil, [], 0, "ERROR: no AX windows for pid \(pid) (\(appName(pid)))") }
     let idx = max(0, min(window, wins.count - 1))
     let win = wins[idx]
@@ -902,7 +1026,19 @@ func findMatchesInWindow(_ pid: pid_t, window: Int, query: String, role: String,
         actionableOnly: actionable,
         nodeBudget: &nodeBudget, maxMatches: capMatches, matches: &matches
     )
-    let scanned = startBudget - nodeBudget
+    var scanned = startBudget - nodeBudget
+    if matches.isEmpty && scanned <= 8 && ensureAppAccessibilityEnabled(pid, appEl: appEl) {
+        nodeBudget = startBudget
+        matches.removeAll()
+        walkFind(
+            win, pid: pid, depth: 0, maxDepth: max(2, min(depth, 40)),
+            queryLower: query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            roleFilter: normalizeRoleFilter(role),
+            actionableOnly: actionable,
+            nodeBudget: &nodeBudget, maxMatches: capMatches, matches: &matches
+        )
+        scanned = startBudget - nodeBudget
+    }
     let header = "app: \(appName(pid)) (\(pid)) window \(idx): \(oneLine(axString(win, kAXTitleAttribute as String) ?? "")) [matches=\(matches.count), scanned=\(scanned)]"
     return (header, matches, scanned, nil)
 }
@@ -974,16 +1110,19 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
         case "press":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let act = (step["action"] as? String) ?? ""
-            res = toolPress(ref, action: act)
+            let fb = (step["auto_fallback"] as? Bool) ?? true
+            res = toolPress(ref, action: act, autoFallback: fb)
         case "set":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let txt = (step["text"] as? String) ?? ""
-            res = toolSet(ref, text: txt)
+            let fb = (step["auto_fallback"] as? Bool) ?? true
+            res = toolSet(ref, text: txt, autoFallback: fb)
         case "scroll":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let to = (step["to"] as? NSNumber)?.doubleValue
             let dir = (step["direction"] as? String) ?? ""
-            res = toolScroll(ref, to: to, direction: dir)
+            let axis = (step["axis"] as? String) ?? "vertical"
+            res = toolScroll(ref, to: to, direction: dir, axis: axis)
         case "menu":
             let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
             let path = (step["click_path"] as? String) ?? ""
@@ -1063,6 +1202,28 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int) ->
             } else {
                 res = "ERROR: assert failed on \(ref); expected '\(expected)', got '\(clamp(d, 80))'"
             }
+        case "ocr_find":
+            let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
+            guard pid > 0 else { res = "ERROR: pid is required for ocr_find"; break }
+            let win = (step["window"] as? NSNumber)?.intValue ?? 0
+            let q = (step["query"] as? String) ?? ""
+            let resolveAX = (step["resolve_ax"] as? Bool) ?? true
+            let highlight = (step["highlight"] as? Bool) ?? true
+            let ocrRes = ocrFindMatches(pid, windowIdx: win, query: q, resolveAX: resolveAX, highlight: highlight, limit: 5)
+            if let err = ocrRes.error {
+                res = err
+            } else if let firstRef = ocrRes.firstRef {
+                if let asName = (step["as"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !asName.isEmpty {
+                    vars[asName] = firstRef
+                    res = "ok: ocr_find matched \(firstRef) -> $\(asName) (\(ocrRes.summaryLine))"
+                } else {
+                    res = "ok: ocr_find matched \(firstRef) (\(ocrRes.summaryLine))"
+                }
+            } else if !ocrRes.lines.isEmpty {
+                res = "ok: ocr_find located text (no actionable AX ref): \(ocrRes.summaryLine)"
+            } else {
+                res = "ERROR: ocr_find matched 0 items for query='\(q)'"
+            }
         case "shot":
             let pid = pid_t((step["pid"] as? NSNumber)?.intValue ?? 0)
             guard pid > 0 else { res = "ERROR: pid is required for shot"; break }
@@ -1101,51 +1262,107 @@ func resolve(_ ref: String) -> AXUIElement? {
     return refEls[r]
 }
 
-func toolPress(_ ref: String, action: String) -> String {
+func toolPress(_ ref: String, action: String, autoFallback: Bool = true) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
-    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
+    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
     // Safety guard: never allow kAXRaiseAction
     if action == "AXRaise" {
         return "ERROR: AXRaise is blocked by silent-mode policy (never raise windows)"
     }
     let cleanRef = ref.replacingOccurrences(of: "@", with: "")
-    let available = axActions(el)
-    let act = action.isEmpty ? (available.contains(kAXPressAction as String) ? "AXPress" : available.first ?? "AXPress") : action
+    let available = axActions(el).filter { $0 != "AXRaise" }
+    let primaryAct = action.isEmpty ? (available.contains(kAXPressAction as String) ? "AXPress" : available.first ?? "AXPress") : action
     let frame = axFrame(el)
     let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
     let shortDesc = refDescs[cleanRef] ?? cleanRef
-    CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(act) · \(shortDesc)", app: ownerApp)
+    CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(primaryAct) · \(shortDesc)", app: ownerApp)
 
-    let e = AXUIElementPerformAction(el, act as CFString)
-    if e != .success {
-        return "ERROR: \(act) failed (\(e.rawValue)); available actions: \(available.joined(separator: ", "))"
+    let e = AXUIElementPerformAction(el, primaryAct as CFString)
+    if e == .success {
+        return "ok: \(primaryAct) on \(ref) -> \(shortDesc)"
     }
-    return "ok: \(act) on \(ref) -> \(shortDesc)"
+    guard autoFallback && action.isEmpty else {
+        return "ERROR: \(primaryAct) failed (\(e.rawValue)); available actions: \(available.joined(separator: ", "))"
+    }
+
+    // Fallback 1: Alternative semantic actions on the same element
+    for alt in ["AXConfirm", "AXPick", "AXOpen", "AXShowMenu", "AXIncrement"] {
+        if alt != primaryAct && available.contains(alt) {
+            if AXUIElementPerformAction(el, alt as CFString) == .success {
+                return "ok: \(alt) (fallback action) on \(ref) -> \(shortDesc)"
+            }
+        }
+    }
+
+    // Fallback 2: Clickable direct child (common when wrapper group holds an AXButton/AXLink)
+    for child in axChildren(el) {
+        let cActs = axActions(child).filter { $0 != "AXRaise" }
+        for cand in ["AXPress", "AXConfirm", "AXPick"] where cActs.contains(cand) {
+            if AXUIElementPerformAction(child, cand as CFString) == .success {
+                return "ok: \(cand) via child \(describe(child).text) of \(ref)"
+            }
+        }
+    }
+
+    // Fallback 3: Clickable ancestor up to 3 hops (common when StaticText/Image is inside custom button)
+    var cur = el
+    for hop in 1...3 {
+        guard let parent = axParent(cur) else { break }
+        let pRole = axString(parent, kAXRoleAttribute as String) ?? ""
+        if pRole == (kAXWindowRole as String) || pRole == (kAXApplicationRole as String) { break }
+        let pActs = axActions(parent).filter { $0 != "AXRaise" }
+        for cand in ["AXPress", "AXConfirm", "AXPick"] where pActs.contains(cand) {
+            if AXUIElementPerformAction(parent, cand as CFString) == .success {
+                return "ok: \(cand) via parent[\(hop)] \(describe(parent).text) of \(ref)"
+            }
+        }
+        cur = parent
+    }
+
+    return "ERROR: \(primaryAct) failed (\(e.rawValue)) and silent fallbacks found no actionable delegate; available actions: \(available.joined(separator: ", "))"
 }
 
-func toolSet(_ ref: String, text: String) -> String {
+func toolSet(_ ref: String, text: String, autoFallback: Bool = true) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
-    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
-    var settableOut: DarwinBoolean = false
-    let settable = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settableOut) == .success
-        && settableOut.boolValue
-    if !settable {
-        return "ERROR: this element's AXValue is not settable"
+    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
+
+    var targetEl = el
+    var viaNote = ""
+    if !isValueSettable(el) {
+        if autoFallback, let child = findSettableDescendant(el, maxDepth: 3) {
+            targetEl = child
+            viaNote = " via child \(describe(child).text)"
+        } else if autoFallback {
+            // Try AXSelectedTextAttribute fallback for rich WebArea / contenteditable fields
+            var selSettable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &selSettable) == .success && selSettable.boolValue {
+                let cleanRef = ref.replacingOccurrences(of: "@", with: "")
+                CursorBridge.shared.emit(kind: "set", rect: axFrame(el), label: "写入 \(text.count) 字符", app: refPids[cleanRef].map { appName($0) } ?? "")
+                let rc = AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, text as CFString)
+                if rc == .success {
+                    return "ok: \(ref) wrote \(text.count) chars via AXSelectedText fallback"
+                }
+            }
+            return "ERROR: this element's AXValue is not settable (and no editable descendant found)"
+        } else {
+            return "ERROR: this element's AXValue is not settable"
+        }
     }
+
     let cleanRef = ref.replacingOccurrences(of: "@", with: "")
-    let frame = axFrame(el)
+    let frame = axFrame(targetEl) ?? axFrame(el)
     let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
     CursorBridge.shared.emit(kind: "set", rect: frame, label: "写入 \(text.count) 字符", app: ownerApp)
 
-    let e = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFString)
+    let e = AXUIElementSetAttributeValue(targetEl, kAXValueAttribute as CFString, text as CFString)
     if e != .success { return "ERROR: set AXValue failed (\(e.rawValue))" }
-    let got = axString(el, kAXValueAttribute as String) ?? ""
+    let got = axString(targetEl, kAXValueAttribute as String) ?? ""
     if got != text {
         return "ERROR: value did not stick (wrote \(text.count) chars, read back \(got.count))"
     }
-    return "ok: \(ref) value set to \(text.count) chars (verified silently)"
+    return "ok: \(ref) value set to \(text.count) chars\(viaNote) (verified silently)"
 }
 
 func collectMenuPaths(_ el: AXUIElement, prefix: [String], depth: Int, out: inout [String]) {
@@ -1229,50 +1446,76 @@ func toolMenu(_ pid: pid_t, clickPath: String) -> String {
     return "ok: silently invoked menu '\(parts.joined(separator: " > "))' on \(appName(pid))"
 }
 
-func findVerticalScrollBar(_ el: AXUIElement) -> AXUIElement? {
+func findScrollBar(_ el: AXUIElement, horizontal: Bool) -> AXUIElement? {
     let role = axString(el, kAXRoleAttribute as String) ?? ""
     if role == (kAXScrollBarRole as String) { return el }
-    if let vBar = axCopy(el, kAXVerticalScrollBarAttribute as String) {
-        return unsafeBitCast(vBar, to: AXUIElement.self)
+    let attr = horizontal ? (kAXHorizontalScrollBarAttribute as String) : (kAXVerticalScrollBarAttribute as String)
+    if let bar = axCopy(el, attr) {
+        return unsafeBitCast(bar, to: AXUIElement.self)
     }
     for k in axChildren(el) {
-        if let found = findVerticalScrollBar(k) { return found }
+        if let found = findScrollBar(k, horizontal: horizontal) { return found }
     }
     return nil
 }
 
-func toolScroll(_ ref: String, to: Double?, direction: String) -> String {
+func toolScroll(_ ref: String, to: Double?, direction: String, axis: String = "vertical") -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
-    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` first" }
-    guard let bar = findVerticalScrollBar(el) else {
-        return "ERROR: no AXScrollBar found on or inside \(ref)"
+    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
+
+    let cleanRef = ref.replacingOccurrences(of: "@", with: "")
+    let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
+    let dirLower = direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+    // Support AXScrollToVisible directly on any target element (works on SwiftUI / Electron virtual lists!)
+    if dirLower == "visible" {
+        CursorBridge.shared.emit(kind: "scroll", rect: axFrame(el), label: "滚动至可见 · \(ref)", app: ownerApp)
+        let rc = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
+        if rc == .success {
+            return "ok: scrolled \(ref) into view via AXScrollToVisible"
+        }
+        return "ERROR: AXScrollToVisible failed (\(rc.rawValue)) on \(ref)"
+    }
+
+    let horizontal = axis.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("h")
+    guard let bar = findScrollBar(el, horizontal: horizontal) else {
+        // Fallback: if element supports AXScrollToVisible, notify clearly
+        if axActions(el).contains("AXScrollToVisible") {
+            let rc = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
+            if rc == .success {
+                return "ok: no scrollbar found; scrolled \(ref) via AXScrollToVisible fallback"
+            }
+        }
+        return "ERROR: no \(horizontal ? "horizontal" : "vertical") AXScrollBar found on or inside \(ref)"
     }
     let cur = (axCopy(bar, kAXValueAttribute as String) as? NSNumber)?.doubleValue ?? 0.0
     let next: Double
     if let target = to {
         next = max(0.0, min(1.0, target))
     } else {
-        switch direction.lowercased() {
-        case "top": next = 0.0
-        case "bottom": next = 1.0
+        switch dirLower {
+        case "top", "left": next = 0.0
+        case "bottom", "right": next = 1.0
         case "up": next = max(0.0, cur - 0.25)
         default: next = min(1.0, cur + 0.25)
         }
     }
-    let cleanRef = ref.replacingOccurrences(of: "@", with: "")
     let frame = axFrame(el) ?? axFrame(bar)
-    let ownerApp = refPids[cleanRef].map { appName($0) } ?? ""
     CursorBridge.shared.emit(kind: "scroll", rect: frame, label: "滚动 \(Int(cur * 100))%→\(Int(next * 100))%", app: ownerApp)
     let rc = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
     if rc != .success {
+        // Fallback: try AXIncrement / AXDecrement action on scrollbar if AXValue is read-only
+        let fallbackAct = (next >= cur) ? "AXIncrement" : "AXDecrement"
+        if AXUIElementPerformAction(bar, fallbackAct as CFString) == .success {
+            return "ok: scrolled \(ref) via \(fallbackAct) fallback"
+        }
         return "ERROR: setting scrollbar AXValue failed (\(rc.rawValue))"
     }
     return String(format: "ok: scrolled %@ silently %.2f -> %.2f", ref, cur, next)
 }
 
-func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool) -> String {
-    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
+func resolveWindowIdAndFrame(_ pid: pid_t, windowIdx: Int) -> (wid: CGWindowID, frame: CGRect?) {
     var wid = CGWindowID(0)
     var winRect: CGRect?
     let appEl = axApp(pid)
@@ -1286,11 +1529,11 @@ func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool) -> String 
             wid = CGWindowID(n.uint32Value)
         }
     }
-    if wid == 0 {
+    if wid == 0 || winRect == nil {
         let cgWins = cgWindowsForPid(pid)
         if !cgWins.isEmpty {
             let idx = max(0, min(windowIdx, cgWins.count - 1))
-            if let n = cgWins[idx][kCGWindowNumber as String] as? Int {
+            if wid == 0, let n = cgWins[idx][kCGWindowNumber as String] as? Int {
                 wid = CGWindowID(n)
             }
             if winRect == nil, let b = cgWins[idx][kCGWindowBounds as String] as? [String: Double] {
@@ -1298,25 +1541,118 @@ func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool) -> String 
             }
         }
     }
-    guard wid != 0 else { return "ERROR: could not resolve window id for pid \(pid) window \(windowIdx)" }
+    return (wid, winRect)
+}
 
-    CursorBridge.shared.emit(kind: "shot", rect: winRect, label: ocr ? "静音截屏 + OCR" : "静音截屏", app: appName(pid))
-
+func captureWindowSilent(_ pid: pid_t, windowIdx: Int, path: String?) -> (wid: CGWindowID, frame: CGRect?, path: String?, error: String?) {
+    let info = resolveWindowIdAndFrame(pid, windowIdx: windowIdx)
+    guard info.wid != 0 else {
+        return (0, nil, nil, "ERROR: could not resolve window id for pid \(pid) window \(windowIdx)")
+    }
     let out = path ?? "/tmp/quiet-mac-\(pid)-\(windowIdx).png"
     try? FileManager.default.removeItem(atPath: out)
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
     // -x: 静音无快门声; -o: 去阴影省像素; -l <wid>: 后台按窗口 ID 捕获，绝不提窗口
-    p.arguments = ["-x", "-o", "-l", String(wid), out]
-    do { try p.run(); p.waitUntilExit() } catch { return "ERROR: screencapture failed: \(error)" }
+    p.arguments = ["-x", "-o", "-l", String(info.wid), out]
+    do { try p.run(); p.waitUntilExit() } catch {
+        return (info.wid, info.frame, nil, "ERROR: screencapture failed: \(error)")
+    }
     if !FileManager.default.fileExists(atPath: out) {
-        return "ERROR: no file written. Screen Recording permission is likely missing for the host app."
+        return (info.wid, info.frame, nil, "ERROR: no file written. Screen Recording permission is likely missing for the host app.")
+    }
+    return (info.wid, info.frame, out, nil)
+}
+
+func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool, ocrBoxes: Bool = false) -> String {
+    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
+    let info = resolveWindowIdAndFrame(pid, windowIdx: windowIdx)
+    CursorBridge.shared.emit(kind: "shot", rect: info.frame, label: (ocr || ocrBoxes) ? "静音截屏 + OCR" : "静音截屏", app: appName(pid))
+    let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: path)
+    if let err = cap.error { return err }
+    let out = cap.path!
+    if ocrBoxes {
+        let boxes = visionOCRBoxes(imagePath: out, windowFrame: cap.frame)
+        let body = boxes.isEmpty ? "(no text recognized)" : boxes.map { b in
+            let r = b.screenRect
+            return "\"\(oneLine(b.text))\" @\(Int(r.origin.x)),\(Int(r.origin.y)) \(Int(r.size.width))x\(Int(r.size.height))"
+        }.joined(separator: "\n")
+        return "saved: \(out) (windowId=\(cap.wid), silent, not raised)\n--- OCR BOXES (\(boxes.count)) ---\n\(body)"
     }
     if ocr {
         let extracted = visionOCR(imagePath: out)
-        return "saved: \(out) (windowId=\(wid), silent, not raised)\n--- OCR ---\n\(extracted)"
+        return "saved: \(out) (windowId=\(cap.wid), silent, not raised)\n--- OCR ---\n\(extracted)"
     }
-    return "saved: \(out) (windowId=\(wid), silent, not raised)"
+    return "saved: \(out) (windowId=\(cap.wid), silent, not raised)"
+}
+
+func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool, highlight: Bool, limit: Int) -> (lines: [String], firstRef: String?, summaryLine: String, error: String?) {
+    if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return ([], nil, "", err) }
+    let tmpPath = "/tmp/quiet-mac-ocrfind-\(pid)-\(windowIdx).png"
+    let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: tmpPath)
+    if let err = cap.error { return ([], nil, "", err) }
+    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+
+    let allBoxes = visionOCRBoxes(imagePath: tmpPath, windowFrame: cap.frame)
+    let qLower = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let matched = qLower.isEmpty ? allBoxes : allBoxes.filter { $0.text.lowercased().contains(qLower) }
+    let capped = Array(matched.prefix(max(1, min(limit, 80))))
+
+    let appEl = axApp(pid)
+    let canAX = resolveAX && AXIsProcessTrusted()
+    if canAX { _ = ensureAppAccessibilityEnabled(pid, appEl: appEl) }
+
+    var outLines: [String] = []
+    var firstRef: String?
+    var firstRect: CGRect?
+
+    for box in capped {
+        let sr = box.screenRect
+        let cx = sr.midX
+        let cy = sr.midY
+        if firstRect == nil { firstRect = sr }
+
+        var axTag = ""
+        if canAX {
+            var hitRaw: AXUIElement?
+            if AXUIElementCopyElementAtPosition(appEl, Float(cx), Float(cy), &hitRaw) == .success, let hit = hitRaw {
+                let resolved = nearestActionableElement(hit, maxHops: 4)
+                let desc = describe(resolved.element).text
+                let ref = registerRef(resolved.element, desc: desc, pid: pid)
+                if firstRef == nil && (!resolved.actions.isEmpty || resolved.settable) {
+                    firstRef = "@\(ref)"
+                }
+                var caps: [String] = []
+                if !resolved.actions.isEmpty { caps.append("actions=" + resolved.actions.prefix(3).joined(separator: ",")) }
+                if resolved.settable { caps.append("settable") }
+                let capStr = caps.isEmpty ? "non-actionable" : caps.joined(separator: "; ")
+                let hopStr = resolved.hops > 0 ? " (parent+\(resolved.hops))" : ""
+                axTag = " -> @\(ref) \(desc)\(hopStr) {\(capStr)}"
+            } else {
+                axTag = " -> (no AX element at point; pure custom-drawn/canvas)"
+            }
+        }
+        outLines.append("\"\(oneLine(box.text))\" center=(\(Int(cx)),\(Int(cy))) box=@\(Int(sr.origin.x)),\(Int(sr.origin.y)) \(Int(sr.size.width))x\(Int(sr.size.height))\(axTag)")
+    }
+
+    if highlight, let r = firstRect {
+        CursorBridge.shared.emit(kind: "highlight", rect: r, label: qLower.isEmpty ? "OCR 定位 \(capped.count) 项" : "OCR · \(query)", app: appName(pid))
+    }
+
+    let summary = outLines.first ?? "(0 matches)"
+    return (outLines, firstRef, summary, nil)
+}
+
+func toolOCRFind(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool, highlight: Bool, limit: Int) -> String {
+    let res = ocrFindMatches(pid, windowIdx: windowIdx, query: query, resolveAX: resolveAX, highlight: highlight, limit: limit)
+    if let err = res.error { return err }
+    var out = ["app: \(appName(pid)) (\(pid)) window \(windowIdx) [ocr_matches=\(res.lines.count)]"]
+    if res.lines.isEmpty {
+        out.append("(no matching OCR text found for query='\(query)')")
+    } else {
+        out.append(contentsOf: res.lines)
+    }
+    return out.joined(separator: "\n")
 }
 
 func toolCursor(_ a: [String: Any]) -> String {
@@ -1429,11 +1765,21 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         let delayMs = num("step_delay_ms", 60)
         let r = toolBatch(steps, stopOnError: stopOnError, stepDelayMs: delayMs)
         return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "ocr_find":
+        let pid = pid_t(num("pid", 0))
+        guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
+        let resolveAX = (a["resolve_ax"] as? Bool) ?? true
+        let highlight = (a["highlight"] as? Bool) ?? true
+        let r = toolOCRFind(pid, windowIdx: num("window", 0), query: str("query"),
+                            resolveAX: resolveAX, highlight: highlight, limit: num("limit", 15))
+        return textResult(r, isError: r.hasPrefix("ERROR"))
     case "press":
-        let r = toolPress(str("ref"), action: str("action"))
+        let autoFallback = (a["auto_fallback"] as? Bool) ?? true
+        let r = toolPress(str("ref"), action: str("action"), autoFallback: autoFallback)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "set":
-        let r = toolSet(str("ref"), text: str("text"))
+        let autoFallback = (a["auto_fallback"] as? Bool) ?? true
+        let r = toolSet(str("ref"), text: str("text"), autoFallback: autoFallback)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "menu":
         let pid = pid_t(num("pid", 0))
@@ -1441,12 +1787,12 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         let r = toolMenu(pid, clickPath: str("click_path"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "scroll":
-        let r = toolScroll(str("ref"), to: dbl("to"), direction: str("direction"))
+        let r = toolScroll(str("ref"), to: dbl("to"), direction: str("direction"), axis: str("axis"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "shot":
         let pid = pid_t(num("pid", 0))
         guard pid > 0 else { return textResult("ERROR: pid is required", isError: true) }
-        let r = toolShot(pid, windowIdx: num("window", 0), path: a["path"] as? String, ocr: flag("ocr"))
+        let r = toolShot(pid, windowIdx: num("window", 0), path: a["path"] as? String, ocr: flag("ocr"), ocrBoxes: flag("ocr_boxes"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "cursor":
         return textResult(toolCursor(a))
