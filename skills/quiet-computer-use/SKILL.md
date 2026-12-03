@@ -14,13 +14,17 @@ description: Zero-intrusion silent macOS Computer Use and virtual-display GUI/br
 - `info(prompt?)`：检查辅助功能（Accessibility）授权状态。若返回 `NOT granted`，可传 `prompt: true` 触发系统授权弹窗，提醒用户为 **Antigravity** 勾选「辅助功能」（若需 `shot` 截图则勾选「屏幕录制」）。
 - `apps()`：列出当前运行的 App、`pid`、`bundleId`、是否隐藏及当前最前应用（绝不激活任何应用）。
 - `windows(pid)`：列出目标 `pid` 的窗口索引、`wid`、坐标与尺寸（兼容虚拟屏窗口）。
-- `tree(pid, window?, limit?, depth?)`：导出目标窗口的紧凑无障碍树，分配 `@a1, @a2...` 引用。
-- `press(ref, action?)`：在后台直接触发控件动作（默认 `AXPress`，支持 `AXConfirm`、`AXIncrement` 等，已封禁 `AXRaise`）。
-- `set(ref, text)`：直接向输入框写入 `AXValue` 并自动回读校验，零键盘事件泄露。
+- `tree(pid, window?, limit?, depth?, query?, role?, bounds?)`：导出目标窗口紧凑无障碍树并分配 `@a1, @a2...` 引用；支持 `query`/`role` 过滤与 Electron/Chromium 树自动静默解锁。
+- `find(pid, window?, query?, role?, actionable?, limit?, max_nodes?, depth?, reset_refs?)`：免整树扫描，快速按关键词/角色定位可交互 `@aN` 控件并返回坐标与可用动作。
+- `batch(steps, stop_on_error?, step_delay_ms?)`：单次调用串联多步操作（`press`/`set`/`scroll`/`menu`/`wait`/`find` 绑定 `$var`/`find_and_press`/`find_and_set`/`ocr_find`/`assert`/`shot`），大幅降低往返延迟，每步前实时校验急停状态。
+- `ocr_find(pid, window?, query?, resolve_ax?, highlight?, limit?)`：面向自绘/Electron/WebView 控件，通过静音截屏 + Vision OCR 坐标框定位文字，并调用 `AXUIElementCopyElementAtPosition` 静默反查并注册 `@aN` 引用。
+- `press(ref, action?, auto_fallback?)`：在后台直接触发控件动作（默认自动回退至语义动作或可点击子/父控件，已封禁 `AXRaise`）。
+- `set(ref, text, auto_fallback?)`：直接向输入框写入 `AXValue` 并自动回读校验；支持自绘容器内嵌输入框与 `AXSelectedText` 静默回退。
 - `menu(pid, click_path?)`：不传 `click_path` 时列出目标 App 顶部菜单栏完整路径；传入如 `"File > Save"` 或 `"文件 > 导出…"` 时直接在后台触发菜单命令，无需前置窗口或发送快捷键！
-- `scroll(ref, to?, direction?)`：直接修改后台滚动条 `AXValue`（`0.0`~`1.0` 或 `up`/`down`/`top`/`bottom`），不产生鼠标滚轮事件。
-- `shot(pid, window?, path?, ocr?)`：按 `windowId` 静默截取单个后台/虚拟屏窗口（`screencapture -x -o -l <wid>`）。设 `ocr: true` 时直接用 macOS Vision 提取中文/英文文本返回，无需加载图片附件。
-- `cursor(action?, color?, show_label?, show_trail?, show_box?, idle_timeout?)`：控制原生专属 AI 视觉光标覆层（`quiet-cursor`），支持 `status`/`on`/`off`/`hide`/`config`/`stop`；全程鼠标穿透、不抢焦点、空闲自动淡出。
+- `scroll(ref, to?, direction?, axis?)`：直接修改后台纵向/横向滚动条 `AXValue`，或传 `direction: "visible"` 触发 `AXScrollToVisible`。
+- `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静默截取单个后台/虚拟屏窗口（`screencapture -x -o -l <wid>`）。支持 `ocr: true` 返回纯文本，或 `ocr_boxes: true` 返回带屏幕坐标的 OCR 框。
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, idle_timeout?)`：控制原生专属 AI 视觉光标与顶部状态胶囊（`quiet-cursor`），支持双击 `ESC` 全局急停与一键点击急停。
+- `control(action?, reason?, target?)`：查看安全控制状态、触发/恢复跨进程急停（`abort`/`resume`）、管理敏感应用保护白/黑名单（`allow_app`/`block_app`）。
 
 ### 2. `quiet-display`（右下对角防误入虚拟显示器 + 任意 App 静默沙盒）
 通过 `CGVirtualDisplay` 创建一块物理屏幕不显示的 1920x1080 虚拟屏，并自动放置在所有物理屏幕**右下对角偏移 `(maxRightX + 120, maxBottomY + 120)`**（与物理屏无共享边，用户甩鼠标绝不会滑进虚拟屏！）：

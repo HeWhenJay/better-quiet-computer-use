@@ -21,6 +21,9 @@
 - **任意原生 GUI 与 60fps 真实 Chrome 后台隔离**：支持用 `open -g -j` 无焦点启动任意 macOS 应用或常驻 headful Chrome，并由 0.5 秒轻量守护进程 `quietwin watchdisp` 锁定在虚拟屏中；保持 `visibilityState = "visible"` 与真实 60fps 渲染，主屏 0 像素打扰。
 - **静音单窗截屏 + 本地 Apple Vision OCR**：通过 `screencapture -x -o -l <wid>` 按窗口 ID 后台静音抓取单窗口（兼容虚拟屏窗口），支持开启 `ocr: true` 直接调用 macOS 本地 Vision 引擎提取中/英文文本，大幅节省视觉 Token。
 - **专属 AI 视觉光标与行动轨迹覆层（`quiet-cursor`）**：内置零打扰原生透明覆层（`.nonactivatingPanel` + `ignoresMouseEvents = true`，100% 鼠标穿透、绝不抢焦点），在后台执行点击/输入/滚动/菜单/截屏时绘制独立 AI 光标、贝塞尔平滑轨迹拖尾、目标控件高亮框、点击波纹与操作标签，空闲后自动淡出且具备父进程退出看门狗，杜绝“幽灵光标”残留。
+- **悬浮状态胶囊、跨进程急停与敏感应用保护**：屏幕顶部非激活玻璃胶囊实时显示当前后台操作的应用与动作，内置一键急停/恢复按钮与全局被动 **双击 `ESC` 急停**（通过共享哨兵文件瞬间阻断 `quiet-mac` 与 `quiet-browser` 后续操作）；默认拦截钥匙串访问、Apple 密码、1Password、Bitwarden 等敏感凭证应用，防止误触。
+- **多步执行效率大幅优化（`find` + `batch`）**：无需每次导出整棵大树，可直接用 `find` 按关键词/角色秒级定位控件；支持 `batch` 单次往返串联最多 50 步操作（含 `find` 绑定 `$var` 动态引用、`ocr_find`、`assert` 校验与可中断 `wait`），每步前均实时检查急停状态。
+- **自绘 / Electron / WebView 控件静默兼容**：对 Electron / Chromium / Qt 等应用自动静默解锁 `AXManualAccessibility` / `AXEnhancedUserInterface`；提供 Vision OCR 坐标框定位并静默反查底层无障碍节点（`ocr_find` + `AXUIElementCopyElementAtPosition`）、虚拟列表 `AXScrollToVisible` 滚动，以及 `press` / `set` / `scroll` 的智能子/父节点静默回退——全程仍严格遵守零焦点抢占、零 `CGEventPost` 铁律。
 - **零外部第三方依赖**：纯原生 Swift / Objective-C 编译二进制 + 零依赖 Node.js（>= 18）MCP 服务，无需 `npm install`。
 
 ---
@@ -109,13 +112,17 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 - `info(prompt?)`：检查辅助功能授权状态与当前二进制路径；传 `prompt: true` 可唤起系统授权引导。
 - `apps()`：列出正在运行的常规 macOS 应用（`pid`、`bundleId`、隐藏/前台状态）。
 - `windows(pid)`：列出指定应用的所有窗口（索引、`wid`、标题、坐标、尺寸，兼容虚拟屏窗口）。
-- `tree(pid, window?, limit?, depth?)`：导出目标窗口的紧凑无障碍树并分配 `@aN` 引用。
-- `press(ref, action?)`：后台原地触发控件动作（默认 `AXPress`，支持 `AXConfirm` / `AXShowMenu` 等，已显式封禁 `AXRaise`）。
-- `set(ref, text)`：直接写入控件 `AXValue` 并自动回读校验。
+- `tree(pid, window?, limit?, depth?, query?, role?, bounds?)`：导出目标窗口紧凑无障碍树并分配 `@aN` 引用（支持按 `query`/`role` 过滤、附带 `bounds` 坐标，以及自动解锁 Electron/Chromium 无障碍树）。
+- `find(pid, window?, query?, role?, actionable?, limit?, max_nodes?, depth?, reset_refs?)`：免整树导出，按关键词/角色/可交互性快速检索并返回 `@aN` 引用、坐标与可用动作。
+- `batch(steps, stop_on_error?, step_delay_ms?)`：单次 MCP 调用顺序执行多步操作（支持 `press`、`set`、`scroll`、`menu`、`wait`、`find` 绑定 `$var`、`find_and_press`、`find_and_set`、`ocr_find`、`assert`、`shot`），每步前均检查急停状态。
+- `ocr_find(pid, window?, query?, resolve_ax?, highlight?, limit?)`：通过静音窗口截屏 + Apple Vision OCR 坐标框定位自绘/Electron/WebView 文字，并用 `AXUIElementCopyElementAtPosition` 静默反查并注册可交互 `@aN` 引用。
+- `press(ref, action?, auto_fallback?)`：后台原地触发控件动作（默认自动启用语义动作及可点击子/父控件静默回退；已显式封禁 `AXRaise`）。
+- `set(ref, text, auto_fallback?)`：直接写入控件 `AXValue` 并自动回读校验，支持自绘容器内嵌可编辑子节点与 `AXSelectedText` 静默回退。
 - `menu(pid, click_path?)`：列出或直接在后台触发应用顶部菜单项（如 `"文件 > 导出…"`）。
-- `scroll(ref, to?, direction?)`：直接调整 `AXScrollBar` 的 `AXValue`，不产生鼠标滚轮事件。
-- `shot(pid, window?, path?, ocr?)`：按 `windowId` 静音抓取单窗口，设 `ocr: true` 直接返回本地 Vision OCR 识别文本。
-- `cursor(action?, color?, show_label?, show_trail?, show_box?, idle_timeout?)`：查看、开关（`on`/`off`）、隐藏、停止或自定义专属 AI 光标覆层样式（环境变量 `QUIET_CURSOR=0` 可关闭桌面光标，`PI_BROWSER_CURSOR=0` 可关闭页内浏览器光标）。
+- `scroll(ref, to?, direction?, axis?)`：支持纵向/横向 `AXScrollBar` 静默滚动，或传 `direction: "visible"` 对任意控件触发 `AXScrollToVisible`。
+- `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静音抓取单窗口，支持返回纯文本 OCR（`ocr: true`）或带屏幕坐标框的 OCR（`ocr_boxes: true`）。
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, idle_timeout?)`：查看、开关、隐藏、停止或配置专属 AI 光标与顶部状态胶囊（环境变量 `QUIET_CURSOR=0` 关闭桌面光标，`PI_BROWSER_CURSOR=0` 关闭浏览器页内光标）。
+- `control(action?, reason?, target?)`：管理跨进程急停（`status` / `abort` / `resume`）与敏感应用保护白/黑名单（`allow_app` / `block_app` / `guard_on` / `guard_off`）。
 
 ### `quiet-display`
 - `quiet_status()` / `quiet_check()`：检查虚拟屏斜对角安全坐标、静默 Chrome 60fps 渲染健康度、受控原生 App 列表及前台应用是否被干扰。
@@ -124,7 +131,7 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 - `quiet_confine_app(target)` / `quiet_release_app(target)`：将已运行应用搬入虚拟屏守护，或解除守护移回主屏。
 
 ### `quiet-browser`
-- `navigate`、`snapshot`、`click`、`type`、`press`、`scroll`、`wait`、`eval`、`back`、`tabs`、`quit`。
+- `navigate`、`snapshot`、`click`、`type`、`press`、`scroll`、`wait`、`eval`、`back`、`tabs`、`batch`、`quit`（内置 Shadow-DOM 页内 AI 光标轨迹反馈，并同步遵守跨进程急停状态）。
 
 ---
 

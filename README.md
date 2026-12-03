@@ -21,6 +21,9 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 - **Full 60fps headful Chrome & native GUI isolation**: Confines headful Chrome or any macOS GUI app to the invisible virtual display (`open -g -j` + 0.5s `watchdisp` guard), maintaining `visibilityState = "visible"` and ~60fps rendering with zero pixels on your physical display.
 - **Silent single-window capture & on-device Vision OCR**: Captures background or virtual-display windows by `windowId` (`screencapture -x -o -l <wid>`) without raising them, with optional local Apple Vision OCR (`zh-Hans`, `zh-Hant`, `en-US`).
 - **Dedicated AI Visual Cursor & Trajectory Overlay (`quiet-cursor`)**: Optional zero-intrusion transparent overlay (`NSPanel` `.nonactivatingPanel` + `ignoresMouseEvents = true`) that renders a distinct AI vector pointer with smooth Bezier motion, fading trajectory ribbon, target element highlight box, click ripple, action badge, and idle auto-fade watchdog—letting you visually track AI actions without ever touching your physical mouse or stealing focus.
+- **Floating Status Capsule, Cross-Process Emergency Stop & Sensitive-App Guard**: Non-activating top-center HUD pill shows the live background app & action with a one-click Stop/Resume button plus passive global **double-`ESC` emergency stop** (shared sentinel file halts both `quiet-mac` and `quiet-browser` immediately). Built-in sensitive-app guard protects Keychain Access, Apple Passwords, 1Password, Bitwarden, etc. by default.
+- **High-Efficiency Multi-Step Execution (`find` & `batch`)**: Locate controls directly via `find` without dumping large UI trees, and chain up to 50 steps (`find` with `$var` binding -> `press` / `set` / `scroll` / `menu` / `ocr_find` / `assert` / interruptible `wait`) in a single MCP round-trip.
+- **Custom / Electron / WebView Control Compatibility**: Automatically unlocks `AXManualAccessibility` / `AXEnhancedUserInterface` silently for Electron/Chromium/Qt apps, provides Vision OCR bounding-box hit-testing (`ocr_find` + `AXUIElementCopyElementAtPosition`), `AXScrollToVisible`, and smart child/ancestor silent fallbacks—without ever falling back to intrusive `CGEventPost` or focus stealing.
 - **Zero external runtime dependencies**: Native Swift/Objective-C binaries + zero-dependency Node.js (>= 18) MCP servers.
 
 ---
@@ -107,13 +110,17 @@ You can verify permissions anytime via `quiet-mac`'s `info` tool (passing `promp
 - `info(prompt?)` — Check Accessibility trust status and binary path.
 - `apps()` — List regular running macOS apps (`pid`, `bundleId`, hidden/frontmost state).
 - `windows(pid)` — List windows (`index`, `wid`, title, position, size), including virtual-display windows.
-- `tree(pid, window?, limit?, depth?)` — Dump a compact Accessibility tree with `@aN` refs.
-- `press(ref, action?)` — Trigger `AXPress` (or `AXConfirm`, `AXShowMenu`, etc.) silently in-place (`AXRaise` is explicitly blocked).
-- `set(ref, text)` — Write directly to `AXValue` with automatic read-back verification.
+- `tree(pid, window?, limit?, depth?, query?, role?, bounds?)` — Dump a compact Accessibility tree with `@aN` refs (supports optional `query`/`role` filtering, `bounds`, and silent `AXManualAccessibility` unlock).
+- `find(pid, window?, query?, role?, actionable?, limit?, max_nodes?, depth?, reset_refs?)` — Fast targeted Accessibility search returning matched `@aN` refs with bounds and actions without dumping the full tree.
+- `batch(steps, stop_on_error?, step_delay_ms?)` — Execute a sequence of silent actions (`press`, `set`, `scroll`, `menu`, `wait`, `find` with `$var` binding, `find_and_press`, `find_and_set`, `ocr_find`, `assert`, `shot`) in one MCP round-trip with per-step emergency-stop checks.
+- `ocr_find(pid, window?, query?, resolve_ax?, highlight?, limit?)` — Locate text on custom-drawn / Electron / Canvas UIs via silent Vision OCR bounding boxes and silently hit-test (`AXUIElementCopyElementAtPosition`) into actionable `@aN` refs.
+- `press(ref, action?, auto_fallback?)` — Trigger `AXPress` (or semantic/child/parent silent fallbacks on custom controls; `AXRaise` is explicitly blocked).
+- `set(ref, text, auto_fallback?)` — Write directly to `AXValue` with read-back verification and editable-descendant / `AXSelectedText` silent fallback.
 - `menu(pid, click_path?)` — List or silently trigger top menu bar items (e.g. `"File > Export…"`).
-- `scroll(ref, to?, direction?)` — Adjust `AXScrollBar` `AXValue` silently without wheel events.
-- `shot(pid, window?, path?, ocr?)` — Capture a single window silently by `windowId`, optionally returning Apple Vision OCR text.
-- `cursor(action?, color?, show_label?, show_trail?, show_box?, idle_timeout?)` — Inspect, toggle (`on`/`off`), hide, stop, or style the dedicated AI visual cursor overlay (`QUIET_CURSOR=0` disables by default; `PI_BROWSER_CURSOR=0` disables in-page browser overlay).
+- `scroll(ref, to?, direction?, axis?)` — Adjust vertical/horizontal `AXScrollBar` silently, or pass `direction: "visible"` for `AXScrollToVisible` on virtualized lists.
+- `shot(pid, window?, path?, ocr?, ocr_boxes?)` — Capture a single window silently by `windowId`, optionally returning Apple Vision OCR text or screen-coordinate bounding boxes.
+- `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, idle_timeout?)` — Inspect, toggle (`on`/`off`), hide, stop, or configure the dedicated AI visual cursor & status capsule overlay (`QUIET_CURSOR=0` disables desktop overlay; `PI_BROWSER_CURSOR=0` disables in-page browser overlay).
+- `control(action?, reason?, target?)` — Manage cross-process emergency stop (`status` / `abort` / `resume`) and sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`).
 
 ### `quiet-display`
 - `quiet_status()` / `quiet_check()` — Inspect virtual display diagonal safety, Chrome 60fps rAF health, confined apps, and frontmost app integrity.
@@ -122,7 +129,7 @@ You can verify permissions anytime via `quiet-mac`'s `info` tool (passing `promp
 - `quiet_confine_app(target)` / `quiet_release_app(target)` — Confine an already-running app to the virtual display or return its windows to the main screen.
 
 ### `quiet-browser`
-- `navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `wait`, `eval`, `back`, `tabs`, `quit`.
+- `navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `wait`, `eval`, `back`, `tabs`, `batch`, `quit` (with optional Shadow-DOM AI cursor trajectory overlay and shared emergency-stop enforcement).
 
 ---
 
