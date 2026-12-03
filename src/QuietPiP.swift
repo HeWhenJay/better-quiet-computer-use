@@ -511,11 +511,13 @@ final class PiPContentView: NSView {
         }
 
         if case let .previewCanvas(wid) = reg.action {
-            if event.clickCount >= 2 {
-                pipController?.handleJump(wid: wid)
-            } else {
-                // Single click in grid switches to focus; in focus keeps selected
+            if event.clickCount == 1 {
                 pipController?.handleCanvasSingleClick(wid: wid)
+            } else if event.clickCount == 2 {
+                // Virtual-display windows are already recalled on the 1st click; double-click jumps main-screen windows
+                if pipController?.windowById(wid)?.isVirtualDisplay != true {
+                    pipController?.handleJump(wid: wid)
+                }
             }
             return
         }
@@ -878,7 +880,7 @@ final class PiPContentView: NSView {
             ctx.draw(cgImg, in: drawnImgRect)
         } else {
             // Placeholder before first frame arrives (~50ms) or when window is minimized/in another Space
-            let phText = win.captureFailures >= 2 ? "窗口未在当前桌面 · 点击 ↗ 唤回" : "正在同步窗口画面…"
+            let phText = win.captureFailures >= 2 ? "窗口未在当前桌面 · 点击画面唤回" : "正在同步窗口画面…"
             let phAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11, weight: .medium),
                 .foregroundColor: NSColor.white.withAlphaComponent(0.55),
@@ -931,7 +933,9 @@ final class PiPContentView: NSView {
         hitRegions.append(PiPHitRegion(
             rect: rect,
             action: .previewCanvas(win.wid),
-            tooltip: compactCard ? "单击放大预览，双击跳转到 \(win.displayTitle)" : "双击跳转到 \(win.displayTitle)"
+            tooltip: win.isVirtualDisplay
+                ? "点击窗口主体直接拉回主屏查看 \(win.displayTitle)"
+                : (compactCard ? "单击放大预览，双击跳转到 \(win.displayTitle)" : "双击跳转到 \(win.displayTitle)")
         ))
 
         if compactCard {
@@ -963,23 +967,46 @@ final class PiPContentView: NSView {
                 )
             }
 
-            // Right jump button inside footer
-            let jRect = CGRect(x: footerRect.maxX - 24, y: footerRect.midY - 9, width: 20, height: 18)
-            let jHov = (hoverAction == .jumpWindow(win.wid))
-            if jHov {
-                let jp = CGPath(roundedRect: jRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
-                ctx.addPath(jp)
-                ctx.setFillColor(accent.withAlphaComponent(0.85).cgColor)
-                ctx.fillPath()
+            // Right action buttons inside footer (only shown when window is on main screen; virtual windows recall directly on card click)
+            var footerRightLimit = footerRect.maxX - 6
+            if !win.isVirtualDisplay {
+                let jRect = CGRect(x: footerRect.maxX - 24, y: footerRect.midY - 9, width: 20, height: 18)
+                let jHov = (hoverAction == .jumpWindow(win.wid))
+                if jHov {
+                    let jp = CGPath(roundedRect: jRect, cornerWidth: 5, cornerHeight: 5, transform: nil)
+                    ctx.addPath(jp)
+                    ctx.setFillColor(accent.withAlphaComponent(0.85).cgColor)
+                    ctx.fillPath()
+                }
+                let jAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 11, weight: .bold),
+                    .foregroundColor: jHov ? NSColor.white : accent,
+                ]
+                let jStr = NSAttributedString(string: "↗", attributes: jAttrs)
+                let jSz = jStr.size()
+                jStr.draw(at: CGPoint(x: jRect.midX - jSz.width / 2, y: jRect.midY - jSz.height / 2 + 0.5))
+                hitRegions.append(PiPHitRegion(rect: jRect, action: .jumpWindow(win.wid), tooltip: "跳转到 \(win.displayTitle)"))
+                footerRightLimit = jRect.minX - 4
+
+                if win.wasVirtualDisplay && activeVirtualDisplayQuartzBounds() != nil {
+                    let vAttrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
+                        .foregroundColor: NSColor.white,
+                    ]
+                    let vStr = NSAttributedString(string: "回虚拟屏", attributes: vAttrs)
+                    let vSz = vStr.size()
+                    let vW = vSz.width + 10
+                    let vRect = CGRect(x: jRect.minX - vW - 4, y: footerRect.midY - 8.5, width: vW, height: 17)
+                    let vHov = (hoverAction == .sendToVirtual(win.wid))
+                    let vp = CGPath(roundedRect: vRect, cornerWidth: 8.5, cornerHeight: 8.5, transform: nil)
+                    ctx.addPath(vp)
+                    ctx.setFillColor(NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.90, alpha: vHov ? 0.96 : 0.78).cgColor)
+                    ctx.fillPath()
+                    vStr.draw(at: CGPoint(x: vRect.midX - vSz.width / 2, y: vRect.midY - vSz.height / 2 + 0.5))
+                    hitRegions.append(PiPHitRegion(rect: vRect, action: .sendToVirtual(win.wid), tooltip: "将 \(win.displayTitle) 送回虚拟屏"))
+                    footerRightLimit = vRect.minX - 4
+                }
             }
-            let jAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11, weight: .bold),
-                .foregroundColor: jHov ? NSColor.white : accent,
-            ]
-            let jStr = NSAttributedString(string: "↗", attributes: jAttrs)
-            let jSz = jStr.size()
-            jStr.draw(at: CGPoint(x: jRect.midX - jSz.width / 2, y: jRect.midY - jSz.height / 2 + 0.5))
-            hitRegions.append(PiPHitRegion(rect: jRect, action: .jumpWindow(win.wid), tooltip: "跳转到 \(win.displayTitle)"))
 
             // App icon + name + latest action in footer
             var fx = footerRect.minX + 7
@@ -992,12 +1019,12 @@ final class PiPContentView: NSView {
                 .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
                 .foregroundColor: NSColor.white.withAlphaComponent(0.92),
             ]
-            let clipped = truncateString(fText, attributes: fAttrs, maxWidth: max(20, jRect.minX - fx - 4))
+            let clipped = truncateString(fText, attributes: fAttrs, maxWidth: max(20, footerRightLimit - fx))
             let fStr = NSAttributedString(string: clipped, attributes: fAttrs)
             let fSz = fStr.size()
             fStr.draw(at: CGPoint(x: fx, y: footerRect.midY - fSz.height / 2 + 0.5))
         } else {
-            // Focus mode bottom floating action overlay & Jump button
+            // Focus mode bottom floating action overlay & main-screen buttons
             let overlayH: CGFloat = 28
             let overlayRect = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: overlayH)
             let gradColors = [
@@ -1013,51 +1040,52 @@ final class PiPContentView: NSView {
                 )
             }
 
-            // Right floating Jump / Pull-to-Main pill
-            let jTitle = win.isVirtualDisplay ? "拉回主屏 ↗" : "跳转 ↗"
-            let jAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
-                .foregroundColor: NSColor.white,
-            ]
-            let jStr = NSAttributedString(string: jTitle, attributes: jAttrs)
-            let jSz = jStr.size()
-            let jW = jSz.width + 14
-            let jRect = CGRect(x: rect.maxX - jW - 7, y: rect.minY + 5, width: jW, height: 20)
-            let jHov = (hoverAction == .jumpWindow(win.wid))
-            let jp = CGPath(roundedRect: jRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
-            ctx.addPath(jp)
-            ctx.setFillColor(accent.withAlphaComponent(jHov ? 0.98 : 0.84).cgColor)
-            ctx.fillPath()
-            jStr.draw(at: CGPoint(x: jRect.midX - jSz.width / 2, y: jRect.midY - jSz.height / 2 + 0.5))
-            hitRegions.append(PiPHitRegion(
-                rect: jRect,
-                action: .jumpWindow(win.wid),
-                tooltip: win.isVirtualDisplay
-                    ? "从虚拟屏移回主屏并打开查看 \(win.displayTitle)"
-                    : "切换并聚焦到 \(win.displayTitle)"
-            ))
-
-            var rightMostLeft = jRect.minX
-            // Optional "回虚拟屏" pill when user recalled a virtual-display window to main screen
-            if !win.isVirtualDisplay && win.wasVirtualDisplay && activeVirtualDisplayQuartzBounds() != nil {
-                let vTitle = "回虚拟屏"
-                let vAttrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+            // On virtual display: no pull button (clicking the window body itself recalls it directly).
+            // Once on main screen: show "跳转 ↗", plus "回虚拟屏" if the window came from virtual display.
+            var rightMostLeft = rect.maxX - 9
+            if !win.isVirtualDisplay {
+                let jTitle = "跳转 ↗"
+                let jAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
                     .foregroundColor: NSColor.white,
                 ]
-                let vStr = NSAttributedString(string: vTitle, attributes: vAttrs)
-                let vSz = vStr.size()
-                let vW = vSz.width + 12
-                let vRect = CGRect(x: jRect.minX - vW - 5, y: rect.minY + 5, width: vW, height: 20)
-                let vHov = (hoverAction == .sendToVirtual(win.wid))
-                let vp = CGPath(roundedRect: vRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
-                ctx.addPath(vp)
-                let vBg = NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.90, alpha: vHov ? 0.96 : 0.78)
-                ctx.setFillColor(vBg.cgColor)
+                let jStr = NSAttributedString(string: jTitle, attributes: jAttrs)
+                let jSz = jStr.size()
+                let jW = jSz.width + 14
+                let jRect = CGRect(x: rect.maxX - jW - 7, y: rect.minY + 5, width: jW, height: 20)
+                let jHov = (hoverAction == .jumpWindow(win.wid))
+                let jp = CGPath(roundedRect: jRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+                ctx.addPath(jp)
+                ctx.setFillColor(accent.withAlphaComponent(jHov ? 0.98 : 0.84).cgColor)
                 ctx.fillPath()
-                vStr.draw(at: CGPoint(x: vRect.midX - vSz.width / 2, y: vRect.midY - vSz.height / 2 + 0.5))
-                hitRegions.append(PiPHitRegion(rect: vRect, action: .sendToVirtual(win.wid), tooltip: "将 \(win.displayTitle) 重新送回虚拟屏后台运行"))
-                rightMostLeft = vRect.minX
+                jStr.draw(at: CGPoint(x: jRect.midX - jSz.width / 2, y: jRect.midY - jSz.height / 2 + 0.5))
+                hitRegions.append(PiPHitRegion(
+                    rect: jRect,
+                    action: .jumpWindow(win.wid),
+                    tooltip: "切换并聚焦到 \(win.displayTitle)"
+                ))
+                rightMostLeft = jRect.minX
+
+                if win.wasVirtualDisplay && activeVirtualDisplayQuartzBounds() != nil {
+                    let vTitle = "回虚拟屏"
+                    let vAttrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+                        .foregroundColor: NSColor.white,
+                    ]
+                    let vStr = NSAttributedString(string: vTitle, attributes: vAttrs)
+                    let vSz = vStr.size()
+                    let vW = vSz.width + 12
+                    let vRect = CGRect(x: jRect.minX - vW - 5, y: rect.minY + 5, width: vW, height: 20)
+                    let vHov = (hoverAction == .sendToVirtual(win.wid))
+                    let vp = CGPath(roundedRect: vRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+                    ctx.addPath(vp)
+                    let vBg = NSColor(calibratedRed: 0.48, green: 0.28, blue: 0.90, alpha: vHov ? 0.96 : 0.78)
+                    ctx.setFillColor(vBg.cgColor)
+                    ctx.fillPath()
+                    vStr.draw(at: CGPoint(x: vRect.midX - vSz.width / 2, y: vRect.midY - vSz.height / 2 + 0.5))
+                    hitRegions.append(PiPHitRegion(rect: vRect, action: .sendToVirtual(win.wid), tooltip: "将 \(win.displayTitle) 重新送回虚拟屏后台运行"))
+                    rightMostLeft = vRect.minX
+                }
             }
 
             // Left floating status caption
@@ -1861,6 +1889,11 @@ final class PiPController: @unchecked Sendable {
     }
 
     func handleCanvasSingleClick(wid: Int) {
+        // Clicking the preview body of a virtual-display window directly recalls it onto the main screen
+        if let win = trackedByWid[wid], win.isVirtualDisplay {
+            handleJump(wid: wid)
+            return
+        }
         if effectiveIsGrid() {
             selectedWid = wid
             config.layout = "focus"
