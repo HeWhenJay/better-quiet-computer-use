@@ -268,6 +268,9 @@ final class CursorBridge {
         kind: String,
         rect: CGRect?,
         point: CGPoint? = nil,
+        fromPoint: CGPoint? = nil,
+        wheelDir: String = "",
+        duration: Double? = nil,
         label: String,
         app: String,
         pid: pid_t = 0,
@@ -289,6 +292,8 @@ final class CursorBridge {
         if wid > 0 { payload["wid"] = Int(wid) }
         if !title.isEmpty { payload["title"] = clamp(oneLine(title), 60) }
         if silentCursor { payload["silentCursor"] = true }
+        if !wheelDir.isEmpty { payload["direction"] = wheelDir }
+        if let d = duration, d > 0 { payload["duration"] = d }
         if let r = rect {
             payload["rect"] = [Double(r.origin.x), Double(r.origin.y), Double(r.size.width), Double(r.size.height)]
         }
@@ -298,6 +303,10 @@ final class CursorBridge {
         if let p = point {
             payload["x"] = Double(p.x)
             payload["y"] = Double(p.y)
+        }
+        if let fp = fromPoint {
+            payload["fromX"] = Double(fp.x)
+            payload["fromY"] = Double(fp.y)
         }
         if sendRaw(payload, timeoutMs: 90) == nil {
             if ensureDaemon() {
@@ -328,6 +337,281 @@ final class CursorBridge {
             return sendRaw(obj, timeoutMs: 250)
         }
         return nil
+    }
+}
+
+// --------------------------------------- Silent Process-Directed Events --
+// Uses CGEvent.postToPid(pid) + kCGSEventWindowIDField(51) + CGEventSetWindowLocation SPI
+// to deliver mouse clicks, press-and-drag gestures, smooth wheel scrolls, and page keys
+// directly to a background or virtual-display window WITHOUT moving the physical cursor
+// and WITHOUT activating/raising the window (NEVER uses global HID CGEventPost).
+
+enum WindowEventStamper {
+    private static let kCGSEventWindowIDField = CGEventField(rawValue: 51)!
+    private typealias SetWinLocFn = @convention(c) (CGEvent, CGPoint) -> Void
+
+    private static let setWindowLocationSPI: SetWinLocFn? = {
+        for sym in ["CGEventSetWindowLocation", "SLEventSetWindowLocation"] {
+            if let ptr = dlsym(UnsafeMutableRawPointer(bitPattern: -2), sym) {
+                return unsafeBitCast(ptr, to: SetWinLocFn.self)
+            }
+        }
+        return nil
+    }()
+
+    private static let supportedTypes: Set<CGEventType> = [
+        .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+        .rightMouseDown, .rightMouseUp, .rightMouseDragged, .scrollWheel,
+    ]
+
+    static func stamp(
+        _ event: CGEvent,
+        windowId: CGWindowID,
+        globalPoint: CGPoint,
+        windowOrigin: CGPoint
+    ) -> CGEvent {
+        guard windowId > 0, supportedTypes.contains(event.type) else { return event }
+        event.location = globalPoint
+        let wid64 = Int64(windowId)
+        event.setIntegerValueField(kCGSEventWindowIDField, value: wid64)
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: wid64)
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: wid64)
+
+        let localPt = CGPoint(x: globalPoint.x - windowOrigin.x, y: globalPoint.y - windowOrigin.y)
+        if let spi = setWindowLocationSPI {
+            spi(event, localPt)
+            return event
+        }
+        // Fallback: patch SLSEventRecord.windowLocation (big-endian Float32 pair at offset 44)
+        guard let cfData = event.data,
+              CFDataGetLength(cfData) >= 52,
+              let mutable = CFDataCreateMutableCopy(nil, 0, cfData),
+              let base = CFDataGetMutableBytePtr(mutable) else { return event }
+        var lx = Float32(localPt.x).bitPattern.bigEndian
+        var ly = Float32(localPt.y).bitPattern.bigEndian
+        memcpy(base.advanced(by: 44), &lx, 4)
+        memcpy(base.advanced(by: 48), &ly, 4)
+        return CGEvent(withDataAllocator: nil, data: mutable) ?? event
+    }
+}
+
+final class QuietBackgroundDispatcher {
+    static let shared = QuietBackgroundDispatcher()
+    private let lock = NSLock()
+    private var seqEventNum: Int64 = 2000
+
+    private func nextEventNumber() -> Int64 {
+        lock.lock()
+        seqEventNum += 1
+        let v = seqEventNum
+        lock.unlock()
+        return v
+    }
+
+    func postSilentClick(
+        pid: pid_t,
+        windowId: CGWindowID,
+        windowOrigin: CGPoint,
+        globalPoint: CGPoint,
+        button: CGMouseButton = .left,
+        clickCount: Int = 1
+    ) {
+        let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
+        let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
+        let btnNum = Int64(button.rawValue)
+        let count = max(1, min(3, clickCount))
+
+        // Hover warmup so Qt (WPS) / Electron / Chromium refresh hovered widget before mouseDown
+        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+            WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin).postToPid(pid)
+        }
+        usleep(14_000)
+
+        for state in 1...count {
+            let evNum = nextEventNumber()
+            if var down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: globalPoint, mouseButton: button) {
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(state))
+                down.setIntegerValueField(.mouseEventNumber, value: evNum)
+                down.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
+                down = WindowEventStamper.stamp(down, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin)
+                down.postToPid(pid)
+            }
+            usleep(24_000)
+            if var up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: globalPoint, mouseButton: button) {
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(state))
+                up.setIntegerValueField(.mouseEventNumber, value: evNum)
+                up.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
+                up = WindowEventStamper.stamp(up, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin)
+                up.postToPid(pid)
+            }
+            if state < count { usleep(36_000) }
+        }
+    }
+
+    /// Returns nil on success or an error string if interrupted by emergency stop (always sends mouseUp cleanly).
+    func postSilentDrag(
+        pid: pid_t,
+        windowId: CGWindowID,
+        windowOrigin: CGPoint,
+        from start: CGPoint,
+        to end: CGPoint,
+        button: CGMouseButton = .left,
+        holdMs: Int = 40,
+        durationMs: Int = 260,
+        steps: Int = 18
+    ) -> String? {
+        let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
+        let dragType: CGEventType = (button == .right) ? .rightMouseDragged : .leftMouseDragged
+        let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
+        let btnNum = Int64(button.rawValue)
+
+        let evNum = nextEventNumber()
+        let nSteps = max(6, min(60, steps))
+        let clampedHold = max(15, min(1500, holdMs))
+        let clampedDur = max(60, min(4000, durationMs))
+        let stepUs = useconds_t(max(8_000, (clampedDur * 1000) / nSteps))
+
+        // 1. Hover at start
+        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: button) {
+            WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: start, windowOrigin: windowOrigin).postToPid(pid)
+        }
+        usleep(14_000)
+
+        // 2. Press button down and hold briefly to enter drag tracking in Qt/AppKit/Electron
+        if var down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: start, mouseButton: button) {
+            down.setIntegerValueField(.mouseEventClickState, value: 1)
+            down.setIntegerValueField(.mouseEventNumber, value: evNum)
+            down.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
+            down = WindowEventStamper.stamp(down, windowId: windowId, globalPoint: start, windowOrigin: windowOrigin)
+            down.postToPid(pid)
+        }
+        usleep(useconds_t(clampedHold * 1000))
+
+        // 3. Smoothstep interpolated drag sharing the same mouseEventNumber + explicit deltaX/deltaY
+        var prev = start
+        var abortErr: String?
+        for i in 1...nSteps {
+            if let err = SafetyControl.shared.abortErrorIfActive() {
+                abortErr = err
+                break
+            }
+            let t = CGFloat(i) / CGFloat(nSteps)
+            let ease = t * t * (3.0 - 2.0 * t)
+            let curr = CGPoint(
+                x: start.x + (end.x - start.x) * ease,
+                y: start.y + (end.y - start.y) * ease
+            )
+            let dx = Int64((curr.x - prev.x).rounded())
+            let dy = Int64((curr.y - prev.y).rounded())
+            if var drag = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: curr, mouseButton: button) {
+                drag.setIntegerValueField(.mouseEventClickState, value: 1)
+                drag.setIntegerValueField(.mouseEventNumber, value: evNum)
+                drag.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
+                drag.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                drag.setIntegerValueField(.mouseEventDeltaY, value: dy)
+                drag = WindowEventStamper.stamp(drag, windowId: windowId, globalPoint: curr, windowOrigin: windowOrigin)
+                drag.postToPid(pid)
+            }
+            prev = curr
+            usleep(stepUs)
+        }
+
+        // 4. Stationary dwell before release to suppress unwanted inertia/fling in Qt & AppKit
+        let releasePt = (abortErr == nil) ? end : prev
+        usleep(25_000)
+        if var up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: releasePt, mouseButton: button) {
+            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            up.setIntegerValueField(.mouseEventNumber, value: evNum)
+            up.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
+            up.setIntegerValueField(.mouseEventDeltaX, value: 0)
+            up.setIntegerValueField(.mouseEventDeltaY, value: 0)
+            up = WindowEventStamper.stamp(up, windowId: windowId, globalPoint: releasePt, windowOrigin: windowOrigin)
+            up.postToPid(pid)
+        }
+        return abortErr
+    }
+
+    /// Single-channel continuous pixel wheel sequence (Began -> Changed x N -> Ended).
+    /// Never blindly fires .line right after .pixel to avoid 2x scrolling in AppKit/Qt/Blink.
+    func postSilentPixelWheel(
+        pid: pid_t,
+        windowId: CGWindowID,
+        windowOrigin: CGPoint,
+        at globalPoint: CGPoint,
+        deltaY: Int32,
+        deltaX: Int32 = 0
+    ) {
+        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+            WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin).postToPid(pid)
+        }
+        usleep(10_000)
+
+        let mag = max(abs(Int(deltaY)), abs(Int(deltaX)))
+        let ticks = max(4, min(14, mag / 55))
+        let stepY = Int32(Double(deltaY) / Double(ticks))
+        let stepX = Int32(Double(deltaX) / Double(ticks))
+
+        func emit(dy: Int32, dx: Int32, phase: Int64) {
+            guard var ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+            ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+            ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+            ev = WindowEventStamper.stamp(ev, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin)
+            ev.postToPid(pid)
+        }
+
+        emit(dy: stepY / 2, dx: stepX / 2, phase: 1) // kCGScrollPhaseBegan
+        usleep(12_000)
+        for _ in 0..<ticks {
+            if SafetyControl.shared.abortErrorIfActive() != nil { break }
+            emit(dy: stepY, dx: stepX, phase: 2)     // kCGScrollPhaseChanged
+            usleep(14_000)
+        }
+        emit(dy: 0, dx: 0, phase: 4)                 // kCGScrollPhaseEnded
+    }
+
+    /// Discrete line-unit scroll wheel (for legacy views that ignore continuous pixel wheel events).
+    func postSilentLineWheel(
+        pid: pid_t,
+        windowId: CGWindowID,
+        windowOrigin: CGPoint,
+        at globalPoint: CGPoint,
+        linesY: Int32,
+        linesX: Int32 = 0
+    ) {
+        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+            WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin).postToPid(pid)
+        }
+        usleep(10_000)
+
+        let mag = max(abs(Int(linesY)), abs(Int(linesX)))
+        let ticks = max(1, min(10, (mag + 2) / 3))
+        let stepY: Int32 = linesY == 0 ? 0 : (linesY > 0 ? max(1, linesY / Int32(ticks)) : min(-1, linesY / Int32(ticks)))
+        let stepX: Int32 = linesX == 0 ? 0 : (linesX > 0 ? max(1, linesX / Int32(ticks)) : min(-1, linesX / Int32(ticks)))
+        for _ in 0..<ticks {
+            if SafetyControl.shared.abortErrorIfActive() != nil { break }
+            guard var ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) else { break }
+            ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+            ev = WindowEventStamper.stamp(ev, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin)
+            ev.postToPid(pid)
+            usleep(16_000)
+        }
+    }
+
+    /// Process-directed silent key press (e.g. PageDown 0x79 / PageUp 0x74 / Home 0x73 / End 0x77).
+    func postSilentKey(pid: pid_t, keyCode: CGKeyCode, count: Int = 1) {
+        let reps = max(1, min(20, count))
+        for i in 0..<reps {
+            if SafetyControl.shared.abortErrorIfActive() != nil { break }
+            if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) {
+                down.postToPid(pid)
+            }
+            usleep(22_000)
+            if let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+                up.postToPid(pid)
+            }
+            if i + 1 < reps { usleep(90_000) }
+        }
     }
 }
 
@@ -851,7 +1135,7 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "batch",
-        "description": "Execute multiple silent macOS actions in ONE MCP round-trip (`press`, `set`, `scroll`, `menu`, `wait`, `find`, `find_and_press`, `find_and_set`, `ocr_find`, `assert`, `shot`). Pass optional top-level `pid` and `window` so steps automatically inherit them without repeating `pid` on every step. Supports `$var` binding via `as: \"varName\"` and checks emergency stop before every step.",
+        "description": "Execute multiple silent macOS actions in ONE MCP round-trip (`press`, `set`, `scroll`, `drag`, `menu`, `wait`, `find`, `find_and_press`, `find_and_set`, `ocr_find`, `assert`, `shot`). Pass optional top-level `pid` and `window` so steps automatically inherit them without repeating `pid` on every step. Supports `$var` binding via `as: \"varName\"`, automatically adds render-breathing delay between consecutive scrolls, and checks emergency stop before every step.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -859,7 +1143,7 @@ let TOOLS: [[String: Any]] = [
                 "window": ["type": "number", "description": "Optional default window index (0-based, default 0) inherited by steps that omit `window`"],
                 "steps": [
                     "type": "array",
-                    "description": "Ordered array of step objects, each with an `op` field (`press`|`set`|`scroll`|`menu`|`wait`|`find`|`find_and_press`|`find_and_set`|`ocr_find`|`assert`|`shot`).",
+                    "description": "Ordered array of step objects, each with an `op` field (`press`|`set`|`scroll`|`drag`|`menu`|`wait`|`find`|`find_and_press`|`find_and_set`|`ocr_find`|`assert`|`shot`).",
                     "items": ["type": "object"],
                 ],
                 "stop_on_error": ["type": "boolean", "description": "Abort remaining steps on first error (default true)"],
@@ -886,16 +1170,23 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "press",
-        "description": "Invoke an Accessibility action on an @aN ref (always defaults to AXPress — never silently dispatches AXShowMenu) in-place on background windows without raising them or moving the mouse. Pass optional `expect` substring to guard against stale refs.",
+        "description": "Silently click a control by @aN ref or by background window coordinates `(pid, x, y)` without raising windows or moving the physical mouse. On @ref: auto-scrolls offscreen items into view (`AXScrollToVisible`), tries semantic AX (`AXPress` / `AXSelected` / `AXConfirm` / child / ancestor), and automatically falls back to silent window-targeted background click (`postToPid`) for custom Qt/WPS/Electron/WebView controls. Also supports double-click (`click_count:2`), right-click (`button:\"right\"`), and `action:\"click\"` to force coordinate click on @ref.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "ref": ["type": "string", "description": "Ref such as a12 or @a12"],
-                "action": ["type": "string", "description": "AXPress (default), AXConfirm, AXShowMenu, AXIncrement, AXDecrement, AXCancel, AXPick"],
-                "auto_fallback": ["type": "boolean", "description": "If true (default) and AXPress fails, try click-like semantic actions (AXConfirm/AXPick/AXOpen) or clickable child/ancestor (never AXShowMenu)"],
+                "ref": ["type": "string", "description": "Ref such as a12 or @a12 (optional when `pid`, `x`, `y` are given)"],
+                "pid": ["type": "number", "description": "Process id for direct coordinate click (when omitting `ref`)"],
+                "window": ["type": "number", "description": "Window index (0-based, default 0) for direct coordinate click"],
+                "x": ["type": "number", "description": "Target X coordinate (window-local by default, or screen Quartz when coord_space='screen')"],
+                "y": ["type": "number", "description": "Target Y coordinate (window-local by default, or screen Quartz when coord_space='screen')"],
+                "coord_space": ["type": "string", "description": "window (default: offset from window top-left) | screen (Quartz global)"],
+                "action": ["type": "string", "description": "AXPress (default), click (force silent background mouse click at @ref center), AXConfirm, AXShowMenu, AXIncrement, AXDecrement, AXCancel, AXPick"],
+                "button": ["type": "string", "description": "left (default) | right"],
+                "click_count": ["type": "number", "description": "1 (default single click) | 2 (double-click) | 3 (triple-click)"],
+                "auto_fallback": ["type": "boolean", "description": "If true (default) and AXPress fails, try semantic actions, AXSelected, clickable child/ancestor, and silent coordinate click fallback"],
+                "fallback_click": ["type": "boolean", "description": "Allow silent background postToPid click fallback when AX actions fail (default true)"],
                 "expect": ["type": "string", "description": "Optional case-insensitive substring expected in target element description; refuses click if mismatched (stale-ref guard)"],
             ],
-            "required": ["ref"],
         ],
     ],
     [
@@ -927,16 +1218,47 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "scroll",
-        "description": "Silently adjust a scroll area/scrollbar (@aN ref) via AXValue (vertical or horizontal), or pass `direction:\"visible\"` to invoke `AXScrollToVisible` on any element in virtualized/custom lists without sending mouse wheel events.",
+        "description": "Silent background mouse-wheel scrolling, page-turning, and AX scrollbar control — works on WPS Office canvases, PDFs, WebViews, Electron, and custom scroll views WITHOUT needing an AXScrollBar ref. For visual document page-turning in WPS/Preview/PDF, pass `pid` + `direction` ('down'|'up') + `pages` (e.g. 1.0) and optional `(x,y)` inside the document pane; or pass `mode:'page_key'` for strict PageDown/PageUp stepping. Still supports legacy `ref` + `to` (0..1) and `direction:'visible'` (`AXScrollToVisible`).",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "ref": ["type": "string", "description": "Ref of AXScrollArea, AXScrollBar, or any element (when direction='visible')"],
-                "to": ["type": "number", "description": "Target normalized scroll position between 0.0 and 1.0"],
-                "direction": ["type": "string", "description": "down | up | top | bottom | visible (AXScrollToVisible on target ref)"],
+                "ref": ["type": "string", "description": "Optional @aN ref of AXScrollArea, AXScrollBar, or any element (required only for `direction:'visible'` or when omitting `pid`)"],
+                "pid": ["type": "number", "description": "Process id from `apps` — lets you send silent wheel/page scrolls to any background window (e.g. WPS Office) without needing an AXScrollBar ref"],
+                "window": ["type": "number", "description": "Window index (0-based, default 0) when using `pid`"],
+                "direction": ["type": "string", "description": "down (default) | up | left | right | top | bottom | visible (AXScrollToVisible on `ref`)"],
+                "pages": ["type": "number", "description": "Page multiplier (e.g. 0.5 = half page, 1.0 = full page; default 0.85 for wheel, 1 for page_key)"],
+                "pixels": ["type": "number", "description": "Explicit pixel distance to scroll (overrides `pages`, e.g. 500)"],
+                "to": ["type": "number", "description": "Target normalized AXScrollBar position between 0.0 and 1.0 (uses AX scrollbar directly)"],
                 "axis": ["type": "string", "description": "vertical (default) | horizontal"],
+                "mode": ["type": "string", "description": "auto (default: smooth continuous pixel wheel with AX fallback) | wheel (pixel wheel) | wheel_line (discrete line wheel) | ax (AXScrollBar/AXScrollByPage only) | page_key (silent background PageDown/PageUp/Home/End keys for PDF/PPT/WPS strict paging)"],
+                "x": ["type": "number", "description": "Optional hover X coordinate inside the target scrollable pane (window-local by default)"],
+                "y": ["type": "number", "description": "Optional hover Y coordinate inside the target scrollable pane (window-local by default)"],
+                "coord_space": ["type": "string", "description": "window (default) | screen"],
             ],
-            "required": ["ref"],
+        ],
+    ],
+    [
+        "name": "drag",
+        "description": "Silent background left-button press-and-drag without moving the physical mouse cursor or stealing window focus. Ideal for dragging scrollbar thumbs, sliders, splitters, panning document/design canvases (WPS/Preview/Figma), drag-selecting text, or drag-and-drop. Supports 3 modes: (1) `from_ref` + `to_ref`, (2) `from_ref` + `dx`/`dy`, or (3) `pid` + `from_x`/`from_y`/`to_x`/`to_y` (window-local by default).",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "pid": ["type": "number", "description": "Process id from `apps` (required when using coordinate mode without `from_ref`)"],
+                "window": ["type": "number", "description": "Window index (0-based, default 0)"],
+                "from_ref": ["type": "string", "description": "Optional start element @aN ref"],
+                "to_ref": ["type": "string", "description": "Optional end element @aN ref"],
+                "dx": ["type": "number", "description": "Optional horizontal drag delta in pixels from start point (e.g. dragging a slider or horizontal scrollbar)"],
+                "dy": ["type": "number", "description": "Optional vertical drag delta in pixels from start point (positive = downward, e.g. dragging a scrollbar thumb)"],
+                "from_x": ["type": "number", "description": "Start X coordinate (window-local by default, or screen Quartz when coord_space='screen')"],
+                "from_y": ["type": "number", "description": "Start Y coordinate (window-local by default, or screen Quartz when coord_space='screen')"],
+                "to_x": ["type": "number", "description": "End X coordinate (window-local by default, or screen Quartz when coord_space='screen')"],
+                "to_y": ["type": "number", "description": "End Y coordinate (window-local by default, or screen Quartz when coord_space='screen')"],
+                "coord_space": ["type": "string", "description": "window (default: offset from window top-left) | screen (Quartz global)"],
+                "button": ["type": "string", "description": "left (default) | right"],
+                "hold_ms": ["type": "number", "description": "Pause after mouseDown before dragging in ms (default 40; use 150+ for long-press drag)"],
+                "duration_ms": ["type": "number", "description": "Total drag travel duration in ms (default 260, range 60-4000)"],
+                "steps": ["type": "number", "description": "Number of smooth interpolation steps (default 18, range 6-60)"],
+            ],
         ],
     ],
     [
@@ -1369,10 +1691,18 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
         switch op {
         case "press":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
+            let pid = stepPid(step)
+            let win = stepWin(step)
             let act = (step["action"] as? String) ?? ""
             let fb = (step["auto_fallback"] as? Bool) ?? true
+            let fbClick = (step["fallback_click"] as? Bool) ?? true
             let exp = (step["expect"] as? String) ?? ""
-            res = toolPress(ref, action: act, autoFallback: fb, expect: exp)
+            let x = (step["x"] as? NSNumber)?.doubleValue
+            let y = (step["y"] as? NSNumber)?.doubleValue
+            let cs = (step["coord_space"] as? String) ?? "window"
+            let btn = (step["button"] as? String) ?? "left"
+            let clicks = (step["click_count"] as? NSNumber)?.intValue ?? 1
+            res = toolPress(ref, action: act, autoFallback: fb, expect: exp, pid: pid, window: win, x: x, y: y, coordSpace: cs, button: btn, clickCount: clicks, fallbackClick: fbClick)
         case "set":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let txt = (step["text"] as? String) ?? ""
@@ -1382,10 +1712,35 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
             res = toolSet(ref, text: txt, autoFallback: fb, expect: exp, strictVerify: strict)
         case "scroll":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
+            let pid = stepPid(step)
+            let win = stepWin(step)
             let to = (step["to"] as? NSNumber)?.doubleValue
             let dir = (step["direction"] as? String) ?? ""
             let axis = (step["axis"] as? String) ?? "vertical"
-            res = toolScroll(ref, to: to, direction: dir, axis: axis)
+            let mode = (step["mode"] as? String) ?? "auto"
+            let pages = (step["pages"] as? NSNumber)?.doubleValue
+            let pixels = (step["pixels"] as? NSNumber)?.intValue
+            let x = (step["x"] as? NSNumber)?.doubleValue
+            let y = (step["y"] as? NSNumber)?.doubleValue
+            let cs = (step["coord_space"] as? String) ?? "window"
+            res = toolScroll(ref, to: to, direction: dir, axis: axis, pid: pid, window: win, mode: mode, pages: pages, pixels: pixels, x: x, y: y, coordSpace: cs)
+        case "drag":
+            let pid = stepPid(step)
+            let win = stepWin(step)
+            let fromRef = resolveVarRef((step["from_ref"] as? String) ?? "")
+            let toRef = resolveVarRef((step["to_ref"] as? String) ?? "")
+            let fromX = (step["from_x"] as? NSNumber)?.doubleValue
+            let fromY = (step["from_y"] as? NSNumber)?.doubleValue
+            let toX = (step["to_x"] as? NSNumber)?.doubleValue
+            let toY = (step["to_y"] as? NSNumber)?.doubleValue
+            let dx = (step["dx"] as? NSNumber)?.doubleValue
+            let dy = (step["dy"] as? NSNumber)?.doubleValue
+            let cs = (step["coord_space"] as? String) ?? "window"
+            let btn = (step["button"] as? String) ?? "left"
+            let holdMs = (step["hold_ms"] as? NSNumber)?.intValue ?? 40
+            let durMs = (step["duration_ms"] as? NSNumber)?.intValue ?? 260
+            let nSteps = (step["steps"] as? NSNumber)?.intValue ?? 18
+            res = toolDrag(pid: pid, window: win, fromRef: fromRef, toRef: toRef, fromX: fromX, fromY: fromY, toX: toX, toY: toY, dx: dx, dy: dy, coordSpace: cs, button: btn, holdMs: holdMs, durationMs: durMs, steps: nSteps)
         case "menu":
             let pid = stepPid(step)
             let path = (step["click_path"] as? String) ?? ""
@@ -1510,11 +1865,17 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
         lines.append("[\(i + 1)/\(steps.count)] \(op): \(oneLine(res))")
 
         if failed && stopOnError { break }
-        if i + 1 < steps.count && delay > 0 && op != "wait" {
-            if let abortErr = interruptibleSleep(ms: delay) {
-                lines.append("[\(i + 1)/\(steps.count)] ABORTED: \(abortErr)")
-                failCount += 1
-                break
+        if i + 1 < steps.count && op != "wait" {
+            let nextOp = ((steps[i + 1]["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // Give Qt/Electron/WPS canvases breathing room to paint between consecutive scrolls or before shot
+            let extraRenderMs = (op == "scroll" && (nextOp == "scroll" || nextOp == "shot" || nextOp == "ocr_find")) ? 140 : 0
+            let effectiveDelay = max(delay, extraRenderMs)
+            if effectiveDelay > 0 {
+                if let abortErr = interruptibleSleep(ms: effectiveDelay) {
+                    lines.append("[\(i + 1)/\(steps.count)] ABORTED: \(abortErr)")
+                    failCount += 1
+                    break
+                }
             }
         }
     }
@@ -1532,15 +1893,70 @@ func resolve(_ ref: String) -> AXUIElement? {
     return refEls[r]
 }
 
-func toolPress(_ ref: String, action: String, autoFallback: Bool = true, expect: String = "") -> String {
+func resolveWindowFrameForWid(_ pid: pid_t, wid: CGWindowID, fallbackWindowIdx: Int = 0) -> (wid: CGWindowID, frame: CGRect?) {
+    if wid > 0 {
+        let cgWins = cgWindowsForPid(pid)
+        if let hit = cgWins.first(where: { ($0[kCGWindowNumber as String] as? Int ?? 0) == Int(wid) }) {
+            let b = cgWindowBounds(hit)
+            if b.width > 20 && b.height > 20 { return (wid, b) }
+        }
+    }
+    return resolveWindowIdAndFrame(pid, windowIdx: fallbackWindowIdx)
+}
+
+func mapCoordToGlobal(x: Double, y: Double, coordSpace: String, winFrame: CGRect?) -> CGPoint {
+    let cs = coordSpace.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if cs == "screen" || cs == "global" {
+        return CGPoint(x: x, y: y)
+    }
+    if let wf = winFrame {
+        return CGPoint(x: wf.origin.x + CGFloat(x), y: wf.origin.y + CGFloat(y))
+    }
+    return CGPoint(x: x, y: y)
+}
+
+func toolPress(
+    _ ref: String,
+    action: String,
+    autoFallback: Bool = true,
+    expect: String = "",
+    pid: pid_t = 0,
+    window: Int = 0,
+    x: Double? = nil,
+    y: Double? = nil,
+    coordSpace: String = "window",
+    button: String = "left",
+    clickCount: Int = 1,
+    fallbackClick: Bool = true
+) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
-    if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
-    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
-    // Safety guard: never allow kAXRaiseAction
     let reqAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
     if reqAction == "AXRaise" {
         return "ERROR: AXRaise is blocked by silent-mode policy (never raise windows)"
     }
+    let cgBtn: CGMouseButton = button.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("r") ? .right : .left
+    let clicks = max(1, min(3, clickCount))
+
+    // Path A: Direct background coordinate click (no @ref required — ideal for WPS canvas / OCR boxes / custom widgets)
+    let trimmedRef = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let cx = x, let cy = y, trimmedRef.isEmpty {
+        guard pid > 0 else { return "ERROR: pid is required for coordinate press (pass `pid` + `x` + `y`, or pass `ref`)" }
+        if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
+        let winInfo = resolveWindowIdAndFrame(pid, windowIdx: window)
+        guard winInfo.wid > 0, let wf = winInfo.frame else {
+            return "ERROR: could not resolve target window for pid \(pid) window \(window)"
+        }
+        let globalPt = mapCoordToGlobal(x: cx, y: cy, coordSpace: coordSpace, winFrame: wf)
+        let clickBox = CGRect(x: globalPt.x - 10, y: globalPt.y - 10, width: 20, height: 20)
+        let btnLabel = (cgBtn == .right) ? "右键" : (clicks >= 2 ? "\(clicks)连击" : "静默点击")
+        CursorBridge.shared.emit(kind: "press", rect: clickBox, point: globalPt, label: "\(btnLabel) @\(Int(globalPt.x)),\(Int(globalPt.y))", app: appName(pid), pid: pid, wid: winInfo.wid, winRect: wf)
+        QuietBackgroundDispatcher.shared.postSilentClick(pid: pid, windowId: winInfo.wid, windowOrigin: wf.origin, globalPoint: globalPt, button: cgBtn, clickCount: clicks)
+        return "ok: silent background \(cgBtn == .right ? "right-" : "")click(\(clicks)x) at (\(Int(globalPt.x)),\(Int(globalPt.y))) on \(appName(pid)) wid=\(winInfo.wid)"
+    }
+
+    if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
+    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first (or pass `pid`, `x`, `y`)" }
+
     let cleanRef = ref.replacingOccurrences(of: "@", with: "")
     let liveDesc = describe(el).text
     let shortDesc = liveDesc.isEmpty ? (refDescs[cleanRef] ?? cleanRef) : liveDesc
@@ -1554,14 +1970,49 @@ func toolPress(_ ref: String, action: String, autoFallback: Bool = true, expect:
         }
     }
 
-    let available = axActions(el).filter { $0 != "AXRaise" }
-    // Always default to AXPress — NEVER silently substitute AXShowMenu / available.first when action is omitted!
-    let primaryAct = reqAction.isEmpty ? (kAXPressAction as String) : reqAction
-    let frame = axFrame(el)
-    let ownerPid = refPids[cleanRef] ?? 0
-    let ownerWid = refWids[cleanRef] ?? 0
+    let ownerPid = refPids[cleanRef] ?? pid
+    let storedWid = refWids[cleanRef] ?? 0
+    let winInfo: (wid: CGWindowID, frame: CGRect?) = ownerPid > 0 ? resolveWindowFrameForWid(ownerPid, wid: storedWid, fallbackWindowIdx: window) : (wid: storedWid, frame: nil)
+    let ownerWid = winInfo.wid > 0 ? winInfo.wid : storedWid
+    let winFrame = winInfo.frame
     let ownerApp = ownerPid > 0 ? appName(ownerPid) : ""
-    CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(primaryAct) · \(shortDesc)", app: ownerApp, pid: ownerPid, wid: ownerWid)
+
+    // Auto-reveal offscreen elements before clicking (prevents silent no-ops on virtualized/scrolled lists)
+    var available = axActions(el).filter { $0 != "AXRaise" }
+    var geom = axElementGeometry(el)
+    if isElementOffscreen(geom, winFrame: winFrame), available.contains("AXScrollToVisible") {
+        _ = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
+        usleep(45_000)
+        geom = axElementGeometry(el)
+        available = axActions(el).filter { $0 != "AXRaise" }
+    }
+    let frame = (!geom.collapsed ? geom.frame : nil) ?? axFrame(el)
+
+    // Helper: safe window-targeted background click at @ref center (never enters top 28pt system titlebar unless explicit)
+    func tryBackgroundCoordClick(explicit: Bool) -> String? {
+        guard ownerPid > 0, ownerWid > 0, let wf = winFrame, let f = frame, f.width > 1, f.height > 1 else { return nil }
+        let center = CGPoint(x: f.midX, y: f.midY)
+        // Guard against auto-clicking inside system window titlebar drag strip (top 28pt)
+        if !explicit && (center.y - wf.origin.y) < 28 && (center.y - wf.origin.y) >= 0 {
+            return nil
+        }
+        QuietBackgroundDispatcher.shared.postSilentClick(pid: ownerPid, windowId: ownerWid, windowOrigin: wf.origin, globalPoint: center, button: cgBtn, clickCount: clicks)
+        return "ok: silent background \(cgBtn == .right ? "right-" : "")click(\(clicks)x) on \(ref) @(\(Int(center.x)),\(Int(center.y))) -> \(shortDesc)"
+    }
+
+    // Explicit coordinate click on @ref (`action:"click"`, double/triple-click, or right-click)
+    if reqAction.lowercased() == "click" || clicks >= 2 || cgBtn == .right {
+        let lbl = cgBtn == .right ? "右键 · \(shortDesc)" : (clicks >= 2 ? "\(clicks)连击 · \(shortDesc)" : "点击 · \(shortDesc)")
+        CursorBridge.shared.emit(kind: "press", rect: frame, label: lbl, app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
+        if let msg = tryBackgroundCoordClick(explicit: true) {
+            return msg
+        }
+        return "ERROR: could not perform background click on \(ref) (missing live bounds or window)"
+    }
+
+    // Always default to AXPress — NEVER silently substitute AXShowMenu when action is omitted!
+    let primaryAct = reqAction.isEmpty ? (kAXPressAction as String) : reqAction
+    CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(primaryAct) · \(shortDesc)", app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
 
     let e = AXUIElementPerformAction(el, primaryAct as CFString)
     if e == .success {
@@ -1571,7 +2022,15 @@ func toolPress(_ ref: String, action: String, autoFallback: Bool = true, expect:
         return "ERROR: \(primaryAct) failed (\(e.rawValue)); available actions: \(available.joined(separator: ", "))"
     }
 
-    // Fallback 1: Click-like semantic actions ONLY (never AXShowMenu or AXIncrement)
+    // Fallback 1: List/Table/Tab/Radio items often respond to AXSelected instead of AXPress
+    let elRole = axString(el, kAXRoleAttribute as String) ?? ""
+    if ["AXRow", "AXCell", "AXTab", "AXRadioButton"].contains(elRole) {
+        if AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+            return "ok: AXSelected=true (fallback) on \(ref) -> \(shortDesc)"
+        }
+    }
+
+    // Fallback 2: Click-like semantic actions ONLY (never AXShowMenu or AXIncrement)
     for alt in ["AXConfirm", "AXPick", "AXOpen"] {
         if alt != primaryAct && available.contains(alt) {
             if AXUIElementPerformAction(el, alt as CFString) == .success {
@@ -1580,7 +2039,7 @@ func toolPress(_ ref: String, action: String, autoFallback: Bool = true, expect:
         }
     }
 
-    // Fallback 2: Clickable direct child (common when wrapper group holds an AXButton/AXLink)
+    // Fallback 3: Clickable direct child (common when wrapper group holds an AXButton/AXLink)
     for child in axChildren(el) {
         let cActs = axActions(child).filter { $0 != "AXRaise" }
         for cand in ["AXPress", "AXConfirm", "AXPick"] where cActs.contains(cand) {
@@ -1590,7 +2049,7 @@ func toolPress(_ ref: String, action: String, autoFallback: Bool = true, expect:
         }
     }
 
-    // Fallback 3: Clickable ancestor up to 3 hops (common when StaticText/Image is inside custom button)
+    // Fallback 4: Clickable ancestor up to 3 hops (common when StaticText/Image is inside custom button)
     var cur = el
     for hop in 1...3 {
         guard let parent = axParent(cur) else { break }
@@ -1603,6 +2062,11 @@ func toolPress(_ ref: String, action: String, autoFallback: Bool = true, expect:
             }
         }
         cur = parent
+    }
+
+    // Fallback 5: Silent process-directed background click (handles Qt/WPS/Electron/WebArea widgets lacking AXPress)
+    if fallbackClick, let msg = tryBackgroundCoordClick(explicit: false) {
+        return msg + " (postToPid fallback)"
     }
 
     return "ERROR: \(primaryAct) failed (\(e.rawValue)) and silent fallbacks found no clickable delegate; available actions: \(available.joined(separator: ", "))"
@@ -1789,62 +2253,345 @@ func findScrollBar(_ el: AXUIElement, horizontal: Bool) -> AXUIElement? {
     return nil
 }
 
-func toolScroll(_ ref: String, to: Double?, direction: String, axis: String = "vertical") -> String {
+func toolScroll(
+    _ ref: String,
+    to: Double?,
+    direction: String,
+    axis: String = "vertical",
+    pid: pid_t = 0,
+    window: Int = 0,
+    mode: String = "auto",
+    pages: Double? = nil,
+    pixels: Int? = nil,
+    x: Double? = nil,
+    y: Double? = nil,
+    coordSpace: String = "window"
+) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
-    if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
-    guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
+    let trimmedRef = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+    let el = trimmedRef.isEmpty ? nil : resolve(trimmedRef)
+    if !trimmedRef.isEmpty && el == nil {
+        return "ERROR: unknown ref \(ref) - call `tree` or `find` first (or omit `ref` and pass `pid`)"
+    }
 
-    let cleanRef = ref.replacingOccurrences(of: "@", with: "")
-    let ownerPid = refPids[cleanRef] ?? 0
-    let ownerWid = refWids[cleanRef] ?? 0
-    let ownerApp = ownerPid > 0 ? appName(ownerPid) : ""
-    let dirLower = direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let cleanRef = trimmedRef.replacingOccurrences(of: "@", with: "")
+    let ownerPid = (!cleanRef.isEmpty ? (refPids[cleanRef] ?? 0) : 0) > 0 ? (refPids[cleanRef] ?? 0) : pid
+    guard ownerPid > 0 else {
+        return "ERROR: pass `pid` (e.g. for WPS/PDF/canvas wheel scrolling) or a valid `ref`"
+    }
+    if !trimmedRef.isEmpty {
+        if let err = SafetyControl.shared.sensitiveBlockError(ref: trimmedRef) { return err }
+    } else {
+        if let err = SafetyControl.shared.sensitiveBlockError(pid: ownerPid) { return err }
+    }
 
-    // Support AXScrollToVisible directly on any target element (works on SwiftUI / Electron virtual lists!)
+    let storedWid = !cleanRef.isEmpty ? (refWids[cleanRef] ?? 0) : 0
+    let winInfo = resolveWindowFrameForWid(ownerPid, wid: storedWid, fallbackWindowIdx: window)
+    let ownerWid = winInfo.wid > 0 ? winInfo.wid : storedWid
+    let winFrame = winInfo.frame
+    let ownerApp = appName(ownerPid)
+
+    var dirLower = direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let modeLower = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let horizontal = axis.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("h") || dirLower == "left" || dirLower == "right"
+    if dirLower.isEmpty && to == nil {
+        dirLower = horizontal ? "right" : "down"
+    }
+
+    // 1. AXScrollToVisible directly on any target element
     if dirLower == "visible" {
-        CursorBridge.shared.emit(kind: "scroll", rect: axFrame(el), label: "滚动至可见 · \(ref)", app: ownerApp, pid: ownerPid, wid: ownerWid)
-        let rc = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
+        guard let targetEl = el else { return "ERROR: `ref` is required when direction='visible'" }
+        CursorBridge.shared.emit(kind: "scroll", rect: axFrame(targetEl), wheelDir: "down", label: "滚动至可见 · \(ref)", app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
+        let rc = AXUIElementPerformAction(targetEl, "AXScrollToVisible" as CFString)
         if rc == .success {
             return "ok: scrolled \(ref) into view via AXScrollToVisible"
         }
         return "ERROR: AXScrollToVisible failed (\(rc.rawValue)) on \(ref)"
     }
 
-    let horizontal = axis.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("h")
-    guard let bar = findScrollBar(el, horizontal: horizontal) else {
-        // Fallback: if element supports AXScrollToVisible, notify clearly
-        if axActions(el).contains("AXScrollToVisible") {
-            let rc = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
+    // Helper: legacy AXScrollBar / AXScrollByPage adjustment
+    func tryAXScroll(targetEl: AXUIElement) -> String? {
+        if let bar = findScrollBar(targetEl, horizontal: horizontal) {
+            let cur = (axCopy(bar, kAXValueAttribute as String) as? NSNumber)?.doubleValue ?? 0.0
+            let next: Double
+            if let target = to {
+                next = max(0.0, min(1.0, target))
+            } else {
+                let step = max(0.05, min(0.95, (pages ?? 0.25) * 0.25))
+                switch dirLower {
+                case "top", "left": next = (dirLower == "top") ? 0.0 : max(0.0, cur - step)
+                case "bottom", "right": next = (dirLower == "bottom") ? 1.0 : min(1.0, cur + step)
+                case "up": next = max(0.0, cur - step)
+                default: next = min(1.0, cur + step)
+                }
+            }
+            let frame = axFrame(targetEl) ?? axFrame(bar)
+            CursorBridge.shared.emit(kind: "scroll", rect: frame, wheelDir: dirLower, label: "滚动 \(Int(cur * 100))%→\(Int(next * 100))%", app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
+            let rc = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
             if rc == .success {
-                return "ok: no scrollbar found; scrolled \(ref) via AXScrollToVisible fallback"
+                return String(format: "ok: scrolled %@ silently %.2f -> %.2f (AXScrollBar)", trimmedRef.isEmpty ? ownerApp : ref, cur, next)
+            }
+            let fallbackAct = (next >= cur) ? "AXIncrement" : "AXDecrement"
+            if AXUIElementPerformAction(bar, fallbackAct as CFString) == .success {
+                return "ok: scrolled \(trimmedRef.isEmpty ? ownerApp : ref) via \(fallbackAct) fallback"
             }
         }
-        return "ERROR: no \(horizontal ? "horizontal" : "vertical") AXScrollBar found on or inside \(ref)"
+        // Try page-scroll actions on AXScrollArea itself
+        let pageAct: String? = {
+            switch dirLower {
+            case "down": return "AXScrollDownByPage"
+            case "up": return "AXScrollUpByPage"
+            case "left": return "AXScrollLeftByPage"
+            case "right": return "AXScrollRightByPage"
+            default: return nil
+            }
+        }()
+        if let pa = pageAct, axActions(targetEl).contains(pa) {
+            CursorBridge.shared.emit(kind: "scroll", rect: axFrame(targetEl), wheelDir: dirLower, label: "翻页 · \(dirLower)", app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
+            if AXUIElementPerformAction(targetEl, pa as CFString) == .success {
+                return "ok: scrolled \(trimmedRef.isEmpty ? ownerApp : ref) via \(pa)"
+            }
+        }
+        return nil
     }
-    let cur = (axCopy(bar, kAXValueAttribute as String) as? NSNumber)?.doubleValue ?? 0.0
-    let next: Double
-    if let target = to {
-        next = max(0.0, min(1.0, target))
+
+    // 2. Explicit normalized position `to` (0..1) or `mode == "ax"` -> AX scrollbar path
+    if to != nil || modeLower == "ax" {
+        if let targetEl = el, let msg = tryAXScroll(targetEl: targetEl) {
+            return msg
+        }
+        if modeLower == "ax" || to != nil {
+            return "ERROR: no writable \(horizontal ? "horizontal" : "vertical") AXScrollBar found (omit `to` or use `mode:'wheel'` for WPS/PDF/custom canvases)"
+        }
+    }
+
+    // Resolve hover point inside target window/pane
+    let hoverPt: CGPoint
+    if let cx = x, let cy = y {
+        hoverPt = mapCoordToGlobal(x: cx, y: cy, coordSpace: coordSpace, winFrame: winFrame)
+    } else if let targetEl = el, let ef = axFrame(targetEl), ef.width > 40, ef.height > 40 {
+        hoverPt = CGPoint(x: ef.midX, y: ef.midY)
+    } else if let wf = winFrame {
+        // Safe document body center (below typical titlebar / ribbon)
+        hoverPt = CGPoint(x: wf.origin.x + wf.width * 0.5, y: wf.origin.y + max(72.0, wf.height * 0.54))
     } else {
+        return "ERROR: could not resolve window bounds for pid \(ownerPid)"
+    }
+
+    // 3. Explicit `mode == "page_key"` -> silent background PageDown/PageUp/Home/End keys (strict WPS PDF/PPT paging)
+    if modeLower == "page_key" {
+        let keyCode: CGKeyCode
+        let keyLabel: String
         switch dirLower {
-        case "top", "left": next = 0.0
-        case "bottom", "right": next = 1.0
-        case "up": next = max(0.0, cur - 0.25)
-        default: next = min(1.0, cur + 0.25)
+        case "up": keyCode = 0x74; keyLabel = "PageUp"
+        case "top": keyCode = 0x73; keyLabel = "Home"
+        case "bottom": keyCode = 0x77; keyLabel = "End"
+        default: keyCode = 0x79; keyLabel = "PageDown"
+        }
+        let reps = (dirLower == "top" || dirLower == "bottom") ? 1 : max(1, Int(round(pages ?? 1.0)))
+        CursorBridge.shared.emit(kind: "scroll", rect: nil, point: hoverPt, wheelDir: dirLower, label: "翻页 \(keyLabel) ×\(reps)", app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
+        QuietBackgroundDispatcher.shared.postSilentKey(pid: ownerPid, keyCode: keyCode, count: reps)
+        return "ok: silently sent \(keyLabel) x\(reps) to \(ownerApp) (pid=\(ownerPid))"
+    }
+
+    // 4. For top/bottom in auto mode, prefer instant AXScrollBar jump if a writable scrollbar exists on `ref`
+    if modeLower == "auto", (dirLower == "top" || dirLower == "bottom"), let targetEl = el, let msg = tryAXScroll(targetEl: targetEl) {
+        return msg
+    }
+
+    guard ownerWid > 0, let wf = winFrame else {
+        if let targetEl = el, let msg = tryAXScroll(targetEl: targetEl) { return msg }
+        return "ERROR: could not resolve window id/frame for silent wheel scroll on pid \(ownerPid)"
+    }
+
+    // Compute pixel distance from `pixels` or `pages * visibleContentHeight`
+    let contentH = max(240.0, Double(wf.height) - 96.0)
+    let contentW = max(240.0, Double(wf.width) - 48.0)
+    let rawPx: Int
+    if let p = pixels {
+        rawPx = max(20, min(6000, abs(p)))
+    } else if dirLower == "top" || dirLower == "bottom" {
+        rawPx = 3600
+    } else {
+        let pageMul = max(0.1, min(10.0, pages ?? 0.85))
+        rawPx = max(40, min(5000, Int(round(pageMul * (horizontal ? contentW : contentH) * 0.82))))
+    }
+
+    var deltaY: Int32 = 0
+    var deltaX: Int32 = 0
+    switch dirLower {
+    case "up", "top": deltaY = Int32(rawPx)
+    case "left": deltaX = Int32(rawPx)
+    case "right": deltaX = -Int32(rawPx)
+    default: deltaY = -Int32(rawPx) // "down", "bottom"
+    }
+
+    let dirCn: String = {
+        switch dirLower {
+        case "up", "top": return "向上"
+        case "left": return "向左"
+        case "right": return "向右"
+        default: return "向下"
+        }
+    }()
+    CursorBridge.shared.emit(kind: "scroll", rect: nil, point: hoverPt, wheelDir: dirLower, label: "滚轮\(dirCn) \(rawPx)px", app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
+
+    if modeLower == "wheel_line" {
+        let lines = max(1, min(30, rawPx / 45))
+        let ly: Int32 = deltaY == 0 ? 0 : (deltaY > 0 ? Int32(lines) : -Int32(lines))
+        let lx: Int32 = deltaX == 0 ? 0 : (deltaX > 0 ? Int32(lines) : -Int32(lines))
+        QuietBackgroundDispatcher.shared.postSilentLineWheel(pid: ownerPid, windowId: ownerWid, windowOrigin: wf.origin, at: hoverPt, linesY: ly, linesX: lx)
+        return "ok: silent line-wheel scrolled \(dirLower) ~\(lines) lines at (\(Int(hoverPt.x)),\(Int(hoverPt.y))) on \(ownerApp) wid=\(ownerWid)"
+    }
+
+    // Capture observable AXScrollBar baseline if `ref` has one (used ONLY in auto mode to detect no-op)
+    let obsBar = (modeLower == "auto") ? el.flatMap { findScrollBar($0, horizontal: horizontal) } : nil
+    let obsBefore = obsBar.flatMap { (axCopy($0, kAXValueAttribute as String) as? NSNumber)?.doubleValue }
+
+    // Primary: single-channel continuous pixel wheel (works natively on WPS Qt, AppKit, Electron, PDF, WebView)
+    QuietBackgroundDispatcher.shared.postSilentPixelWheel(pid: ownerPid, windowId: ownerWid, windowOrigin: wf.origin, at: hoverPt, deltaY: deltaY, deltaX: deltaX)
+
+    // Auto fallback ONLY if an observable AXScrollBar was present and stayed completely frozen after 45ms
+    if modeLower == "auto", let bar = obsBar, let before = obsBefore, let targetEl = el {
+        usleep(45_000)
+        if let after = (axCopy(bar, kAXValueAttribute as String) as? NSNumber)?.doubleValue,
+           abs(after - before) < 0.0005 {
+            let atBoundary = (deltaY < 0 && before >= 0.995) || (deltaY > 0 && before <= 0.005)
+            if !atBoundary, let axMsg = tryAXScroll(targetEl: targetEl) {
+                return axMsg + " (wheel-to-AX fallback)"
+            }
         }
     }
-    let frame = axFrame(el) ?? axFrame(bar)
-    CursorBridge.shared.emit(kind: "scroll", rect: frame, label: "滚动 \(Int(cur * 100))%→\(Int(next * 100))%", app: ownerApp, pid: ownerPid, wid: ownerWid)
-    let rc = AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: next))
-    if rc != .success {
-        // Fallback: try AXIncrement / AXDecrement action on scrollbar if AXValue is read-only
-        let fallbackAct = (next >= cur) ? "AXIncrement" : "AXDecrement"
-        if AXUIElementPerformAction(bar, fallbackAct as CFString) == .success {
-            return "ok: scrolled \(ref) via \(fallbackAct) fallback"
-        }
-        return "ERROR: setting scrollbar AXValue failed (\(rc.rawValue))"
+
+    return "ok: silent wheel scrolled \(dirLower) \(rawPx)px at (\(Int(hoverPt.x)),\(Int(hoverPt.y))) on \(ownerApp) wid=\(ownerWid)"
+}
+
+func toolDrag(
+    pid: pid_t = 0,
+    window: Int = 0,
+    fromRef: String = "",
+    toRef: String = "",
+    fromX: Double? = nil,
+    fromY: Double? = nil,
+    toX: Double? = nil,
+    toY: Double? = nil,
+    dx: Double? = nil,
+    dy: Double? = nil,
+    coordSpace: String = "window",
+    button: String = "left",
+    holdMs: Int = 40,
+    durationMs: Int = 260,
+    steps: Int = 18
+) -> String {
+    if let err = SafetyControl.shared.abortErrorIfActive() { return err }
+
+    let fRefTrim = fromRef.trimmingCharacters(in: .whitespacesAndNewlines)
+    let tRefTrim = toRef.trimmingCharacters(in: .whitespacesAndNewlines)
+    let fEl = fRefTrim.isEmpty ? nil : resolve(fRefTrim)
+    if !fRefTrim.isEmpty && fEl == nil { return "ERROR: unknown from_ref \(fromRef)" }
+    let tEl = tRefTrim.isEmpty ? nil : resolve(tRefTrim)
+    if !tRefTrim.isEmpty && tEl == nil { return "ERROR: unknown to_ref \(toRef)" }
+
+    let cleanF = fRefTrim.replacingOccurrences(of: "@", with: "")
+    let ownerPid = (!cleanF.isEmpty ? (refPids[cleanF] ?? 0) : 0) > 0 ? (refPids[cleanF] ?? 0) : pid
+    guard ownerPid > 0 else {
+        return "ERROR: pass `pid` (with from_x/from_y/to_x/to_y) or a valid `from_ref`"
     }
-    return String(format: "ok: scrolled %@ silently %.2f -> %.2f", ref, cur, next)
+    if !fRefTrim.isEmpty {
+        if let err = SafetyControl.shared.sensitiveBlockError(ref: fRefTrim) { return err }
+    } else {
+        if let err = SafetyControl.shared.sensitiveBlockError(pid: ownerPid) { return err }
+    }
+
+    let storedWid = !cleanF.isEmpty ? (refWids[cleanF] ?? 0) : 0
+    let winInfo = resolveWindowFrameForWid(ownerPid, wid: storedWid, fallbackWindowIdx: window)
+    guard winInfo.wid > 0, let wf = winInfo.frame else {
+        return "ERROR: could not resolve target window for drag on pid \(ownerPid)"
+    }
+    let ownerWid = winInfo.wid
+    let ownerApp = appName(ownerPid)
+
+    // Resolve start point
+    let startPt: CGPoint
+    if let el = fEl, let r = axFrame(el) {
+        startPt = CGPoint(x: r.midX, y: r.midY)
+    } else if let sx = fromX, let sy = fromY {
+        startPt = mapCoordToGlobal(x: sx, y: sy, coordSpace: coordSpace, winFrame: wf)
+    } else {
+        return "ERROR: provide `from_ref` or (`from_x`, `from_y`)"
+    }
+
+    // Resolve end point
+    let endPt: CGPoint
+    if let el = tEl, let r = axFrame(el) {
+        endPt = CGPoint(x: r.midX, y: r.midY)
+    } else if let ex = toX, let ey = toY {
+        endPt = mapCoordToGlobal(x: ex, y: ey, coordSpace: coordSpace, winFrame: wf)
+    } else if dx != nil || dy != nil {
+        endPt = CGPoint(x: startPt.x + CGFloat(dx ?? 0), y: startPt.y + CGFloat(dy ?? 0))
+    } else {
+        return "ERROR: provide `to_ref`, (`to_x`, `to_y`), or (`dx`, `dy`)"
+    }
+
+    let dist = hypot(endPt.x - startPt.x, endPt.y - startPt.y)
+    if dist < 3.0 {
+        return "ERROR: drag distance is < 3pt (\(String(format: "%.1f", dist))pt) — use `press` for clicks instead of zero-distance drag"
+    }
+
+    let cgBtn: CGMouseButton = button.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("r") ? .right : .left
+    let clampedDur = max(60, min(4000, durationMs))
+    CursorBridge.shared.emit(
+        kind: "drag",
+        rect: nil,
+        point: endPt,
+        fromPoint: startPt,
+        duration: Double(clampedDur) / 1000.0,
+        label: "静默拖拽 \(Int(dist))px",
+        app: ownerApp,
+        pid: ownerPid,
+        wid: ownerWid,
+        winRect: wf
+    )
+
+    // Dual-insurance check if dragging an AXValueIndicator (scrollbar thumb)
+    var thumbParentBar: AXUIElement?
+    var thumbBarBefore: Double?
+    if let el = fEl, (axString(el, kAXRoleAttribute as String) ?? "") == "AXValueIndicator",
+       let parent = axParent(el), (axString(parent, kAXRoleAttribute as String) ?? "") == (kAXScrollBarRole as String) {
+        thumbParentBar = parent
+        thumbBarBefore = (axCopy(parent, kAXValueAttribute as String) as? NSNumber)?.doubleValue
+    }
+
+    if let abortErr = QuietBackgroundDispatcher.shared.postSilentDrag(
+        pid: ownerPid,
+        windowId: ownerWid,
+        windowOrigin: wf.origin,
+        from: startPt,
+        to: endPt,
+        button: cgBtn,
+        holdMs: holdMs,
+        durationMs: clampedDur,
+        steps: steps
+    ) {
+        return abortErr
+    }
+
+    // If dragging a scrollbar thumb didn't update AXScrollBar.AXValue (e.g. background Qt/AppKit), sync AXValue cleanly
+    if let bar = thumbParentBar, let before = thumbBarBefore, let barFrame = axFrame(bar) {
+        usleep(35_000)
+        if let after = (axCopy(bar, kAXValueAttribute as String) as? NSNumber)?.doubleValue,
+           abs(after - before) < 0.001 {
+            let isHoriz = barFrame.width > barFrame.height
+            let span = max(20.0, Double(isHoriz ? barFrame.width : barFrame.height))
+            let delta = Double(isHoriz ? (endPt.x - startPt.x) : (endPt.y - startPt.y))
+            let targetVal = max(0.0, min(1.0, before + delta / span))
+            if AXUIElementSetAttributeValue(bar, kAXValueAttribute as CFString, NSNumber(value: targetVal)) == .success {
+                return String(format: "ok: silent drag (%.0f,%.0f)->(%.0f,%.0f) + synced scrollbar AXValue %.2f->%.2f on %@ wid=%u", startPt.x, startPt.y, endPt.x, endPt.y, before, targetVal, ownerApp, ownerWid)
+            }
+        }
+    }
+
+    return String(format: "ok: silent drag (%.0f,%.0f)->(%.0f,%.0f) (%dpx, %dms, %d steps) on %@ wid=%u", startPt.x, startPt.y, endPt.x, endPt.y, Int(dist), clampedDur, max(6, min(60, steps)), ownerApp, ownerWid)
 }
 
 func resolveWindowIdAndFrame(_ pid: pid_t, windowIdx: Int) -> (wid: CGWindowID, frame: CGRect?) {
@@ -2171,7 +2918,21 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "press":
         let autoFallback = (a["auto_fallback"] as? Bool) ?? true
-        let r = toolPress(str("ref"), action: str("action"), autoFallback: autoFallback, expect: str("expect"))
+        let fallbackClick = (a["fallback_click"] as? Bool) ?? true
+        let r = toolPress(
+            str("ref"),
+            action: str("action"),
+            autoFallback: autoFallback,
+            expect: str("expect"),
+            pid: pid_t(num("pid", 0)),
+            window: num("window", 0),
+            x: dbl("x"),
+            y: dbl("y"),
+            coordSpace: str("coord_space").isEmpty ? "window" : str("coord_space"),
+            button: str("button").isEmpty ? "left" : str("button"),
+            clickCount: num("click_count", 1),
+            fallbackClick: fallbackClick
+        )
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "set":
         let autoFallback = (a["auto_fallback"] as? Bool) ?? true
@@ -2183,7 +2944,40 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         let r = toolMenu(pid, clickPath: str("click_path"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "scroll":
-        let r = toolScroll(str("ref"), to: dbl("to"), direction: str("direction"), axis: str("axis"))
+        let pixels = (a["pixels"] as? NSNumber)?.intValue
+        let r = toolScroll(
+            str("ref"),
+            to: dbl("to"),
+            direction: str("direction"),
+            axis: str("axis").isEmpty ? "vertical" : str("axis"),
+            pid: pid_t(num("pid", 0)),
+            window: num("window", 0),
+            mode: str("mode").isEmpty ? "auto" : str("mode"),
+            pages: dbl("pages"),
+            pixels: pixels,
+            x: dbl("x"),
+            y: dbl("y"),
+            coordSpace: str("coord_space").isEmpty ? "window" : str("coord_space")
+        )
+        return textResult(r, isError: r.hasPrefix("ERROR"))
+    case "drag":
+        let r = toolDrag(
+            pid: pid_t(num("pid", 0)),
+            window: num("window", 0),
+            fromRef: str("from_ref"),
+            toRef: str("to_ref"),
+            fromX: dbl("from_x"),
+            fromY: dbl("from_y"),
+            toX: dbl("to_x"),
+            toY: dbl("to_y"),
+            dx: dbl("dx"),
+            dy: dbl("dy"),
+            coordSpace: str("coord_space").isEmpty ? "window" : str("coord_space"),
+            button: str("button").isEmpty ? "left" : str("button"),
+            holdMs: num("hold_ms", 40),
+            durationMs: num("duration_ms", 260),
+            steps: num("steps", 18)
+        )
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "shot":
         let pid = pid_t(num("pid", 0))
