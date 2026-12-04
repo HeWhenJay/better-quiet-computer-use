@@ -103,6 +103,7 @@ async function emitPiPBrowserEvent(kind, label, opts = {}) {
   if (!PIP_ENABLED && !CURSOR_ENABLED) return;
   const pid = getBrowserPid();
   if (!pid) return;
+  const isPassive = kind === "inspect" || kind === "status";
   const payload = {
     cmd: "event",
     kind: kind || "click",
@@ -113,10 +114,22 @@ async function emitPiPBrowserEvent(kind, label, opts = {}) {
     virtualDisplay: Boolean(QUIET),
     browser: true,
     source: "browser",
-    silentCursor: true,
+    silentCursor: opts.silentCursor !== undefined ? Boolean(opts.silentCursor) : isPassive,
   };
   if (Array.isArray(opts.relRect) && opts.relRect.length === 4) {
     payload.relRect = opts.relRect;
+  }
+  if (Array.isArray(opts.relFrom) && opts.relFrom.length === 2) {
+    payload.relFrom = opts.relFrom;
+  }
+  if (opts.chromeOffset && typeof opts.chromeOffset === "object") {
+    payload.chromeOffset = opts.chromeOffset;
+  }
+  if (opts.direction) {
+    payload.direction = String(opts.direction);
+  }
+  if (Number(opts.duration) > 0) {
+    payload.duration = Number(opts.duration);
   }
   const sent = await sendCursorSocket(payload, 90);
   if (sent) return;
@@ -980,8 +993,150 @@ function pageSnapshot(limit) {
   };
 }
 
+function pageResolveTarget(ref, rawX, rawY) {
+  /* Self-contained inside page: resolves @ref / CSS selector or raw viewport (x,y),
+     scrolls into view, samples 5 hit-test points to dodge sticky overlays, and returns geometry + chromeOffset. */
+  const vw = Math.max(1, window.innerWidth || 1280);
+  const vh = Math.max(1, window.innerHeight || 800);
+  const outerW = Math.max(vw, window.outerWidth || vw);
+  const outerH = Math.max(vh, window.outerHeight || vh);
+  const leftOff = Math.max(0, Math.round((outerW - vw) / 2));
+  const topOff = Math.max(0, Math.round(outerH - vh - leftOff));
+
+  const buildRel = (rx, ry, rw, rh) => {
+    const winW = Math.max(1, outerW);
+    const winH = Math.max(1, outerH);
+    return [
+      Math.max(0, Math.min(0.98, (leftOff + rx) / winW)),
+      Math.max(0, Math.min(0.98, (topOff + ry) / winH)),
+      Math.max(0.015, Math.min(1, rw / winW)),
+      Math.max(0.015, Math.min(1, rh / winH)),
+    ];
+  };
+
+  if (!ref && rawX != null && rawY != null) {
+    const cx = Math.max(1, Math.min(vw - 1, Number(rawX)));
+    const cy = Math.max(1, Math.min(vh - 1, Number(rawY)));
+    return {
+      ok: true,
+      x: cx,
+      y: cy,
+      occluded: false,
+      tag: "point",
+      label: `(${Math.round(cx)},${Math.round(cy)})`,
+      title: document.title || "",
+      relRect: buildRel(cx - 12, cy - 12, 24, 24),
+      chromeOffset: { left: leftOff, top: topOff, viewportW: vw, viewportH: vh, rectX: cx - 12, rectY: cy - 12, rectW: 24, rectH: 24 },
+    };
+  }
+
+  const docs = [document];
+  const frames = [null];
+  for (const f of document.querySelectorAll("iframe,frame")) {
+    try {
+      if (f.contentDocument) {
+        docs.push(f.contentDocument);
+        frames.push(f);
+      }
+    } catch (e) {}
+  }
+
+  let el = null;
+  let ownerFrame = null;
+  let ownerDoc = document;
+  if (ref && /^e\d+$/.test(ref)) {
+    for (let i = 0; i < docs.length; i++) {
+      el = docs[i].querySelector('[data-pi-ref="' + ref + '"]');
+      if (el) {
+        ownerDoc = docs[i];
+        ownerFrame = frames[i];
+        break;
+      }
+    }
+  }
+  if (!el && ref) {
+    for (let i = 0; i < docs.length; i++) {
+      try {
+        el = docs[i].querySelector(ref);
+        if (el) {
+          ownerDoc = docs[i];
+          ownerFrame = frames[i];
+          break;
+        }
+      } catch (e) {}
+    }
+  }
+  if (!el) return { ok: false, reason: "not_found", error: "ref " + ref + " not found - take a new snapshot" };
+
+  try {
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  } catch (e) {
+    try { el.scrollIntoView({ block: "center", inline: "center" }); } catch (e2) {}
+  }
+
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) {
+    return {
+      ok: false,
+      reason: "zero_rect",
+      tag: (el.tagName || "").toLowerCase(),
+      label: String(el.innerText || el.getAttribute("aria-label") || el.value || "").trim().slice(0, 60),
+      title: document.title || "",
+    };
+  }
+
+  let ox = 0;
+  let oy = 0;
+  if (ownerFrame) {
+    const fr = ownerFrame.getBoundingClientRect();
+    ox = fr.left;
+    oy = fr.top;
+  }
+
+  const candidates = [
+    [r.left + r.width * 0.5, r.top + r.height * 0.5],
+    [r.left + r.width * 0.25, r.top + r.height * 0.5],
+    [r.left + r.width * 0.75, r.top + r.height * 0.5],
+    [r.left + r.width * 0.5, r.top + r.height * 0.25],
+    [r.left + r.width * 0.5, r.top + r.height * 0.75],
+  ];
+
+  let hitX = r.left + r.width * 0.5;
+  let hitY = r.top + r.height * 0.5;
+  let occluded = true;
+  const docW = (ownerDoc.defaultView && ownerDoc.defaultView.innerWidth) || vw;
+  const docH = (ownerDoc.defaultView && ownerDoc.defaultView.innerHeight) || vh;
+
+  for (const [cx, cy] of candidates) {
+    if (cx < 0 || cy < 0 || cx > docW || cy > docH) continue;
+    const hit = ownerDoc.elementFromPoint(cx, cy);
+    if (!hit || el === hit || el.contains(hit) || hit.contains(el)) {
+      hitX = cx;
+      hitY = cy;
+      occluded = false;
+      break;
+    }
+  }
+
+  const gx = hitX + ox;
+  const gy = hitY + oy;
+  const grx = r.left + ox;
+  const gry = r.top + oy;
+  return {
+    ok: true,
+    x: gx,
+    y: gy,
+    occluded,
+    tag: (el.tagName || "").toLowerCase(),
+    label: String(el.innerText || el.getAttribute("aria-label") || el.value || "").trim().slice(0, 60),
+    title: document.title || "",
+    relRect: buildRel(grx, gry, r.width, r.height),
+    chromeOffset: { left: leftOff, top: topOff, viewportW: vw, viewportH: vh, rectX: grx, rectY: gry, rectW: r.width, rectH: r.height },
+  };
+}
+
 function pageClick(ref) {
-  /* NOTE: runs inside the page (stringified) - self-contained on purpose. */
+  /* JS fallback click: dispatches full pointer + mouse + click sequence for hidden/occluded elements. */
   const docs = [document];
   for (const f of document.querySelectorAll("iframe,frame")) {
     try {
@@ -1004,14 +1159,20 @@ function pageClick(ref) {
     }
   }
   if (!el) return { ok: false, error: "ref " + ref + " not found - take a new snapshot" };
-  el.scrollIntoView({ block: "center", inline: "center" });
-  try {
-    el.focus();
-  } catch (e) {}
-  el.click();
+  try { el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch (e) {}
+  try { el.focus(); } catch (e) {}
+  const win = el.ownerDocument.defaultView || window;
+  const r = el.getBoundingClientRect();
+  const evInit = { bubbles: true, cancelable: true, view: win, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, buttons: 1 };
+  for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+    try { el.dispatchEvent(new win.MouseEvent(t, evInit)); } catch (e) {}
+  }
+  if (typeof el.click === "function") el.click();
+  else el.dispatchEvent(new win.MouseEvent("click", evInit));
   return {
     ok: true,
-    tag: el.tagName.toLowerCase(),
+    method: "js_fallback",
+    tag: (el.tagName || "").toLowerCase(),
     label: String(el.innerText || el.getAttribute("aria-label") || el.value || "")
       .trim()
       .slice(0, 60),
@@ -1103,11 +1264,79 @@ function pagePress(key) {
   return { ok: true, key: key, focused: el.tagName.toLowerCase() };
 }
 
-function pageScroll(direction, pixels) {
-  const deltas = { down: [0, pixels], up: [0, -pixels], bottom: [0, 1000000], top: [0, -1000000] };
-  const d = deltas[direction] || deltas.down;
-  window.scrollBy(d[0], d[1]);
-  return { ok: true, scrollY: Math.round(window.scrollY) };
+function pageScrollProbe(cx, cy) {
+  /* Finds the nearest scrollable container under (cx, cy) and reads its scroll offsets. */
+  const vw = Math.max(1, window.innerWidth || 1280);
+  const vh = Math.max(1, window.innerHeight || 800);
+  const px = cx != null ? Math.max(1, Math.min(vw - 1, Number(cx))) : Math.floor(vw * 0.5);
+  const py = cy != null ? Math.max(1, Math.min(vh - 1, Number(cy))) : Math.floor(vh * 0.5);
+  const outerW = Math.max(vw, window.outerWidth || vw);
+  const outerH = Math.max(vh, window.outerHeight || vh);
+  const leftOff = Math.max(0, Math.round((outerW - vw) / 2));
+  const topOff = Math.max(0, Math.round(outerH - vh - leftOff));
+
+  let el = document.elementFromPoint(px, py);
+  let target = null;
+  while (el && el !== document.body && el !== document.documentElement) {
+    const st = getComputedStyle(el);
+    const canY = (st.overflowY === "auto" || st.overflowY === "scroll" || st.overflowY === "overlay") && el.scrollHeight > el.clientHeight + 2;
+    const canX = (st.overflowX === "auto" || st.overflowX === "scroll" || st.overflowX === "overlay") && el.scrollWidth > el.clientWidth + 2;
+    if (canY || canX) {
+      target = el;
+      break;
+    }
+    el = el.parentElement;
+  }
+  const se = target || document.scrollingElement || document.documentElement || document.body;
+  return {
+    x: px,
+    y: py,
+    vw,
+    vh,
+    scrollTop: Math.round(se ? se.scrollTop : window.scrollY),
+    scrollLeft: Math.round(se ? se.scrollLeft : window.scrollX),
+    nested: Boolean(target),
+    title: document.title || "",
+    relRect: [
+      Math.max(0, Math.min(0.96, (leftOff + px - 14) / Math.max(1, outerW))),
+      Math.max(0, Math.min(0.96, (topOff + py - 14) / Math.max(1, outerH))),
+      0.03,
+      0.03,
+    ],
+    chromeOffset: { left: leftOff, top: topOff, viewportW: vw, viewportH: vh, rectX: px - 14, rectY: py - 14, rectW: 28, rectH: 28 },
+  };
+}
+
+function pageScroll(direction, deltaX, deltaY, cx, cy) {
+  /* Container-aware DOM scroll fallback when CDP mouseWheel was intercepted or top/bottom jump requested. */
+  const vw = Math.max(1, window.innerWidth || 1280);
+  const vh = Math.max(1, window.innerHeight || 800);
+  const px = cx != null ? Math.max(1, Math.min(vw - 1, Number(cx))) : Math.floor(vw * 0.5);
+  const py = cy != null ? Math.max(1, Math.min(vh - 1, Number(cy))) : Math.floor(vh * 0.5);
+
+  let el = document.elementFromPoint(px, py);
+  let target = null;
+  while (el && el !== document.body && el !== document.documentElement) {
+    const st = getComputedStyle(el);
+    const canY = (st.overflowY === "auto" || st.overflowY === "scroll" || st.overflowY === "overlay") && el.scrollHeight > el.clientHeight + 2;
+    const canX = (st.overflowX === "auto" || st.overflowX === "scroll" || st.overflowX === "overlay") && el.scrollWidth > el.clientWidth + 2;
+    if (canY || canX) {
+      target = el;
+      break;
+    }
+    el = el.parentElement;
+  }
+
+  if (target) {
+    if (direction === "top") target.scrollTo({ top: 0, behavior: "instant" });
+    else if (direction === "bottom") target.scrollTo({ top: target.scrollHeight, behavior: "instant" });
+    else target.scrollBy({ left: deltaX, top: deltaY, behavior: "instant" });
+    return { ok: true, nested: true, scrollTop: Math.round(target.scrollTop), scrollLeft: Math.round(target.scrollLeft) };
+  }
+  if (direction === "top") window.scrollTo({ top: 0, behavior: "instant" });
+  else if (direction === "bottom") window.scrollTo({ top: document.documentElement.scrollHeight || 1000000, behavior: "instant" });
+  else window.scrollBy({ left: deltaX, top: deltaY, behavior: "instant" });
+  return { ok: true, nested: false, scrollTop: Math.round(window.scrollY), scrollLeft: Math.round(window.scrollX) };
 }
 
 function pageInfo() {
@@ -1315,24 +1544,30 @@ function pageCursorFx(ref, kind, label, accentColor) {
 
     const vw = Math.max(1, window.innerWidth || 1440);
     const vh = Math.max(1, window.innerHeight || 900);
-    // Map viewport coords into Chrome window coords (reserving ~9% top chrome tab/toolbar area)
-    let relRect = null;
-    if (rect && rect.w > 0 && rect.h > 0) {
-      relRect = [
-        Math.max(0, Math.min(0.98, rect.x / vw)),
-        Math.max(0.08, Math.min(0.98, 0.09 + 0.91 * (rect.y / vh))),
-        Math.max(0.02, Math.min(1, rect.w / vw)),
-        Math.max(0.02, Math.min(0.91, 0.91 * (rect.h / vh))),
-      ];
-    } else {
-      relRect = [
-        Math.max(0, Math.min(0.96, (tx - 16) / vw)),
-        Math.max(0.08, Math.min(0.96, 0.09 + 0.91 * ((ty - 16) / vh))),
-        0.04,
-        0.04,
-      ];
+    const outerW = Math.max(vw, window.outerWidth || vw);
+    const outerH = Math.max(vh, window.outerHeight || vh);
+    const leftOff = Math.max(0, Math.round((outerW - vw) / 2));
+    const topOff = Math.max(0, Math.round(outerH - vh - leftOff));
+
+    // Hide in-page Shadow-DOM cursor when Chrome is on a physical screen (native QuietCursor renders cleanly without double-cursor ghosting!)
+    const onVirtual = (window.screenX >= (window.screen.availWidth - 40)) || (window.screenY >= (window.screen.availHeight - 40));
+    if (!onVirtual) {
+      layer.style.opacity = "0";
+      box.style.opacity = "0";
     }
-    return { ok: true, x: Math.round(tx), y: Math.round(ty), relRect, title: document.title || "" };
+
+    const rx = rect ? rect.x : tx - 14;
+    const ry = rect ? rect.y : ty - 14;
+    const rw = rect && rect.w > 0 ? rect.w : 28;
+    const rh = rect && rect.h > 0 ? rect.h : 28;
+    const relRect = [
+      Math.max(0, Math.min(0.98, (leftOff + rx) / Math.max(1, outerW))),
+      Math.max(0, Math.min(0.98, (topOff + ry) / Math.max(1, outerH))),
+      Math.max(0.015, Math.min(1, rw / Math.max(1, outerW))),
+      Math.max(0.015, Math.min(1, rh / Math.max(1, outerH))),
+    ];
+    const chromeOffset = { left: leftOff, top: topOff, viewportW: vw, viewportH: vh, rectX: rx, rectY: ry, rectW: rw, rectH: rh };
+    return { ok: true, x: Math.round(tx), y: Math.round(ty), relRect, chromeOffset, title: document.title || "" };
   } catch (e) {
     return { ok: false };
   }
@@ -1382,13 +1617,16 @@ const TOOLS = [
   {
     name: "click",
     description:
-      "Click an element: pass an @ref from the latest snapshot, or a CSS selector. Follow with `snapshot` to observe the result.",
+      "Silently click an element (@ref or CSS selector) or viewport coordinates (x, y) using real trusted CDP mouse events (`mouseMoved` -> `mousePressed` -> `mouseReleased`) with 5-point occlusion avoidance and JS fallback. Supports double-click (`click_count: 2`) and right-click (`button: 'right'`).",
     inputSchema: {
       type: "object",
       properties: {
-        ref: { type: "string", description: "@e12, e12, or a CSS selector like #login" },
+        ref: { type: "string", description: "@e12, e12, or a CSS selector like #login (optional when x and y are provided)" },
+        x: { type: "number", description: "Optional viewport X coordinate for direct canvas/coordinate click" },
+        y: { type: "number", description: "Optional viewport Y coordinate for direct canvas/coordinate click" },
+        button: { type: "string", enum: ["left", "right"], description: "Mouse button, default left" },
+        click_count: { type: "number", description: "1 (default single click), 2 (double-click), or 3 (triple-click)" },
       },
-      required: ["ref"],
     },
   },
   {
@@ -1416,14 +1654,41 @@ const TOOLS = [
   },
   {
     name: "scroll",
-    description: "Scroll the page: direction down|up|top|bottom, pixels default 800.",
+    description:
+      "Silently send real trusted CDP mouse-wheel scrolling (works on SPA nested scroll containers, PDF viewers, Gemini/Notion/Feishu panels, and regular pages). Supports `direction` (down|up|left|right|top|bottom), `pages` (default 0.85), `pixels`, and optional `ref` or `(x,y)` to scroll a specific pane.",
     inputSchema: {
       type: "object",
       properties: {
-        direction: { type: "string", enum: ["down", "up", "top", "bottom"] },
-        pixels: { type: "number" },
+        direction: { type: "string", enum: ["down", "up", "left", "right", "top", "bottom"] },
+        pages: { type: "number", description: "Page multiplier (e.g. 0.5 or 1.0), default 0.85" },
+        pixels: { type: "number", description: "Explicit pixel distance (overrides pages)" },
+        ref: { type: "string", description: "Optional @ref or CSS selector of target scrollable container/pane" },
+        x: { type: "number", description: "Optional viewport X inside target scrollable pane" },
+        y: { type: "number", description: "Optional viewport Y inside target scrollable pane" },
       },
       required: ["direction"],
+    },
+  },
+  {
+    name: "drag",
+    description:
+      "Silently press and drag the mouse using trusted CDP mouse events (`mousePressed` -> smooth `mouseMoved(buttons:1)` -> `mouseReleased`) without moving the physical cursor or stealing focus. Supports (1) `from_ref` + `to_ref`, (2) `from_ref` + `dx`/`dy` for sliders/scrollbars, or (3) viewport coordinates `from_x`/`from_y` -> `to_x`/`to_y`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from_ref: { type: "string", description: "Optional start @ref or CSS selector" },
+        to_ref: { type: "string", description: "Optional end @ref or CSS selector" },
+        from_x: { type: "number", description: "Start viewport X" },
+        from_y: { type: "number", description: "Start viewport Y" },
+        to_x: { type: "number", description: "End viewport X" },
+        to_y: { type: "number", description: "End viewport Y" },
+        dx: { type: "number", description: "Horizontal drag offset in px from start" },
+        dy: { type: "number", description: "Vertical drag offset in px from start" },
+        button: { type: "string", enum: ["left", "right"], description: "Mouse button, default left" },
+        hold_ms: { type: "number", description: "Pause after mousePressed before moving (default 40ms)" },
+        duration_ms: { type: "number", description: "Total drag duration in ms (default 260ms)" },
+        steps: { type: "number", description: "Interpolation steps (default 16)" },
+      },
     },
   },
   {
@@ -1468,7 +1733,7 @@ const TOOLS = [
   {
     name: "batch",
     description:
-      "Execute multiple browser steps (`navigate`, `click`, `type`, `press`, `scroll`, `wait`, `snapshot`) in a single MCP round-trip. Checks emergency stop before every step.",
+      "Execute multiple browser steps (`navigate`, `click`, `type`, `press`, `scroll`, `drag`, `wait`, `snapshot`, `back`) in a single MCP round-trip. Checks emergency stop before every step.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1548,15 +1813,65 @@ async function callTool(name, args = {}) {
     }
     case "click": {
       const cleanRef = String(args.ref || "").replace(/^@/, "");
-      let fx = null;
-      if (CURSOR_ENABLED) {
+      const hasXY = args.x != null && args.y != null;
+      if (!cleanRef && !hasXY) throw new Error("click requires `ref` or (`x`, `y`)");
+      const btn = String(args.button || "left").toLowerCase().startsWith("r") ? "right" : "left";
+      const btnMask = btn === "right" ? 2 : 1;
+      const clicks = Math.max(1, Math.min(3, Number(args.click_count || 1)));
+
+      const info = await run(pageResolveTarget, cleanRef, hasXY ? Number(args.x) : null, hasXY ? Number(args.y) : null);
+      if (!info || !info.ok) {
+        if (info && info.reason === "zero_rect" && cleanRef) {
+          const r = await run(pageClick, cleanRef);
+          await sleep(300);
+          return json(r);
+        }
+        return json({ ok: false, error: (info && info.error) || `click target unavailable: ${info && info.reason}` });
+      }
+
+      if (CURSOR_ENABLED && cleanRef) {
+        try { await run(pageCursorFx, cleanRef, "click", `点击 ${cleanRef}`, CURSOR_COLOR); } catch {}
+      }
+      const lbl = btn === "right" ? `右键 ${cleanRef || info.label}` : (clicks >= 2 ? `${clicks}连击 ${cleanRef || info.label}` : `点击 ${cleanRef || info.label}`);
+      emitPiPBrowserEvent("press", lbl, {
+        title: info.title || "",
+        relRect: info.relRect,
+        chromeOffset: info.chromeOffset,
+      }).catch(() => {});
+
+      const sid = await activeSession();
+      if (info.occluded && cleanRef && btn === "left" && clicks === 1) {
+        const r = await run(pageClick, cleanRef);
+        await sleep(350);
+        return json({ ...r, occluded: true });
+      }
+
+      if (sid) {
         try {
-          fx = await run(pageCursorFx, cleanRef, "click", `点击 ${cleanRef}`, CURSOR_COLOR);
+          await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: info.x, y: info.y, button: "none", buttons: 0 }, sid);
+          await sleep(16);
+          for (let c = 1; c <= clicks; c++) {
+            await state.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: info.x, y: info.y, button: btn, buttons: btnMask, clickCount: c }, sid);
+            await sleep(26);
+            await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: info.x, y: info.y, button: btn, buttons: 0, clickCount: c }, sid);
+            if (c < clicks) await sleep(36);
+          }
+          await sleep(350);
+          return json({
+            ok: true,
+            method: "cdp_trusted",
+            button: btn,
+            clickCount: clicks,
+            x: Math.round(info.x),
+            y: Math.round(info.y),
+            tag: info.tag,
+            label: info.label,
+          });
         } catch {}
       }
-      emitPiPBrowserEvent("press", `点击 @${cleanRef}`, { title: fx?.title || "", relRect: fx?.relRect }).catch(() => {});
-      const r = await run(pageClick, cleanRef);
-      await sleep(450);
+
+      const r = cleanRef ? await run(pageClick, cleanRef) : { ok: false, error: "CDP mouse click failed" };
+      await sleep(350);
       return json(r);
     }
     case "type": {
@@ -1568,7 +1883,11 @@ async function callTool(name, args = {}) {
           fx = await run(pageCursorFx, cleanRef, "type", `输入 ${txt.length} 字符`, CURSOR_COLOR);
         } catch {}
       }
-      emitPiPBrowserEvent("set", `输入 ${txt.length} 字符`, { title: fx?.title || "", relRect: fx?.relRect }).catch(() => {});
+      emitPiPBrowserEvent("set", `输入 ${txt.length} 字符`, {
+        title: fx?.title || "",
+        relRect: fx?.relRect,
+        chromeOffset: fx?.chromeOffset,
+      }).catch(() => {});
       const r = await run(pageType, cleanRef, txt, Boolean(args.submit));
       await sleep(r.submitted ? 900 : 200);
       return json(r);
@@ -1607,16 +1926,159 @@ async function callTool(name, args = {}) {
       return json(r);
     }
     case "scroll": {
-      const dir = String(args.direction || "down");
-      const px = Number(args.pixels || 800);
-      let fx = null;
-      if (CURSOR_ENABLED) {
+      const dir = String(args.direction || "down").toLowerCase();
+      let targetX = args.x != null ? Number(args.x) : null;
+      let targetY = args.y != null ? Number(args.y) : null;
+      if (args.ref) {
+        const cleanRef = String(args.ref).replace(/^@/, "");
+        const resolved = await run(pageResolveTarget, cleanRef, null, null);
+        if (resolved && resolved.ok) {
+          targetX = resolved.x;
+          targetY = resolved.y;
+        }
+      }
+      const before = await run(pageScrollProbe, targetX, targetY);
+      const isHoriz = dir === "left" || dir === "right";
+      const pages = args.pages != null ? Math.max(0.1, Math.min(10, Number(args.pages))) : 0.85;
+      const dist = args.pixels != null
+        ? Math.max(20, Math.min(10000, Math.abs(Number(args.pixels))))
+        : Math.round(pages * (isHoriz ? before.vw : before.vh) * 0.82);
+      const deltaX = dir === "right" ? dist : dir === "left" ? -dist : 0;
+      const deltaY = dir === "down" ? dist : dir === "up" ? -dist : 0;
+
+      emitPiPBrowserEvent("scroll", `滚轮 ${dir} ${dist}px`, {
+        title: before.title || "",
+        relRect: before.relRect,
+        chromeOffset: before.chromeOffset,
+        direction: dir,
+      }).catch(() => {});
+
+      if (dir === "top" || dir === "bottom") {
+        const res = await run(pageScroll, dir, 0, 0, before.x, before.y);
+        return json({ ...res, method: "dom_jump" });
+      }
+
+      const sid = await activeSession();
+      if (sid) {
         try {
-          fx = await run(pageCursorFx, "", "scroll", `滚动 ${dir}`, CURSOR_COLOR);
+          await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y, button: "none", buttons: 0 }, sid);
+          const steps = Math.max(2, Math.min(8, Math.round(dist / 160)));
+          const sx = deltaX / steps;
+          const sy = deltaY / steps;
+          for (let i = 0; i < steps; i++) {
+            await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: before.x, y: before.y, deltaX: sx, deltaY: sy }, sid);
+            await sleep(22);
+          }
+          await sleep(60);
+          const after = await run(pageScrollProbe, before.x, before.y);
+          const moved = Math.abs(after.scrollTop - before.scrollTop) + Math.abs(after.scrollLeft - before.scrollLeft);
+          if (moved >= 2) {
+            return json({
+              ok: true,
+              method: "cdp_wheel",
+              direction: dir,
+              deltaX,
+              deltaY,
+              nested: after.nested,
+              scrollTop: after.scrollTop,
+              scrollLeft: after.scrollLeft,
+            });
+          }
         } catch {}
       }
-      emitPiPBrowserEvent("scroll", `滚动 ${dir}`, { title: fx?.title || "" }).catch(() => {});
-      return json(await run(pageScroll, dir, px));
+
+      // Fallback ONLY when CDP mouseWheel produced zero scroll delta (e.g. custom wheel interceptor)
+      const fb = await run(pageScroll, dir, deltaX, deltaY, before.x, before.y);
+      return json({ ...fb, method: "dom_container_fallback", direction: dir });
+    }
+    case "drag": {
+      const fromRef = String(args.from_ref || "").replace(/^@/, "");
+      const toRef = String(args.to_ref || "").replace(/^@/, "");
+      const startInfo = await run(pageResolveTarget, fromRef, args.from_x != null ? Number(args.from_x) : null, args.from_y != null ? Number(args.from_y) : null);
+      if (!startInfo || !startInfo.ok) {
+        return json({ ok: false, error: (startInfo && startInfo.error) || "drag start not found (pass from_ref or from_x/from_y)" });
+      }
+      let toX, toY, endInfo = null;
+      if (toRef || (args.to_x != null && args.to_y != null)) {
+        endInfo = await run(pageResolveTarget, toRef, args.to_x != null ? Number(args.to_x) : null, args.to_y != null ? Number(args.to_y) : null);
+        if (!endInfo || !endInfo.ok) {
+          return json({ ok: false, error: (endInfo && endInfo.error) || "drag target not found" });
+        }
+        toX = endInfo.x;
+        toY = endInfo.y;
+      } else if (args.dx != null || args.dy != null) {
+        toX = startInfo.x + Number(args.dx || 0);
+        toY = startInfo.y + Number(args.dy || 0);
+      } else {
+        throw new Error("drag requires to_ref, (to_x, to_y), or (dx, dy)");
+      }
+
+      const dist = Math.hypot(toX - startInfo.x, toY - startInfo.y);
+      if (dist < 3) {
+        return json({ ok: false, error: `drag distance < 3px (${dist.toFixed(1)}px) - use click instead` });
+      }
+      const btn = String(args.button || "left").toLowerCase().startsWith("r") ? "right" : "left";
+      const btnMask = btn === "right" ? 2 : 1;
+      const holdMs = Math.max(15, Math.min(1500, Number(args.hold_ms || 40)));
+      const durationMs = Math.max(60, Math.min(4000, Number(args.duration_ms || 260)));
+      const steps = Math.max(6, Math.min(60, Number(args.steps || 16)));
+      const stepDelay = Math.max(8, Math.floor(durationMs / steps));
+
+      const co = startInfo.chromeOffset || {};
+      const winW = Math.max(1, (co.viewportW || 1280) + (co.left || 0) * 2);
+      const winH = Math.max(1, (co.viewportH || 800) + (co.top || 0) + (co.left || 0));
+      const relFrom = [
+        Math.max(0, Math.min(1, ((co.left || 0) + startInfo.x) / winW)),
+        Math.max(0, Math.min(1, ((co.top || 0) + startInfo.y) / winH)),
+      ];
+      const relEndRect = [
+        Math.max(0, Math.min(0.98, ((co.left || 0) + toX - 12) / winW)),
+        Math.max(0, Math.min(0.98, ((co.top || 0) + toY - 12) / winH)),
+        0.025,
+        0.025,
+      ];
+      emitPiPBrowserEvent("drag", `拖拽 ${Math.round(dist)}px`, {
+        title: startInfo.title || "",
+        relRect: relEndRect,
+        relFrom,
+        duration: durationMs / 1000,
+        chromeOffset: { ...co, rectX: toX - 12, rectY: toY - 12, rectW: 24, rectH: 24, fromX: startInfo.x, fromY: startInfo.y },
+      }).catch(() => {});
+
+      const sid = await activeSession();
+      if (!sid) throw new Error("no active CDP session for drag");
+      await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: startInfo.x, y: startInfo.y, button: "none", buttons: 0 }, sid);
+      await sleep(16);
+      await state.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: startInfo.x, y: startInfo.y, button: btn, buttons: btnMask, clickCount: 1 }, sid);
+      await sleep(holdMs);
+
+      let lastX = startInfo.x;
+      let lastY = startInfo.y;
+      let abortedErr = null;
+      for (let i = 1; i <= steps; i++) {
+        try { checkEmergencyStop("drag"); } catch (e) { abortedErr = e; break; }
+        const t = i / steps;
+        const ease = t * t * (3 - 2 * t);
+        const cx = startInfo.x + (toX - startInfo.x) * ease;
+        const cy = startInfo.y + (toY - startInfo.y) * ease;
+        await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: btn, buttons: btnMask }, sid);
+        lastX = cx;
+        lastY = cy;
+        await sleep(stepDelay);
+      }
+      await sleep(20);
+      await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: abortedErr ? lastX : toX, y: abortedErr ? lastY : toY, button: btn, buttons: 0, clickCount: 1 }, sid);
+      if (abortedErr) throw abortedErr;
+      await sleep(120);
+      return json({
+        ok: true,
+        method: "cdp_drag",
+        from: [Math.round(startInfo.x), Math.round(startInfo.y)],
+        to: [Math.round(toX), Math.round(toY)],
+        distancePx: Math.round(dist),
+        durationMs,
+        steps,
+      });
     }
     case "wait": {
       const seconds = Math.min(120, Math.max(0.2, Number(args.seconds || 10)));
@@ -1687,7 +2149,7 @@ async function callTool(name, args = {}) {
       const results = [];
       let okCount = 0;
       let failCount = 0;
-      const allowed = new Set(["navigate", "click", "type", "press", "scroll", "wait", "snapshot", "back"]);
+      const allowed = new Set(["navigate", "click", "type", "press", "scroll", "drag", "wait", "snapshot", "back"]);
       for (let i = 0; i < steps.length; i++) {
         checkEmergencyStop(`batch[${i + 1}]`);
         const step = steps[i] || {};
