@@ -16,7 +16,7 @@
 **Quiet Computer Use** 围绕“绝对零打扰”设计：
 
 - **绝不抢焦点、绝不置顶窗口**：代码层彻底禁用 `NSRunningApplication.activate`、`AXRaise`、`kAXMainAttribute` 与前台 `open -a`。
-- **绝不触碰物理鼠标与键盘**：不发送全局 `CGEventPost`，不依赖 `cliclick` 或 AppleScript `keystroke`。原生应用控件完全通过 `AXUIElement` 原地操控（`AXPress`、`AXValue` 写入回读校验、`AXMenuBar` 后台菜单调用、`AXScrollBar` 静默滚动）。
+- **绝不触碰物理鼠标与键盘**：严禁全局 HID `CGEventPost`、`cliclick` 或 AppleScript `keystroke`。原生控件首选 `AXUIElement` 原地操控（`AXPress`、`AXSelected`、`AXValue` 写入回读校验、`AXMenuBar`、`AXScrollBar`），并在需要时通过进程定向窗口级 `CGEvent.postToPid`（`kCGSEventWindowIDField` + `CGEventSetWindowLocation`）实现 Qt/WPS/Electron/画布的后台静默点击兜底、平滑左键按住拖拽（`drag`）与连续鼠标滚轮（`scroll`），全程 0 焦点抢占、物理光标 0 像素移动。
 - **右下斜对角防鼠标误入虚拟显示器**：通过 `CGVirtualDisplay` 创建 1920×1080 虚拟屏，并自动摆放在所有物理屏幕右下斜对角偏移 `(maxRightX + 120, maxBottomY + 120)` 处——与物理屏幕**不共享任何水平或垂直边**，物理鼠标绝不会滑入虚拟屏。
 - **任意原生 GUI 与 60fps 真实 Chrome 后台隔离（全局程序坞点击自动召回主屏）**：支持用 `open -g -j` 无焦点启动任意 macOS 应用或常驻 headful Chrome，并由智能守护进程 `quietwin watchdisp` 锁定在虚拟屏中；保持 `visibilityState = "visible"` 与真实 60fps 渲染，主屏 0 像素打扰。`vdisplay` 与 `quiet-cursor` 均内置全局程序坞（Dock）点击与应用激活召回守护：哪怕某个软件（如 UTM 虚拟机、Chrome 等）已被移入虚拟屏且很长时间未被 Agent 使用、没有 `watchdisp` 也不开画中画，只要你点击底部程序坞（Dock）图标、`Cmd+Tab` 切换，或点击画中画窗口主体，都会立刻暂停虚拟屏强拽并将窗口缩放居中拉回你的主屏；拉回后画中画保留 **`回虚拟屏`** 与 **`跳转 ↗`** 两个功能按钮。
 - **静音单窗截屏 + 本地 Apple Vision OCR**：通过 `screencapture -x -o -l <wid>` 按窗口 ID 后台静音抓取单窗口（兼容虚拟屏窗口），支持开启 `ocr: true` 直接调用 macOS 本地 Vision 引擎提取中/英文文本，大幅节省视觉 Token。
@@ -116,12 +116,13 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 - `windows(pid)`：列出指定应用的所有窗口（索引、`wid`、标题、坐标、尺寸，兼容虚拟屏窗口）。
 - `tree(pid, window?, limit?, depth?, query?, role?, bounds?)`：导出目标窗口紧凑无障碍树并分配 `@aN` 引用（支持按 `query`/`role` 过滤、附带 `bounds` 坐标，以及自动解锁 Electron/Chromium 无障碍树）。
 - `find(pid, window?, query?, role?, actionable?, visible_only?, limit?, max_nodes?, depth?, reset_refs?)`：免整树导出，按「视口内可见 > 离屏/折叠（`[offscreen]`）、精确（`[exact]`）> 前缀（`[prefix]`）> 子串」多级排序返回 `@aN` 引用、真实坐标与可用动作。
-- `batch(pid?, window?, steps, stop_on_error?, step_delay_ms?)`：单次 MCP 调用顺序执行多步操作（支持 `press`、`set`、`scroll`、`menu`、`wait`、`find` 绑定 `$var`、`find_and_press`、`find_and_set`、`ocr_find`、`assert`、`shot`），支持顶层传入 `pid`/`window` 自动继承至所有步骤。
+- `batch(pid?, window?, steps, stop_on_error?, step_delay_ms?)`：单次 MCP 调用顺序执行多步操作（支持 `press`、`set`、`scroll`、`drag`、`menu`、`wait`、`find` 绑定 `$var`、`find_and_press`、`find_and_set`、`ocr_find`、`assert`、`shot`），支持顶层传入 `pid`/`window` 自动继承，并在连续滚动或滚动接截屏间自动留出 140ms 渲染间隔。
 - `ocr_find(pid, window?, query?, resolve_ax?, highlight?, limit?)`：通过静音窗口截屏 + 空白/标点容错 Apple Vision OCR 定位自绘/Electron/WebView 文字（0 命中时附带当前视口文本预览），并用 `AXUIElementCopyElementAtPosition` 静默反查 `@aN`。
-- `press(ref, action?, auto_fallback?, expect?)`：省略 `action` 时强制首选 `AXPress`（绝不静默派发 `AXShowMenu`），支持 `expect` 防失效引用误点校验及纯点击语义子/父控件回退（已封禁 `AXRaise`）。
+- `press(ref?, pid?, window?, x?, y?, coord_space?, action?, button?, click_count?, auto_fallback?, fallback_click?, expect?)`：支持按 `@aN` 引用（离屏自动 `AXScrollToVisible`，依次尝试 `AXPress`/`AXSelected`/`AXConfirm`/子父节点，失败时自动静默 `postToPid` 后台坐标点击兜底）或直接按 `(pid, x, y)` 点击自绘/WPS/画布控件；支持双击/三击（`click_count`）、右键（`button: "right"`）与 `expect` 防误点校验（封禁 `AXRaise`）。
 - `set(ref, text, auto_fallback?, expect?, strict_verify?)`：直接写入 `AXValue` 并采用阶梯异步轮询回读（消除 React/WebView 假阴性），支持 `expect` 校验与内嵌输入框/`AXSelectedText` 静默回退。
 - `menu(pid, click_path?)`：列出或直接在后台触发应用顶部菜单项（如 `"文件 > 导出…"`）。
-- `scroll(ref, to?, direction?, axis?)`：支持纵向/横向 `AXScrollBar` 静默滚动，或传 `direction: "visible"` 对任意控件触发 `AXScrollToVisible`。
+- `scroll(ref?, pid?, window?, direction?, pages?, pixels?, to?, axis?, mode?, x?, y?, coord_space?)`：支持后台静默连续像素滚轮（`mode: "auto"`/`"wheel"`/`"wheel_line"`）、WPS/PDF 严格按页翻页（`mode: "page_key"`）、`AXScrollBar` 位置设置（`to`/`mode: "ax"`）及 `AXScrollToVisible`（`direction: "visible"`）；在 WPS Office 文档画布、PDF 与自绘视图中无需 `AXScrollBar` 引用即可直接按 `pid + direction + pages` 顺滑翻页。
+- `drag(pid?, window?, from_ref?, to_ref?, from_x?, from_y?, to_x?, to_y?, dx?, dy?, coord_space?, button?, hold_ms?, duration_ms?, steps?)`：零焦点、零物理鼠标移动的后台按住拖拽（平滑插值 + 共享 `mouseEventNumber` + 显式 `deltaX/Y` + 释放前防惯性停顿 + 滚动条滑块 `AXValue` 同步），支持 `@ref→@ref`、`@ref+(dx,dy)` 与窗口坐标模式。
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)`：按 `windowId` 静音抓取单窗口，支持返回纯文本 OCR（`ocr: true`）或带屏幕坐标框的 OCR（`ocr_boxes: true`）。
 - `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, layer_mode?, idle_timeout?)`：查看、开关、隐藏、停止或配置专属 AI 光标与顶部状态胶囊；默认 `layer_mode: "window"` 将光标夹层在目标窗口正上方并在被前台窗口遮挡时自动隐藏（绝不浮现在当前工作窗之上），需要录屏演示时可切为 `"always_top"`（环境变量 `QUIET_CURSOR=0` 关闭桌面光标，`PI_BROWSER_CURSOR=0` 关闭浏览器页内光标）。
 - `control(action?, reason?, target?)`：管理跨进程急停（`status` / `abort` / `resume`）与敏感应用保护白/黑名单（`allow_app` / `block_app` / `guard_on` / `guard_off`）。
@@ -134,7 +135,7 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 - `quiet_confine_app(target)` / `quiet_release_app(target)`：将已运行应用搬入虚拟屏守护，或解除守护移回主屏。
 
 ### `quiet-browser`
-- `navigate`、`snapshot`、`click`、`type`、`press`、`scroll`、`wait`、`eval`、`back`、`tabs`、`batch`、`quit`（内置 Shadow-DOM 页内 AI 光标轨迹反馈，并同步遵守跨进程急停状态）。
+- `navigate`、`snapshot`、`click`（可信 CDP 鼠标事件 + 5 点避遮挡探测 + 直接坐标/多击 + JS 兜底）、`type`、`press`、`scroll`（容器感知可信 CDP `mouseWheel` + 嵌套滚动容器兜底）、`drag`（平滑可信 CDP 左/右键按住拖拽）、`wait`、`eval`、`back`、`tabs`、`batch`、`quit`（窗口拉回主屏自动联动原生 AI 光标无重影 + 画中画同步 + 跨进程急停）。
 
 ---
 
