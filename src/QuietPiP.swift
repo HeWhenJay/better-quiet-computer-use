@@ -74,7 +74,9 @@ final class TrackedTargetWindow {
 
     /// Normalized coordinates inside the window (0..1, top-left origin) for live PiP cursor overlay
     var normPoint: CGPoint?
+    var normFromPoint: CGPoint?
     var normRect: CGRect?
+    var wheelDirection: String = ""
     var effectStartTime: CFTimeInterval = -100
     var effectColor: NSColor = colorFromHex("#339CFF")
 
@@ -915,6 +917,23 @@ final class PiPContentView: NSView {
             if let np = win.normPoint {
                 let px = drawnImgRect.minX + max(0.02, min(0.98, np.x)) * drawnImgRect.width
                 let py = drawnImgRect.maxY - max(0.02, min(0.98, np.y)) * drawnImgRect.height
+                // Mini drag vector dashed line from start to target
+                if win.lastActionKind == "drag", let nfp = win.normFromPoint {
+                    let fx = drawnImgRect.minX + max(0.02, min(0.98, nfp.x)) * drawnImgRect.width
+                    let fy = drawnImgRect.maxY - max(0.02, min(0.98, nfp.y)) * drawnImgRect.height
+                    ctx.saveGState()
+                    ctx.setStrokeColor(win.effectColor.withAlphaComponent(0.92 * fade).cgColor)
+                    ctx.setLineWidth(compactCard ? 1.5 : 2.0)
+                    ctx.setLineDash(phase: CGFloat(-now * 20.0), lengths: [5.0, 3.5])
+                    ctx.beginPath()
+                    ctx.move(to: CGPoint(x: fx, y: fy))
+                    ctx.addLine(to: CGPoint(x: px, y: py))
+                    ctx.strokePath()
+                    ctx.setLineDash(phase: 0, lengths: [])
+                    ctx.setFillColor(win.effectColor.withAlphaComponent(0.95 * fade).cgColor)
+                    ctx.fillEllipse(in: CGRect(x: fx - 3, y: fy - 3, width: 6, height: 6))
+                    ctx.restoreGState()
+                }
                 // Expanding ripple
                 if fxAge < 0.9 {
                     let t = CGFloat(fxAge / 0.9)
@@ -926,6 +945,22 @@ final class PiPContentView: NSView {
                 }
                 // Mini AI vector cursor pointer
                 drawMiniCursor(ctx: ctx, tip: CGPoint(x: px, y: py), color: win.effectColor, alpha: fade, scale: compactCard ? 0.62 : 0.78)
+                // Mini wheel arrow badge
+                if (win.lastActionKind == "scroll" || win.lastActionKind == "wheel") && fxAge < 1.3 {
+                    let dirSym: String
+                    switch win.wheelDirection {
+                    case "up", "top": dirSym = "↑"
+                    case "left": dirSym = "←"
+                    case "right": dirSym = "→"
+                    default: dirSym = "↓"
+                    }
+                    let bAttrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: compactCard ? 9.5 : 11, weight: .bold),
+                        .foregroundColor: win.effectColor.withAlphaComponent(fade),
+                    ]
+                    NSAttributedString(string: dirSym, attributes: bAttrs)
+                        .draw(at: CGPoint(x: px + 11, y: py - 14))
+                }
             }
         }
 
@@ -1460,8 +1495,11 @@ final class PiPController: @unchecked Sendable {
         label: String,
         quartzPoint: CGPoint?,
         quartzRect: CGRect?,
+        fromQuartzPoint: CGPoint? = nil,
         winRect: CGRect?,
         relRect: CGRect?,
+        relFrom: CGPoint? = nil,
+        wheelDir: String = "",
         virtualDisplayHint: Bool,
         isBrowser: Bool,
         source: String
@@ -1533,13 +1571,17 @@ final class PiPController: @unchecked Sendable {
         switch kind {
         case "set", "input", "type":
             fxColor = NSColor(calibratedRed: 0.16, green: 0.78, blue: 0.55, alpha: 1.0)
-        case "scroll":
+        case "scroll", "wheel":
             fxColor = NSColor(calibratedRed: 0.66, green: 0.45, blue: 0.98, alpha: 1.0)
+        case "drag":
+            fxColor = NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.71, alpha: 1.0)
         case "menu":
             fxColor = NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.18, alpha: 1.0)
         default:
             fxColor = accentColor()
         }
+        entry.wheelDirection = wheelDir
+        entry.normFromPoint = nil
 
         if let rr = relRect, rr.width > 0, rr.height > 0 {
             entry.normRect = CGRect(
@@ -1549,6 +1591,9 @@ final class PiPController: @unchecked Sendable {
                 height: max(0.01, min(1, rr.height))
             )
             entry.normPoint = CGPoint(x: entry.normRect!.midX, y: entry.normRect!.midY)
+            if let rf = relFrom {
+                entry.normFromPoint = CGPoint(x: max(0, min(1, rf.x)), y: max(0, min(1, rf.y)))
+            }
             entry.effectColor = fxColor
             entry.effectStartTime = now
         } else if entry.windowBounds.width > 40 && entry.windowBounds.height > 40 {
@@ -1576,6 +1621,14 @@ final class PiPController: @unchecked Sendable {
                 let ny = (qp.y - wb.origin.y) / wb.height
                 if nx >= -0.05 && nx <= 1.05 && ny >= -0.05 && ny <= 1.05 {
                     entry.normPoint = CGPoint(x: max(0, min(1, nx)), y: max(0, min(1, ny)))
+                    updatedFx = true
+                }
+            }
+            if let fp = fromQuartzPoint {
+                let fnx = (fp.x - wb.origin.x) / wb.width
+                let fny = (fp.y - wb.origin.y) / wb.height
+                if fnx >= -0.05 && fnx <= 1.05 && fny >= -0.05 && fny <= 1.05 {
+                    entry.normFromPoint = CGPoint(x: max(0, min(1, fnx)), y: max(0, min(1, fny)))
                     updatedFx = true
                 }
             }

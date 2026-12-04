@@ -259,6 +259,16 @@ final class CursorVisualModel {
     // Click press micro-bounce
     var clickBounceStart: CFTimeInterval = -10
 
+    // Drag gesture visual state (Cocoa global coordinates)
+    var dragOrigin: CGPoint?
+    var dragEndTime: CFTimeInterval = -10
+    var dragFadeDuration: CFTimeInterval = 0.55
+    var isDragActive: Bool = false
+
+    // Scroll-wheel directional indicator state
+    var wheelDirection: String = ""
+    var wheelTime: CFTimeInterval = -10
+
     // Trail, ripples, highlight boxes, badge
     var trail: [TrailPoint] = []
     var ripples: [RippleEffect] = []
@@ -287,7 +297,16 @@ final class CursorVisualModel {
         return CGPoint(x: x, y: y)
     }
 
-    func handleEvent(kind: String, quartzPoint: CGPoint?, quartzRect: CGRect?, label: String, app: String, durationOverride: Double?) {
+    func handleEvent(
+        kind: String,
+        quartzPoint: CGPoint?,
+        quartzRect: CGRect?,
+        fromQuartzPoint: CGPoint? = nil,
+        wheelDir: String = "",
+        label: String,
+        app: String,
+        durationOverride: Double?
+    ) {
         guard config.enabled else { return }
         let now = CACurrentMediaTime()
 
@@ -309,8 +328,10 @@ final class CursorVisualModel {
         switch kind {
         case "set", "input":
             actionColor = NSColor(calibratedRed: 0.16, green: 0.78, blue: 0.55, alpha: 1.0)
-        case "scroll":
+        case "scroll", "wheel":
             actionColor = NSColor(calibratedRed: 0.66, green: 0.45, blue: 0.98, alpha: 1.0)
+        case "drag":
+            actionColor = NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.71, alpha: 1.0)
         case "menu":
             actionColor = NSColor(calibratedRed: 0.98, green: 0.62, blue: 0.18, alpha: 1.0)
         case "shot":
@@ -319,9 +340,14 @@ final class CursorVisualModel {
             actionColor = accent
         }
 
-        // Starting position: either current cursor or subtle nearby offset on first appearance
+        // Starting position: for drag use explicit fromQuartzPoint; else current cursor or nearby offset
         let startPt: CGPoint
-        if hasPosition && (now - lastActivityTime) < (config.idleTimeout + 2.0) {
+        if kind == "drag", let fp = fromQuartzPoint {
+            startPt = quartzPointToCocoa(fp)
+            currentPos = startPt
+            hasPosition = true
+            trail.removeAll()
+        } else if hasPosition && (now - lastActivityTime) < (config.idleTimeout + 2.0) {
             startPt = currentPos
         } else {
             startPt = CGPoint(x: dest.x - 42, y: dest.y + 32)
@@ -334,7 +360,20 @@ final class CursorVisualModel {
         let dy = dest.y - startPt.y
         let dist = hypot(dx, dy)
 
-        if dist >= 3.0 {
+        if kind == "drag", dist >= 3.0 {
+            let dur = durationOverride ?? min(0.85, max(0.24, Double(dist) / 900.0))
+            // Straight smooth drag trajectory matching real mouse-down drag vector
+            p0 = startPt
+            p1 = CGPoint(x: startPt.x + dx * 0.33, y: startPt.y + dy * 0.33)
+            p2 = CGPoint(x: startPt.x + dx * 0.67, y: startPt.y + dy * 0.67)
+            p3 = dest
+            animStart = now
+            animDuration = dur
+            animActive = true
+            dragOrigin = startPt
+            isDragActive = true
+            dragEndTime = now + dur
+        } else if dist >= 3.0 {
             let dur = durationOverride ?? min(0.42, max(0.16, Double(dist) / 1400.0))
             // Build natural subtle Bezier arc perpendicular to movement direction
             let nx = -dy / dist
@@ -347,9 +386,11 @@ final class CursorVisualModel {
             animStart = now
             animDuration = dur
             animActive = true
+            isDragActive = false
         } else {
             currentPos = dest
             animActive = false
+            isDragActive = false
         }
 
         // Effects triggered at arrival (or immediately for short hops)
@@ -367,9 +408,14 @@ final class CursorVisualModel {
             clickBounceStart = effectStart
             ripples.append(RippleEffect(center: dest, startTime: effectStart, duration: 0.62, maxRadius: 34, color: actionColor))
             ripples.append(RippleEffect(center: dest, startTime: effectStart + 0.09, duration: 0.56, maxRadius: 22, color: .white))
+        case "drag":
+            ripples.append(RippleEffect(center: startPt, startTime: now, duration: 0.45, maxRadius: 18, color: actionColor))
+            ripples.append(RippleEffect(center: dest, startTime: now + animDuration, duration: 0.58, maxRadius: 28, color: actionColor))
         case "set", "input":
             ripples.append(RippleEffect(center: dest, startTime: effectStart, duration: 0.55, maxRadius: 24, color: actionColor))
-        case "scroll":
+        case "scroll", "wheel":
+            wheelDirection = wheelDir.isEmpty ? "down" : wheelDir
+            wheelTime = now
             ripples.append(RippleEffect(center: dest, startTime: effectStart, duration: 0.55, maxRadius: 26, color: actionColor))
         case "shot":
             // Camera flash corner brackets are rendered via HighlightBox with kind == "shot"
@@ -401,6 +447,8 @@ final class CursorVisualModel {
 
     func hideNow() {
         animActive = false
+        isDragActive = false
+        dragOrigin = nil
         trail.removeAll()
         ripples.removeAll()
         boxes.removeAll()
@@ -419,6 +467,7 @@ final class CursorVisualModel {
             if rawT >= 1.0 {
                 currentPos = p3
                 animActive = false
+                isDragActive = false
             } else if rawT >= 0 {
                 currentPos = evalBezier(easeInOutCubic(rawT))
             }
@@ -431,6 +480,9 @@ final class CursorVisualModel {
                     trail.append(TrailPoint(point: currentPos, time: now))
                 }
             }
+        }
+        if dragOrigin != nil && !isDragActive && (now - dragEndTime) > dragFadeDuration {
+            dragOrigin = nil
         }
 
         // Prune aged trail points (0.58s lifetime)
@@ -466,22 +518,27 @@ final class CursorVisualModel {
 struct TargetVisibility {
     let foundOnScreen: Bool
     let resolvedWid: Int
+    let anchorWid: Int
+    let windowBounds: CGRect?
     let centerOccluded: Bool
     let fullyOccluded: Bool
 }
 
-/// 按 WindowServer 前到后真实 Z-order 检查目标窗口/控件是否被前台窗口遮挡。
+/// 按 WindowServer 前到后真实 Z-order 检查目标窗口/控件是否被外部前台窗口遮挡。
+/// 关键修复：绝不将目标进程自身（owner == targetPid）的子窗/悬浮条/工具提示误判为遮挡物！
 func inspectTargetVisibility(targetPid: Int, targetWid: Int, quartzPoint: CGPoint?, quartzRect: CGRect?) -> TargetVisibility {
     let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
-        return TargetVisibility(foundOnScreen: false, resolvedWid: targetWid, centerOccluded: false, fullyOccluded: false)
+        return TargetVisibility(foundOnScreen: false, resolvedWid: targetWid, anchorWid: targetWid, windowBounds: nil, centerOccluded: false, fullyOccluded: false)
     }
 
     let myPid = Int(getpid())
     let centerPt: CGPoint? = quartzPoint ?? quartzRect.map { CGPoint(x: $0.midX, y: $0.midY) }
 
-    var occluders: [CGRect] = []
+    var externalOccluders: [CGRect] = []
+    var samePidAbove: [(wid: Int, occluderCountAtHit: Int)] = []
     var fallbackPidWid: Int = 0
+    var fallbackPidBounds: CGRect?
     var fallbackPidOccluders: [CGRect] = []
 
     func checkSamples(against rects: [CGRect]) -> (center: Bool, all: Bool) {
@@ -502,6 +559,14 @@ func inspectTargetVisibility(targetPid: Int, targetWid: Int, quartzPoint: CGPoin
         return (centerCovered, allCovered)
     }
 
+    // Choose highest contiguous same-PID window above targetWid WITHOUT crossing any external app window
+    func bestAnchor(for baseWid: Int, occluderCount: Int) -> Int {
+        if let contiguous = samePidAbove.first(where: { $0.occluderCountAtHit == occluderCount }) {
+            return contiguous.wid
+        }
+        return baseWid
+    }
+
     for w in list {
         let owner = w[kCGWindowOwnerPID as String] as? Int ?? 0
         if owner == myPid { continue }
@@ -515,36 +580,42 @@ func inspectTargetVisibility(targetPid: Int, targetWid: Int, quartzPoint: CGPoin
         let wid = w[kCGWindowNumber as String] as? Int ?? 0
 
         if targetWid > 0 && wid == targetWid {
-            let occ = checkSamples(against: occluders)
-            return TargetVisibility(foundOnScreen: true, resolvedWid: wid, centerOccluded: occ.center, fullyOccluded: occ.all)
+            let occ = checkSamples(against: externalOccluders)
+            let anchor = bestAnchor(for: wid, occluderCount: externalOccluders.count)
+            return TargetVisibility(foundOnScreen: true, resolvedWid: wid, anchorWid: anchor, windowBounds: rect, centerOccluded: occ.center, fullyOccluded: occ.all)
         }
 
-        if targetWid <= 0 && targetPid > 0 && owner == targetPid {
-            let matchesPt = centerPt.map { rect.contains($0) } ?? false
-            let matchesRect = quartzRect.map { rect.intersects($0) } ?? false
-            if matchesPt || matchesRect {
-                let occ = checkSamples(against: occluders)
-                return TargetVisibility(foundOnScreen: true, resolvedWid: wid, centerOccluded: occ.center, fullyOccluded: occ.all)
-            }
-            if fallbackPidWid == 0 {
-                fallbackPidWid = wid
-                fallbackPidOccluders = occluders
+        if targetPid > 0 && owner == targetPid {
+            if targetWid <= 0 {
+                let matchesPt = centerPt.map { rect.contains($0) } ?? false
+                let matchesRect = quartzRect.map { rect.intersects($0) } ?? false
+                if matchesPt || matchesRect {
+                    let occ = checkSamples(against: externalOccluders)
+                    let anchor = bestAnchor(for: wid, occluderCount: externalOccluders.count)
+                    return TargetVisibility(foundOnScreen: true, resolvedWid: wid, anchorWid: anchor, windowBounds: rect, centerOccluded: occ.center, fullyOccluded: occ.all)
+                }
+                if fallbackPidWid == 0 {
+                    fallbackPidWid = wid
+                    fallbackPidBounds = rect
+                    fallbackPidOccluders = externalOccluders
+                }
+            } else {
+                // Same-app sibling/child/popover window sitting above targetWid -> never treat as external occluder!
+                samePidAbove.append((wid: wid, occluderCountAtHit: externalOccluders.count))
             }
             continue
         }
 
-        // Different app (or another window above targetWid) in front of our target -> counts as occluder
-        if targetWid > 0 || owner != targetPid {
-            occluders.append(rect)
-        }
+        // Only external applications' opaque normal-layer windows count as occluders
+        externalOccluders.append(rect)
     }
 
     if fallbackPidWid > 0 {
         let occ = checkSamples(against: fallbackPidOccluders)
-        return TargetVisibility(foundOnScreen: true, resolvedWid: fallbackPidWid, centerOccluded: occ.center, fullyOccluded: occ.all)
+        return TargetVisibility(foundOnScreen: true, resolvedWid: fallbackPidWid, anchorWid: fallbackPidWid, windowBounds: fallbackPidBounds, centerOccluded: occ.center, fullyOccluded: occ.all)
     }
 
-    return TargetVisibility(foundOnScreen: false, resolvedWid: 0, centerOccluded: true, fullyOccluded: true)
+    return TargetVisibility(foundOnScreen: false, resolvedWid: 0, anchorWid: 0, windowBounds: nil, centerOccluded: true, fullyOccluded: true)
 }
 
 func frontmostNormalWindowId() -> Int {
@@ -575,15 +646,21 @@ final class PassiveOverlayPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
+        // Explicitly disable floating panel elevation so level = .normal truly stays at WindowServer layer 0
+        isFloatingPanel = false
+        level = .normal
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
         ignoresMouseEvents = true
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
-        // Default to normal window level so order(.above, relativeTo: targetWid) sandwiches cleanly behind foreground windows
-        level = .normal
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
+
+    // Prevent AppKit from clamping overlay frames when moving/spanning across physical + virtual screens
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        return frameRect
     }
 }
 
@@ -703,17 +780,69 @@ final class CursorCanvasView: NSView {
             ctx.restoreGState()
         }
 
-        // 4. Dedicated AI Vector Cursor + Action Label Pill
+        // 3.5 Drag Gesture Vector Line + Origin Ring
+        if let dragStart = model.dragOrigin, model.hasPosition {
+            let dragFade: CGFloat
+            if model.isDragActive {
+                dragFade = 1.0
+            } else {
+                let postElapsed = max(0.0, now - model.dragEndTime)
+                dragFade = CGFloat(max(0.0, 1.0 - postElapsed / max(0.05, model.dragFadeDuration)))
+            }
+            if dragFade > 0.01 {
+                let pStart = toLocal(dragStart)
+                let pCur = toLocal(model.currentPos)
+                if bounds.insetBy(dx: -40, dy: -40).contains(pStart) || bounds.insetBy(dx: -40, dy: -40).contains(pCur) {
+                    let dragColor = NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.71, alpha: 1.0)
+                    ctx.saveGState()
+                    // Flowing dashed vector line from drag start to current tip
+                    ctx.setStrokeColor(dragColor.withAlphaComponent(0.88 * dragFade).cgColor)
+                    ctx.setLineWidth(2.4)
+                    ctx.setLineCap(.round)
+                    ctx.setLineDash(phase: CGFloat(-now * 28.0), lengths: [7.0, 5.0])
+                    ctx.beginPath()
+                    ctx.move(to: pStart)
+                    ctx.addLine(to: pCur)
+                    ctx.strokePath()
+
+                    // Origin anchor dot + outer ring
+                    ctx.setLineDash(phase: 0, lengths: [])
+                    ctx.setFillColor(dragColor.withAlphaComponent(0.92 * dragFade).cgColor)
+                    ctx.fillEllipse(in: CGRect(x: pStart.x - 4.5, y: pStart.y - 4.5, width: 9, height: 9))
+                    ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.9 * dragFade).cgColor)
+                    ctx.setLineWidth(1.4)
+                    ctx.strokeEllipse(in: CGRect(x: pStart.x - 7.5, y: pStart.y - 7.5, width: 15, height: 15))
+                    ctx.restoreGState()
+                }
+            }
+        }
+
+        // 4. Dedicated AI Vector Cursor + Wheel Pill + Action Label Pill
         if model.hasPosition {
             let localTip = toLocal(model.currentPos)
             if bounds.insetBy(dx: -240, dy: -120).contains(localTip) {
-                var scale: CGFloat = 1.0
+                var scale: CGFloat = model.isDragActive ? 0.86 : 1.0
                 let bounceElapsed = now - model.clickBounceStart
                 if bounceElapsed >= 0 && bounceElapsed < 0.22 {
                     let bt = CGFloat(bounceElapsed / 0.22)
                     scale = 1.0 - 0.16 * sin(bt * .pi)
                 }
+                if model.isDragActive {
+                    // Active drag press ring around cursor hotspot
+                    ctx.saveGState()
+                    let dragColor = NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.71, alpha: 0.85)
+                    ctx.setStrokeColor(dragColor.cgColor)
+                    ctx.setLineWidth(2.0)
+                    ctx.strokeEllipse(in: CGRect(x: localTip.x - 10, y: localTip.y - 10, width: 20, height: 20))
+                    ctx.restoreGState()
+                }
                 drawAICursor(ctx: ctx, tip: localTip, accent: accent, scale: scale)
+
+                let wheelAge = now - model.wheelTime
+                if wheelAge >= 0 && wheelAge < 1.1 {
+                    let wFade: CGFloat = wheelAge < 0.75 ? 1.0 : CGFloat(max(0.0, 1.0 - (wheelAge - 0.75) / 0.35))
+                    drawWheelIndicator(ctx: ctx, tip: localTip, direction: model.wheelDirection, phase: CGFloat(wheelAge * 9.0), fade: wFade)
+                }
 
                 if model.config.showLabel && !model.labelText.isEmpty && (now - model.badgeTime) < (model.config.idleTimeout + 0.5) {
                     drawActionBadge(ctx: ctx, tip: localTip, text: model.labelText, accent: accent)
@@ -847,6 +976,52 @@ final class CursorCanvasView: NSView {
         ctx.fillEllipse(in: dotRect)
 
         attrStr.draw(at: CGPoint(x: pillRect.minX + 18, y: pillRect.midY - textSize.height / 2 + 0.5))
+        ctx.restoreGState()
+    }
+
+    private func drawWheelIndicator(ctx: CGContext, tip: CGPoint, direction: String, phase: CGFloat, fade: CGFloat) {
+        let dir = direction.lowercased()
+        let isHoriz = (dir == "left" || dir == "right")
+        let w: CGFloat = isHoriz ? 30 : 18
+        let h: CGFloat = isHoriz ? 18 : 28
+        let rect = CGRect(x: tip.x + 20, y: tip.y - 22, width: w, height: h)
+        let path = CGPath(roundedRect: rect, cornerWidth: min(w, h) / 2, cornerHeight: min(w, h) / 2, transform: nil)
+        let wheelColor = NSColor(calibratedRed: 0.66, green: 0.45, blue: 0.98, alpha: 1.0)
+        let pulse = sin(phase) * 2.5
+
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor(calibratedRed: 0.07, green: 0.09, blue: 0.14, alpha: 0.88 * fade).cgColor)
+        ctx.fillPath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(wheelColor.withAlphaComponent(0.85 * fade).cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.strokePath()
+
+        let sym: String
+        var ox: CGFloat = 0
+        var oy: CGFloat = 0
+        switch dir {
+        case "up", "top":
+            sym = "↑"
+            oy = abs(pulse)
+        case "left":
+            sym = "←"
+            ox = -abs(pulse)
+        case "right":
+            sym = "→"
+            ox = abs(pulse)
+        default:
+            sym = "↓"
+            oy = -abs(pulse)
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .bold),
+            .foregroundColor: wheelColor.withAlphaComponent(fade),
+        ]
+        let s = NSAttributedString(string: sym, attributes: attrs)
+        let sz = s.size()
+        s.draw(at: CGPoint(x: rect.midX - sz.width / 2 + ox, y: rect.midY - sz.height / 2 + oy + 0.5))
         ctx.restoreGState()
     }
 }
@@ -1126,9 +1301,12 @@ final class OverlayController: NSObject {
     var renderTimer: Timer?
     var watchdogTimer: Timer?
     var panelsShown: Bool = false
+    var currentTargetPid: Int = 0
     var currentTargetWid: Int = 0
+    var currentAnchorWid: Int = 0
     var orderedTargetWid: Int = -1
     var orderedLayerMode: String = ""
+    var lastZOrderSyncTime: CFTimeInterval = -10
     // Last operated target window (retained even when occluded so clicking status capsule jumps directly to it)
     var lastActivePid: Int = 0
     var lastActiveWid: Int = 0
@@ -1776,12 +1954,25 @@ final class OverlayController: NSObject {
         }
     }
 
-    func showPanelsIfNeeded() {
+    /// 检查所有透明覆层面板是否仍紧贴在 anchorWid 正上方，防止目标窗被点击置顶或弹出子窗后反超遮住 AI 光标。
+    private func panelNeedsReorderAbove(panel: PassiveOverlayPanel, anchorWid: Int) -> Bool {
+        let panelWid = panel.windowNumber
+        guard panelWid > 0, anchorWid > 0 else { return true }
+        guard let aboveList = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow, .excludeDesktopElements], CGWindowID(anchorWid)) as? [[String: Any]] else {
+            return true
+        }
+        // If panelWid is NOT listed among windows above anchorWid, the target window overtook our overlay!
+        let foundAbove = aboveList.contains { ($0[kCGWindowNumber as String] as? Int ?? 0) == panelWid }
+        return !foundAbove
+    }
+
+    func showPanelsIfNeeded(forceZCheck: Bool = false) {
         let mode = model.config.layerMode
         if mode == "always_top" {
             let topLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) - 1)
             if !panelsShown || orderedLayerMode != mode {
                 for item in panels {
+                    item.panel.isFloatingPanel = false
                     item.panel.level = topLevel
                     item.panel.orderFrontRegardless()
                 }
@@ -1792,19 +1983,35 @@ final class OverlayController: NSObject {
             return
         }
 
-        // Default "window" / "visible_only": strictly normal level sandwiched right above currentTargetWid
-        guard currentTargetWid > 0 else {
+        // Default "window" / "visible_only": strictly normal level (layer 0) sandwiched right above anchorWid
+        let anchorWid = currentAnchorWid > 0 ? currentAnchorWid : currentTargetWid
+        guard anchorWid > 0 else {
             hidePanelsIfNeeded()
             return
         }
-        if !panelsShown || orderedLayerMode != mode || orderedTargetWid != currentTargetWid {
+
+        let now = CACurrentMediaTime()
+        var needsReorder = !panelsShown || orderedLayerMode != mode || orderedTargetWid != anchorWid
+        if !needsReorder && (forceZCheck || (now - lastZOrderSyncTime) >= 0.14) {
+            lastZOrderSyncTime = now
             for item in panels {
+                if panelNeedsReorderAbove(panel: item.panel, anchorWid: anchorWid) {
+                    needsReorder = true
+                    break
+                }
+            }
+        }
+
+        if needsReorder {
+            lastZOrderSyncTime = now
+            for item in panels {
+                item.panel.isFloatingPanel = false
                 item.panel.level = .normal
-                item.panel.order(.above, relativeTo: currentTargetWid)
+                item.panel.order(.above, relativeTo: anchorWid)
             }
             panelsShown = true
             orderedLayerMode = mode
-            orderedTargetWid = currentTargetWid
+            orderedTargetWid = anchorWid
         }
     }
 
@@ -2157,6 +2364,11 @@ final class OverlayController: NSObject {
                let y = (obj["y"] as? NSNumber)?.doubleValue {
                 qPt = CGPoint(x: x, y: y)
             }
+            var fromQPt: CGPoint?
+            if let fx = (obj["fromX"] as? NSNumber)?.doubleValue,
+               let fy = (obj["fromY"] as? NSNumber)?.doubleValue {
+                fromQPt = CGPoint(x: fx, y: fy)
+            }
             var qRect: CGRect?
             if let arr = obj["rect"] as? [NSNumber], arr.count == 4 {
                 qRect = CGRect(
@@ -2184,13 +2396,18 @@ final class OverlayController: NSObject {
                     height: arr[3].doubleValue
                 )
             }
+            var relFrom: CGPoint?
+            if let arr = obj["relFrom"] as? [NSNumber], arr.count == 2 {
+                relFrom = CGPoint(x: arr[0].doubleValue, y: arr[1].doubleValue)
+            }
+            let wheelDir = (obj["direction"] as? String ?? obj["wheelDir"] as? String ?? "").lowercased()
             let label = obj["label"] as? String ?? ""
             let app = obj["app"] as? String ?? ""
             let title = obj["title"] as? String ?? ""
             let source = obj["source"] as? String ?? "mac"
             let virtualDisplay = (obj["virtualDisplay"] as? Bool) ?? false
             let isBrowser = (obj["browser"] as? Bool) ?? false
-            let silentCursor = (obj["silentCursor"] as? Bool) ?? false
+            var silentCursor = (obj["silentCursor"] as? Bool) ?? false
             let dur = (obj["duration"] as? NSNumber)?.doubleValue
             var targetPid = (obj["pid"] as? NSNumber)?.intValue ?? 0
             let targetWid = (obj["wid"] as? NSNumber)?.intValue ?? 0
@@ -2208,30 +2425,104 @@ final class OverlayController: NSObject {
             if targetWid > 0 { lastActiveWid = targetWid }
             if !app.isEmpty { lastActiveApp = app }
 
+            // Project relRect -> global Quartz coordinates when a browser/virtual-origin window
+            // is currently displayed on a physical screen so the native main-screen cursor renders too!
+            let isPassiveInspect = (kind == "inspect" || kind == "status")
+            if qPt == nil && qRect == nil && !isPassiveInspect, let rr = relRect {
+                let meta = resolveWindowMetadata(
+                    pid: targetPid,
+                    wid: targetWid,
+                    fallbackApp: app,
+                    fallbackTitle: title,
+                    hintPoint: nil,
+                    hintRect: nil
+                )
+                let liveBounds = (winRect != nil && winRect!.width > 40 && winRect!.height > 40)
+                    ? winRect
+                    : meta?.bounds
+                if let wb = liveBounds, wb.width > 40, wb.height > 40 {
+                    winRect = wb
+                    if !isWindowRectOutsidePhysicalOrOnVirtual(wb) {
+                        // Prefer exact viewport/chromeOffset if provided by quiet-browser
+                        if let co = obj["chromeOffset"] as? [String: Any],
+                           let leftOff = (co["left"] as? NSNumber)?.doubleValue,
+                           let topOff = (co["top"] as? NSNumber)?.doubleValue,
+                           let vw = (co["viewportW"] as? NSNumber)?.doubleValue, vw > 20,
+                           let vh = (co["viewportH"] as? NSNumber)?.doubleValue, vh > 20,
+                           let vx = (co["rectX"] as? NSNumber)?.doubleValue,
+                           let vy = (co["rectY"] as? NSNumber)?.doubleValue,
+                           let vrw = (co["rectW"] as? NSNumber)?.doubleValue,
+                           let vrh = (co["rectH"] as? NSNumber)?.doubleValue {
+                            let contentW = max(20.0, Double(wb.width) - leftOff * 2.0)
+                            let contentH = max(20.0, Double(wb.height) - topOff)
+                            let sx = contentW / vw
+                            let sy = contentH / vh
+                            qRect = CGRect(
+                                x: Double(wb.origin.x) + leftOff + vx * sx,
+                                y: Double(wb.origin.y) + topOff + vy * sy,
+                                width: max(8.0, vrw * sx),
+                                height: max(8.0, vrh * sy)
+                            )
+                            if let fvx = (co["fromX"] as? NSNumber)?.doubleValue,
+                               let fvy = (co["fromY"] as? NSNumber)?.doubleValue {
+                                fromQPt = CGPoint(
+                                    x: Double(wb.origin.x) + leftOff + fvx * sx,
+                                    y: Double(wb.origin.y) + topOff + fvy * sy
+                                )
+                            }
+                        } else {
+                            qRect = CGRect(
+                                x: wb.origin.x + rr.origin.x * wb.width,
+                                y: wb.origin.y + rr.origin.y * wb.height,
+                                width: max(8.0, rr.size.width * wb.width),
+                                height: max(8.0, rr.size.height * wb.height)
+                            )
+                            if let rf = relFrom {
+                                fromQPt = CGPoint(
+                                    x: wb.origin.x + rf.x * wb.width,
+                                    y: wb.origin.y + rf.y * wb.height
+                                )
+                            }
+                        }
+                        // Window is live on a physical screen: allow native main-screen AI cursor!
+                        silentCursor = false
+                    }
+                }
+            }
+
             let mode = model.config.layerMode
             var suppressedByOcclusion = silentCursor
             var resolvedWid = targetWid
+            var anchorWid = targetWid
             if !silentCursor && mode != "always_top" {
                 if targetWid > 0 || targetPid > 0 {
                     let vis = inspectTargetVisibility(targetPid: targetPid, targetWid: targetWid, quartzPoint: qPt, quartzRect: qRect)
                     if vis.resolvedWid > 0 {
                         lastActiveWid = vis.resolvedWid
                         resolvedWid = vis.resolvedWid
+                        anchorWid = vis.anchorWid > 0 ? vis.anchorWid : vis.resolvedWid
                     }
                     let shouldSuppress = !vis.foundOnScreen
                         || vis.fullyOccluded
                         || (mode == "visible_only" && vis.centerOccluded)
                     if shouldSuppress || vis.resolvedWid <= 0 {
                         suppressedByOcclusion = true
+                        currentTargetPid = 0
                         currentTargetWid = 0
+                        currentAnchorWid = 0
                         model.hideNow()
                         hidePanelsIfNeeded()
                     } else {
+                        currentTargetPid = targetPid
                         currentTargetWid = vis.resolvedWid
+                        currentAnchorWid = anchorWid
                     }
                 } else {
                     // Unbound raw event (no pid/wid): sandwich above frontmost window rather than topmost
-                    currentTargetWid = frontmostNormalWindowId()
+                    let fWid = frontmostNormalWindowId()
+                    currentTargetPid = 0
+                    currentTargetWid = fWid
+                    currentAnchorWid = fWid
                 }
             }
 
@@ -2245,8 +2536,11 @@ final class OverlayController: NSObject {
                 label: label,
                 quartzPoint: qPt,
                 quartzRect: qRect,
+                fromQuartzPoint: fromQPt,
                 winRect: winRect,
                 relRect: relRect,
+                relFrom: relFrom,
+                wheelDir: wheelDir,
                 virtualDisplayHint: virtualDisplay,
                 isBrowser: isBrowser,
                 source: source
@@ -2266,9 +2560,18 @@ final class OverlayController: NSObject {
             }
 
             if !suppressedByOcclusion && !silentCursor {
-                model.handleEvent(kind: kind, quartzPoint: qPt, quartzRect: qRect, label: label, app: app, durationOverride: dur)
+                model.handleEvent(
+                    kind: kind,
+                    quartzPoint: qPt,
+                    quartzRect: qRect,
+                    fromQuartzPoint: fromQPt,
+                    wheelDir: wheelDir,
+                    label: label,
+                    app: app,
+                    durationOverride: dur
+                )
                 if model.isVisible {
-                    showPanelsIfNeeded()
+                    showPanelsIfNeeded(forceZCheck: true)
                     for item in panels { item.view.needsDisplay = true }
                 }
             }
@@ -2278,6 +2581,7 @@ final class OverlayController: NSObject {
                 "occluded": suppressedByOcclusion,
                 "layerMode": mode,
                 "targetWid": currentTargetWid,
+                "anchorWid": currentAnchorWid,
                 "enabled": model.config.enabled,
                 "statusVisible": statusShown,
                 "pipVisible": pip.isVisible,
