@@ -10,13 +10,20 @@ namespace QuietComputerUse.DesktopMcp
         public AutomationElement Element { get; private set; }
         public string Description { get; private set; }
         public int Pid { get; private set; }
+        public IntPtr WindowHwnd { get; private set; }
 
         public ElementEntry(string refId, AutomationElement element, string description, int pid)
+            : this(refId, element, description, pid, IntPtr.Zero)
+        {
+        }
+
+        public ElementEntry(string refId, AutomationElement element, string description, int pid, IntPtr windowHwnd)
         {
             RefId = refId;
             Element = element;
             Description = description ?? string.Empty;
             Pid = pid;
+            WindowHwnd = windowHwnd;
         }
     }
 
@@ -33,6 +40,11 @@ namespace QuietComputerUse.DesktopMcp
 
         public string Register(AutomationElement el, string desc, int pid)
         {
+            return Register(el, desc, pid, IntPtr.Zero);
+        }
+
+        public string Register(AutomationElement el, string desc, int pid, IntPtr windowHwnd)
+        {
             if (el == null)
             {
                 return string.Empty;
@@ -40,7 +52,7 @@ namespace QuietComputerUse.DesktopMcp
             _seq++;
             string key = "a" + _seq.ToString();
             string refId = "@" + key;
-            _entries[key] = new ElementEntry(refId, el, desc, pid);
+            _entries[key] = new ElementEntry(refId, el, desc, pid, windowHwnd);
             return refId;
         }
 

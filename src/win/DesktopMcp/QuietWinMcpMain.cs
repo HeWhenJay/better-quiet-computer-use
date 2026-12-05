@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Principal;
 using System.Text;
+using System.Web.Script.Serialization;
 using System.Windows.Automation;
 using QuietComputerUse.Common;
 
@@ -16,6 +17,9 @@ namespace QuietComputerUse.DesktopMcp
         private static readonly ElementRegistry Registry = new ElementRegistry();
         private static readonly UiaTreeBuilder TreeBuilder = new UiaTreeBuilder(Registry);
         private static readonly UiaActionExecutor ActionExecutor = new UiaActionExecutor(Registry);
+        private static bool _cursorEnabled = true;
+
+        internal static bool IsCursorEnabled { get { return _cursorEnabled; } }
 
         [STAThread]
         public static int Main(string[] args)
@@ -32,7 +36,7 @@ namespace QuietComputerUse.DesktopMcp
             McpStdioServer server = new McpStdioServer(
                 "quiet-win",
                 "2.1.0",
-                "Zero-intrusion Windows UI Automation MCP. Loop: apps -> windows -> tree/find -> press/set/menu/scroll/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
+                "Zero-intrusion Windows UI Automation MCP. Loop: apps -> windows -> tree/find/ocr_find -> press/set/menu/scroll/drag/batch/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
                 tools,
                 DispatchTool);
 
@@ -68,6 +72,10 @@ namespace QuietComputerUse.DesktopMcp
                     return HandleTree(args);
                 case "find":
                     return HandleFind(args);
+                case "batch":
+                    return HandleBatch(args);
+                case "ocr_find":
+                    return HandleOcrFind(args);
                 case "press":
                     return HandlePress(args);
                 case "set":
@@ -76,8 +84,16 @@ namespace QuietComputerUse.DesktopMcp
                     return HandleMenu(args);
                 case "scroll":
                     return HandleScroll(args);
+                case "drag":
+                    return HandleDrag(args);
                 case "shot":
                     return HandleShot(args);
+                case "cursor":
+                    return HandleCursor(args);
+                case "control":
+                    return HandleControl(args);
+                case "pip":
+                    return HandlePip(args);
                 default:
                     return McpStdioServer.TextResult("ERROR: unknown tool " + name, true);
             }
@@ -102,8 +118,13 @@ namespace QuietComputerUse.DesktopMcp
                 return McpStdioServer.TextResult("ERROR: pid is required (see `apps`)", true);
             }
             int limit = McpStdioServer.GetInt(args, "limit", 300);
-            int depth = McpStdioServer.GetInt(args, "depth", 12);
-            string res = TreeBuilder.BuildTree(pid, windowArg, limit, depth);
+            int depth = McpStdioServer.GetInt(args, "max_depth", 0);
+            if (depth <= 0)
+            {
+                depth = McpStdioServer.GetInt(args, "depth", 12);
+            }
+            bool interactiveOnly = McpStdioServer.GetBool(args, "interactive_only", false);
+            string res = TreeBuilder.BuildTree(pid, windowArg, limit, depth, interactiveOnly);
             return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
         }
 
@@ -118,15 +139,71 @@ namespace QuietComputerUse.DesktopMcp
             string query = McpStdioServer.GetString(args, "query", string.Empty);
             string role = McpStdioServer.GetString(args, "role", string.Empty);
             int limit = McpStdioServer.GetInt(args, "limit", 30);
-            string res = TreeBuilder.FindElements(pid, windowArg, new FindElementsQuery(query, role, limit));
+            bool resetRefs = McpStdioServer.GetBool(args, "reset_refs", true);
+            bool actionable = McpStdioServer.GetBool(args, "actionable", false);
+
+            string res = TreeBuilder.FindElements(
+                pid,
+                windowArg,
+                new FindElementsQuery(query, role, limit, resetRefs, actionable));
             return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+        }
+
+        private static Dictionary<string, object> HandleBatch(Dictionary<string, object> args)
+        {
+            bool hasFailure;
+            string res = BatchExecutor.ExecuteBatch(args, TreeBuilder, ActionExecutor, Registry, out hasFailure);
+            return McpStdioServer.TextResult(res, hasFailure);
+        }
+
+        private static Dictionary<string, object> HandleOcrFind(Dictionary<string, object> args)
+        {
+            int pid = McpStdioServer.GetInt(args, "pid", 0);
+            long windowArg = McpStdioServer.GetLong(args, "window", 0);
+            if (pid <= 0 && windowArg < 65536L)
+            {
+                return McpStdioServer.TextResult("ERROR: pid is required (see `apps`)", true);
+            }
+
+            string query = McpStdioServer.GetString(args, "query", string.Empty);
+            int matchIndex = McpStdioServer.GetInt(args, "match_index", 0);
+            bool resolveAx = McpStdioServer.GetBool(args, "resolve_ax", true);
+            bool highlight = McpStdioServer.GetBool(args, "highlight", true);
+            int limit = McpStdioServer.GetInt(args, "limit", 15);
+
+            OcrFindOutcome outcome = LocalOcrRecognizer.ExecuteOcrFind(
+                Registry,
+                pid,
+                windowArg,
+                query,
+                matchIndex,
+                resolveAx,
+                highlight,
+                limit);
+
+            if (!string.IsNullOrEmpty(outcome.Error))
+            {
+                return McpStdioServer.TextResult(outcome.Error, true);
+            }
+            return McpStdioServer.TextResult(outcome.Text, false);
         }
 
         private static Dictionary<string, object> HandlePress(Dictionary<string, object> args)
         {
-            string refId = McpStdioServer.GetString(args, "ref", string.Empty);
-            string action = McpStdioServer.GetString(args, "action", string.Empty);
-            string res = ActionExecutor.Press(refId, action);
+            PressRequest req = new PressRequest();
+            req.RefId = McpStdioServer.GetString(args, "ref", string.Empty);
+            req.Action = McpStdioServer.GetString(args, "action", string.Empty);
+            req.Expect = McpStdioServer.GetString(args, "expect", string.Empty);
+            req.FallbackClick = McpStdioServer.GetBool(args, "fallback_click", true);
+            req.Pid = McpStdioServer.GetInt(args, "pid", 0);
+            req.WindowArg = McpStdioServer.GetLong(args, "window", 0);
+            req.X = McpStdioServer.GetNullableDouble(args, "x");
+            req.Y = McpStdioServer.GetNullableDouble(args, "y");
+            req.CoordSpace = McpStdioServer.GetString(args, "coord_space", "window");
+            req.Button = McpStdioServer.GetString(args, "button", "left");
+            req.ClickCount = McpStdioServer.GetInt(args, "click_count", 1);
+
+            string res = ActionExecutor.Press(req);
             return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
         }
 
@@ -134,7 +211,8 @@ namespace QuietComputerUse.DesktopMcp
         {
             string refId = McpStdioServer.GetString(args, "ref", string.Empty);
             string text = McpStdioServer.GetString(args, "text", string.Empty);
-            string res = ActionExecutor.SetValue(refId, text);
+            string expect = McpStdioServer.GetString(args, "expect", string.Empty);
+            string res = ActionExecutor.SetValue(refId, text, expect);
             return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
         }
 
@@ -153,10 +231,48 @@ namespace QuietComputerUse.DesktopMcp
 
         private static Dictionary<string, object> HandleScroll(Dictionary<string, object> args)
         {
-            string refId = McpStdioServer.GetString(args, "ref", string.Empty);
-            double? toVal = McpStdioServer.GetNullableDouble(args, "to");
-            string direction = McpStdioServer.GetString(args, "direction", string.Empty);
-            string res = ActionExecutor.Scroll(refId, toVal, direction);
+            ScrollRequest req = new ScrollRequest();
+            req.RefId = McpStdioServer.GetString(args, "ref", string.Empty);
+            req.Pid = McpStdioServer.GetInt(args, "pid", 0);
+            req.WindowArg = McpStdioServer.GetLong(args, "window", 0);
+            req.ToNormalized = McpStdioServer.GetNullableDouble(args, "to");
+            req.Direction = McpStdioServer.GetString(args, "direction", "down");
+            req.Mode = McpStdioServer.GetString(args, "mode", "uia");
+            req.Axis = McpStdioServer.GetString(args, "axis", "vertical");
+            req.Amount = McpStdioServer.GetNullableDouble(args, "amount");
+            double? pxVal = McpStdioServer.GetNullableDouble(args, "pixels");
+            if (pxVal.HasValue)
+            {
+                req.Pixels = (int)Math.Round(pxVal.Value);
+            }
+            req.X = McpStdioServer.GetNullableDouble(args, "x");
+            req.Y = McpStdioServer.GetNullableDouble(args, "y");
+            req.CoordSpace = McpStdioServer.GetString(args, "coord_space", "window");
+
+            string res = ActionExecutor.Scroll(req);
+            return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+        }
+
+        private static Dictionary<string, object> HandleDrag(Dictionary<string, object> args)
+        {
+            DragRequest req = new DragRequest();
+            req.Pid = McpStdioServer.GetInt(args, "pid", 0);
+            req.WindowArg = McpStdioServer.GetLong(args, "window", 0);
+            req.FromRef = McpStdioServer.GetString(args, "from_ref", string.Empty);
+            req.ToRef = McpStdioServer.GetString(args, "to_ref", string.Empty);
+            req.FromX = McpStdioServer.GetNullableDouble(args, "from_x");
+            req.FromY = McpStdioServer.GetNullableDouble(args, "from_y");
+            req.ToX = McpStdioServer.GetNullableDouble(args, "to_x");
+            req.ToY = McpStdioServer.GetNullableDouble(args, "to_y");
+            req.DeltaX = McpStdioServer.GetNullableDouble(args, "dx");
+            req.DeltaY = McpStdioServer.GetNullableDouble(args, "dy");
+            req.CoordSpace = McpStdioServer.GetString(args, "coord_space", "window");
+            req.Button = McpStdioServer.GetString(args, "button", "left");
+            req.HoldMs = McpStdioServer.GetInt(args, "hold_ms", 40);
+            req.DurationMs = McpStdioServer.GetInt(args, "duration_ms", 260);
+            req.Steps = McpStdioServer.GetInt(args, "steps", 12);
+
+            string res = ActionExecutor.Drag(req);
             return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
         }
 
@@ -177,15 +293,18 @@ namespace QuietComputerUse.DesktopMcp
                 return McpStdioServer.TextResult(error, true);
             }
 
+            int effectivePid = pid > 0 ? pid : ResolvePidFromHwnd(hWnd);
             string customPath = McpStdioServer.GetString(args, "path", string.Empty);
-            bool runOcr = McpStdioServer.GetBool(args, "ocr", false);
+            bool runOcrBoxes = McpStdioServer.GetBool(args, "ocr_boxes", false);
+            bool runOcr = McpStdioServer.GetBool(args, "ocr", false) || runOcrBoxes;
 
-            CaptureResult capture = WindowCapturer.CaptureWindow(hWnd, pid, customPath);
+            CaptureResult capture = WindowCapturer.CaptureWindow(hWnd, effectivePid, customPath);
             if (!capture.Ok)
             {
                 return McpStdioServer.TextResult(capture.Error, true);
             }
 
+            CursorReporter.ReportWindowAction("shot", effectivePid, hWnd, "静默截图");
             string summary = string.Format(
                 "saved: {0} (wid={1} 0x{2:X}, {3}x{4}, silent, not raised)",
                 capture.SavedPath,
@@ -194,18 +313,225 @@ namespace QuietComputerUse.DesktopMcp
                 capture.Width,
                 capture.Height);
 
-            if (runOcr)
+            if (!runOcr)
             {
-                string extracted = LocalOcrRecognizer.RecognizeBgra(capture.BgraPixels, capture.Width, capture.Height);
-                return McpStdioServer.TextResult(summary + "\n--- OCR ---\n" + extracted, false);
+                return McpStdioServer.TextResult(summary, false);
             }
-            return McpStdioServer.TextResult(summary, false);
+
+            if (runOcrBoxes)
+            {
+                Win32Native.RECT winRect;
+                Win32Native.GetWindowRect(hWnd, out winRect);
+                string ocrErr;
+                List<OcrBox> boxes = LocalOcrRecognizer.RecognizeBoxesBgra(
+                    capture.BgraPixels,
+                    capture.Width,
+                    capture.Height,
+                    winRect.Left,
+                    winRect.Top,
+                    out ocrErr);
+                string boxText = string.IsNullOrEmpty(ocrErr)
+                    ? LocalOcrRecognizer.FormatBoxes(boxes)
+                    : ocrErr;
+                return McpStdioServer.TextResult(summary + "\n--- OCR BOXES ---\n" + boxText, false);
+            }
+
+            string extracted = LocalOcrRecognizer.RecognizeBgra(capture.BgraPixels, capture.Width, capture.Height);
+            return McpStdioServer.TextResult(summary + "\n--- OCR ---\n" + extracted, false);
+        }
+
+        private static Dictionary<string, object> HandleCursor(Dictionary<string, object> args)
+        {
+            string action = McpStdioServer.GetString(args, "action", "status").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(action))
+            {
+                action = "status";
+            }
+
+            switch (action)
+            {
+                case "on":
+                case "enable":
+                {
+                    _cursorEnabled = true;
+                    Dictionary<string, object> cmd = new Dictionary<string, object>();
+                    cmd["cmd"] = "config";
+                    cmd["enabled"] = true;
+                    Dictionary<string, object> reply = CursorPipeClient.SendCommand(cmd, true);
+                    return McpStdioServer.TextResult(
+                        "ok: visual cursor enabled; daemon=" + FormatPipeReply(reply, "unavailable"),
+                        false);
+                }
+                case "off":
+                case "disable":
+                {
+                    _cursorEnabled = false;
+                    Dictionary<string, object> cmd = new Dictionary<string, object>();
+                    cmd["cmd"] = "config";
+                    cmd["enabled"] = false;
+                    Dictionary<string, object> reply = CursorPipeClient.SendCommand(cmd, false);
+                    return McpStdioServer.TextResult(
+                        "ok: visual cursor disabled; daemon=" + FormatPipeReply(reply, "not running"),
+                        false);
+                }
+                case "hide":
+                {
+                    Dictionary<string, object> cmd = new Dictionary<string, object>();
+                    cmd["cmd"] = "hide";
+                    Dictionary<string, object> reply = CursorPipeClient.SendCommand(cmd, false);
+                    return McpStdioServer.TextResult(
+                        "ok: visual cursor hidden; daemon=" + FormatPipeReply(reply, "not running"),
+                        false);
+                }
+                case "quit":
+                case "stop":
+                {
+                    Dictionary<string, object> cmd = new Dictionary<string, object>();
+                    cmd["cmd"] = "quit";
+                    Dictionary<string, object> reply = CursorPipeClient.SendCommand(cmd, false);
+                    return McpStdioServer.TextResult(
+                        "ok: visual cursor daemon stopped; reply=" + FormatPipeReply(reply, "not running"),
+                        false);
+                }
+                case "config":
+                {
+                    Dictionary<string, object> cmd = BuildCursorConfigCommand(args);
+                    Dictionary<string, object> reply = CursorPipeClient.SendCommand(cmd, true);
+                    return McpStdioServer.TextResult(
+                        "ok: cursor config updated; daemon=" + FormatPipeReply(reply, "unavailable"),
+                        false);
+                }
+                case "status":
+                {
+                    Dictionary<string, object> ping = new Dictionary<string, object>();
+                    ping["cmd"] = "ping";
+                    Dictionary<string, object> reply = CursorPipeClient.SendCommand(ping, false);
+                    string text = string.Format(
+                        "enabled: {0}\npipe: {1}\ndaemon: {2}",
+                        _cursorEnabled,
+                        IpcPaths.GetCursorPipeFullPath(),
+                        FormatPipeReply(reply, "not running"));
+                    return McpStdioServer.TextResult(text, false);
+                }
+                default:
+                    return McpStdioServer.TextResult(
+                        "ERROR: unknown cursor action '" + action + "'; supported: status, on, off, hide, config, quit",
+                        true);
+            }
+        }
+
+        private static Dictionary<string, object> BuildCursorConfigCommand(Dictionary<string, object> args)
+        {
+            Dictionary<string, object> cmd = new Dictionary<string, object>();
+            cmd["cmd"] = "config";
+
+            string color = McpStdioServer.GetString(args, "color", string.Empty).Trim();
+            if (string.IsNullOrEmpty(color))
+            {
+                color = McpStdioServer.GetString(args, "accentHex", string.Empty).Trim();
+            }
+            if (!string.IsNullOrEmpty(color)) cmd["color"] = color;
+
+            CopyBoolArg(args, "show_label", cmd, "showLabel");
+            CopyBoolArg(args, "show_trail", cmd, "showTrail");
+            CopyBoolArg(args, "show_box", cmd, "showBox");
+            CopyBoolArg(args, "show_status", cmd, "showStatus");
+            CopyBoolArg(args, "reset_status_position", cmd, "resetStatusPosition");
+            CopyBoolArg(args, "esc_abort", cmd, "escAbort");
+
+            string layerMode = McpStdioServer.GetString(args, "layer_mode", string.Empty).Trim();
+            if (!string.IsNullOrEmpty(layerMode)) cmd["layerMode"] = layerMode;
+
+            double? idleTimeout = McpStdioServer.GetNullableDouble(args, "idle_timeout");
+            if (idleTimeout.HasValue) cmd["idleTimeout"] = idleTimeout.Value;
+
+            return cmd;
+        }
+
+        private static Dictionary<string, object> HandleControl(Dictionary<string, object> args)
+        {
+            string res = SafetyGuard.ExecuteControlTool(args);
+            return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+        }
+
+        private static Dictionary<string, object> HandlePip(Dictionary<string, object> args)
+        {
+            string action = McpStdioServer.GetString(args, "action", "status").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(action))
+            {
+                action = "status";
+            }
+
+            Dictionary<string, object> cmd = new Dictionary<string, object>();
+            cmd["cmd"] = "pip";
+            cmd["action"] = action;
+
+            string mode = McpStdioServer.GetString(args, "mode", string.Empty).Trim();
+            if (!string.IsNullOrEmpty(mode)) cmd["mode"] = mode;
+
+            string layout = McpStdioServer.GetString(args, "layout", string.Empty).Trim();
+            if (!string.IsNullOrEmpty(layout)) cmd["layout"] = layout;
+
+            string size = McpStdioServer.GetString(args, "size", string.Empty).Trim();
+            if (!string.IsNullOrEmpty(size)) cmd["size"] = size;
+
+            string corner = McpStdioServer.GetString(args, "corner", string.Empty).Trim();
+            if (!string.IsNullOrEmpty(corner)) cmd["corner"] = corner;
+
+            long wid = McpStdioServer.GetLong(args, "wid", 0);
+            if (wid > 0) cmd["wid"] = wid;
+
+            double? fps = McpStdioServer.GetNullableDouble(args, "fps");
+            if (fps.HasValue) cmd["fps"] = fps.Value;
+
+            double? idleTimeout = McpStdioServer.GetNullableDouble(args, "idle_timeout");
+            if (idleTimeout.HasValue) cmd["idleTimeout"] = idleTimeout.Value;
+
+            CopyBoolArg(args, "pinned", cmd, "pinned");
+            CopyBoolArg(args, "auto_follow", cmd, "autoFollow");
+
+            bool shouldLaunch = action != "status"
+                && action != "hide"
+                && action != "off"
+                && action != "clear";
+
+            Dictionary<string, object> reply = CursorPipeClient.SendCommand(cmd, shouldLaunch);
+            if (reply == null)
+            {
+                return McpStdioServer.TextResult(
+                    "pip: daemon not running (call `pip(action:\"show\")` or run any window action to start quiet-cursor)",
+                    false);
+            }
+            return McpStdioServer.TextResult(FormatPipeReply(reply, "ok"), false);
+        }
+
+        private static void CopyBoolArg(
+            Dictionary<string, object> src,
+            string srcKey,
+            Dictionary<string, object> dst,
+            string dstKey)
+        {
+            object val;
+            if (src != null && src.TryGetValue(srcKey, out val) && val != null)
+            {
+                dst[dstKey] = McpStdioServer.GetBool(src, srcKey, false);
+            }
+        }
+
+        private static string FormatPipeReply(Dictionary<string, object> reply, string fallback)
+        {
+            if (reply == null)
+            {
+                return fallback;
+            }
+            JavaScriptSerializer serializer = IpcPaths.CreateSerializer();
+            return serializer.Serialize(reply);
         }
 
         private static string ToolInfo()
         {
             Process current = Process.GetCurrentProcess();
-            string binPath = string.Empty;
+            string binPath;
             try
             {
                 binPath = current.MainModule.FileName;
@@ -247,6 +573,7 @@ namespace QuietComputerUse.DesktopMcp
             sb.AppendLine(string.Format("process: {0} pid={1} elevated={2}",
                 current.ProcessName, current.Id, IsCurrentProcessElevated()));
             sb.AppendLine("os: " + Environment.OSVersion.VersionString);
+            sb.AppendLine("cursor_pipe: " + IpcPaths.GetCursorPipeFullPath());
             sb.Append("ocr: " + LocalOcrRecognizer.GetActiveOcrLanguageInfo());
             return sb.ToString();
         }
@@ -279,12 +606,19 @@ namespace QuietComputerUse.DesktopMcp
             }
         }
 
+        private static int ResolvePidFromHwnd(IntPtr hWnd)
+        {
+            uint pid;
+            Win32Native.GetWindowThreadProcessId(hWnd, out pid);
+            return (int)pid;
+        }
+
         private static List<Dictionary<string, object>> BuildToolSchemas()
         {
             List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
 
             list.Add(MakeTool("info",
-                "Check Windows UI Automation status, binary path, OS version, elevation, and local WinRT OCR language.",
+                "Check Windows UI Automation status, binary path, OS version, elevation, cursor pipe, and local WinRT OCR language.",
                 Props(Prop("prompt", "boolean", "Ignored on Windows (kept for cross-platform schema compatibility).")),
                 new string[0]));
 
@@ -299,12 +633,14 @@ namespace QuietComputerUse.DesktopMcp
                 new string[] { "pid" }));
 
             list.Add(MakeTool("tree",
-                "Compact text dump of an app window's UI Automation tree with @aN refs. Never raises or steals focus. Refs are consumed by `press`, `set`, and `scroll`.",
+                "Compact text dump of an app window's UI Automation tree with @aN refs. Never raises or steals focus. Refs are consumed by `press`, `set`, `scroll`, `drag`, and `batch`.",
                 Props(
                     Prop("pid", "number", "Process id from `apps`"),
                     PropWindow(),
                     Prop("limit", "number", "Max elements, default 300"),
-                    Prop("depth", "number", "Max nesting depth, default 12")),
+                    Prop("depth", "number", "Max nesting depth, default 12"),
+                    Prop("max_depth", "number", "Alias for depth (max nesting depth, default 12)"),
+                    Prop("interactive_only", "boolean", "If true, outputs only interactive controls and their necessary ancestor hierarchy")),
                 new string[] { "pid" }));
 
             list.Add(MakeTool("find",
@@ -314,21 +650,55 @@ namespace QuietComputerUse.DesktopMcp
                     PropWindow(),
                     Prop("query", "string", "Text to match against Name, AutomationId, or ControlType"),
                     Prop("role", "string", "Optional ControlType filter such as Button, Edit, MenuItem, CheckBox"),
-                    Prop("limit", "number", "Max results to return, default 30")),
+                    Prop("limit", "number", "Max results to return, default 30"),
+                    Prop("actionable", "boolean", "If true, filter to interactive or ValuePattern controls"),
+                    Prop("reset_refs", "boolean", "If true (default), resets @aN registry before registering matches; set false to preserve prior refs")),
+                new string[] { "pid" }));
+
+            list.Add(MakeTool("batch",
+                "Execute up to 50 sequential silent Windows actions in ONE MCP round-trip (`press`, `set`, `scroll`, `drag`, `menu`, `wait`, `find`, `find_and_press`, `find_and_set`, `ocr_find`, `assert`, `shot`). Supports top-level `pid`/`window`, `$var` binding via `save_as: \"$btn\"` (or `as`), and checks emergency stop before every step.",
+                Props(
+                    Prop("pid", "number", "Optional default process id inherited by steps that omit `pid`"),
+                    PropWindow(),
+                    PropSteps(),
+                    Prop("stop_on_error", "boolean", "Abort remaining steps on first error (default true)"),
+                    Prop("step_delay_ms", "number", "Delay between steps in ms (default 60, max 2000)")),
+                new string[] { "steps" }));
+
+            list.Add(MakeTool("ocr_find",
+                "Silently capture a window and run local WinRT OCR bounding-box search (with whitespace/punctuation-tolerant matching), optionally resolving the matched center coordinate via UIA AutomationElement.FromPoint into an actionable @aN ref and highlighting it with quiet-cursor.",
+                Props(
+                    Prop("pid", "number", "Process id from `apps`"),
+                    PropWindow(),
+                    Prop("query", "string", "Case-insensitive text to locate (omit to list all OCR lines with screen coordinates)"),
+                    Prop("match_index", "number", "0-based match index to select when multiple matches exist (default 0)"),
+                    Prop("resolve_ax", "boolean", "If true (default), calls AutomationElement.FromPoint at match center to register an @aN ref"),
+                    Prop("highlight", "boolean", "If true (default), emits a highlight event to quiet-cursor"),
+                    Prop("limit", "number", "Max matches to return, default 15")),
                 new string[] { "pid" }));
 
             list.Add(MakeTool("press",
-                "Invoke a UIA pattern action on an @aN ref (Invoke/Toggle/Select/ExpandCollapse) in-place on background windows without raising or focusing them.",
+                "Silently invoke or click a control by @aN ref or background window coordinates `(pid, x, y)` without raising windows or moving the physical mouse. On @ref: auto-scrolls offscreen items via ScrollItemPattern, enforces optional `expect`, tries UIA patterns (Invoke/Toggle/Select/ExpandCollapse), and falls back to silent window-targeted PostMessageW click (`fallback_click:true`) when UIA patterns fail.",
                 Props(
-                    Prop("ref", "string", "Ref such as a12 or @a12"),
-                    Prop("action", "string", "Optional: AXPress/Invoke (default), Toggle, Select, Expand, Collapse")),
-                new string[] { "ref" }));
+                    Prop("ref", "string", "Ref such as a12 or @a12 (optional when `pid`, `x`, `y` are given)"),
+                    Prop("pid", "number", "Process id for direct coordinate click when omitting `ref`"),
+                    PropWindow(),
+                    Prop("x", "number", "Target X coordinate when omitting `ref` (window-local by default)"),
+                    Prop("y", "number", "Target Y coordinate when omitting `ref` (window-local by default)"),
+                    Prop("coord_space", "string", "window (default: offset from window top-left) | screen (physical screen coordinates)"),
+                    Prop("action", "string", "Optional: AXPress/Invoke (default), click (force PostMessageW click at @ref center), Toggle, Select, Expand, Collapse"),
+                    Prop("button", "string", "left (default) | right | middle"),
+                    Prop("click_count", "number", "1 (default single click) | 2 (double-click) | 3 (triple-click)"),
+                    Prop("fallback_click", "boolean", "Fallback to silent PostMessageW click when UIA pattern fails (default true)"),
+                    Prop("expect", "string", "Optional case-insensitive substring expected in target element description; refuses action if mismatched")),
+                new string[0]));
 
             list.Add(MakeTool("set",
                 "Write text directly into an element via ValuePattern or WM_SETTEXT without generating keyboard events or changing focus. Reads back and verifies the written value.",
                 Props(
-                    Prop("ref", "string", "Ref of a text field/control from `tree` or `find`"),
-                    Prop("text", "string", "Text to write (empty string clears it)")),
+                    Prop("ref", "string", "Ref of a text field/control from `tree`, `find`, or `ocr_find`"),
+                    Prop("text", "string", "Text to write (empty string clears it)"),
+                    Prop("expect", "string", "Optional case-insensitive substring expected in target element description; refuses write if mismatched")),
                 new string[] { "ref", "text" }));
 
             list.Add(MakeTool("menu",
@@ -340,23 +710,103 @@ namespace QuietComputerUse.DesktopMcp
                 new string[] { "pid" }));
 
             list.Add(MakeTool("scroll",
-                "Silently scroll a container (@aN ref from `tree` or `find`) via ScrollPattern (0.0 top to 1.0 bottom, or direction) or ScrollItemPattern (direction='visible') without sending mouse wheel events.",
+                "Silently scroll via UIA ScrollPattern (`mode:'uia'`, default), background `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` (`mode:'wheel'`), or `VK_NEXT`/`VK_PRIOR`/`VK_HOME`/`VK_END` (`mode:'page_key'`). Supports `direction:'visible'` (`ScrollIntoView`) on `@ref`, or `(pid, window?, x?, y?, direction, amount?/pixels?, mode)` without needing a ref.",
                 Props(
-                    Prop("ref", "string", "Ref of scrollable element or item from `tree` or `find`"),
-                    Prop("to", "number", "Target normalized vertical scroll position between 0.0 and 1.0"),
-                    Prop("direction", "string", "down | up | top | bottom | visible (used if `to` is omitted)")),
-                new string[] { "ref" }));
+                    Prop("ref", "string", "Optional @aN ref (required for mode='uia' or direction='visible')"),
+                    Prop("pid", "number", "Process id from `apps` (required when omitting `ref`)"),
+                    PropWindow(),
+                    Prop("mode", "string", "uia (default: ScrollPattern) | wheel (PostMessageW WM_MOUSEWHEEL/HWHEEL) | page_key (PostMessageW PageDown/PageUp/Home/End)"),
+                    Prop("direction", "string", "down (default) | up | left | right | top | bottom | visible"),
+                    Prop("axis", "string", "vertical (default) | horizontal"),
+                    Prop("to", "number", "Target normalized scroll position 0.0..1.0 (for mode='uia')"),
+                    Prop("amount", "number", "Wheel notches (default 3) or page_key repeat count (default 1)"),
+                    Prop("pixels", "number", "Explicit wheel scroll delta magnitude (overrides `amount` in wheel mode)"),
+                    Prop("x", "number", "Optional target X coordinate inside scrollable pane"),
+                    Prop("y", "number", "Optional target Y coordinate inside scrollable pane"),
+                    Prop("coord_space", "string", "window (default) | screen")),
+                new string[0]));
+
+            list.Add(MakeTool("drag",
+                "Silently drag sliders (via RangeValuePattern when supported) or custom canvases via background PostMessageW (`WM_LBUTTONDOWN` -> interpolated `WM_MOUSEMOVE` -> `WM_LBUTTONUP`) without stealing focus or moving the physical cursor. Note: PostMessageW drag only works for canvases that do not depend on SetCapture or global cursor checks; for web pages use `quiet-browser`.",
+                Props(
+                    Prop("pid", "number", "Process id from `apps` (required when omitting `from_ref`)"),
+                    PropWindow(),
+                    Prop("from_ref", "string", "Optional start element @aN ref"),
+                    Prop("to_ref", "string", "Optional end element @aN ref"),
+                    Prop("dx", "number", "Optional horizontal drag delta in pixels from start point"),
+                    Prop("dy", "number", "Optional vertical drag delta in pixels from start point"),
+                    Prop("from_x", "number", "Start X coordinate (window-local by default)"),
+                    Prop("from_y", "number", "Start Y coordinate (window-local by default)"),
+                    Prop("to_x", "number", "End X coordinate (window-local by default)"),
+                    Prop("to_y", "number", "End Y coordinate (window-local by default)"),
+                    Prop("coord_space", "string", "window (default) | screen"),
+                    Prop("button", "string", "left (default) | right"),
+                    Prop("hold_ms", "number", "Pause after button down before moving in ms (default 40)"),
+                    Prop("duration_ms", "number", "Total drag duration in ms (default 260, range 60-4000)"),
+                    Prop("steps", "number", "Interpolation steps (default 12, range 2-60)")),
+                new string[0]));
 
             list.Add(MakeTool("shot",
-                "Silently capture a single background or virtual-desktop window by index or `wid` HWND via PrintWindow without raising it. Optionally runs local WinRT OCR on the captured pixels.",
+                "Silently capture a single background or virtual-desktop window by index or `wid` HWND via PrintWindow without raising it. When reading terminals, custom-drawn canvases, or controls without UIA text, pass `ocr: true` (or `ocr_boxes: true` for screen bounding boxes).",
                 Props(
                     Prop("pid", "number", "Process id from `apps`"),
                     PropWindow(),
                     Prop("path", "string", "Optional PNG output path, default %TEMP%\\quiet-win-<pid>-<wid>.png"),
-                    Prop("ocr", "boolean", "If true, runs local Windows WinRT OCR on the captured window and returns extracted text.")),
+                    Prop("ocr", "boolean", "If true, runs local Windows WinRT OCR on the captured window and returns extracted text."),
+                    Prop("ocr_boxes", "boolean", "If true, enables OCR and outputs each line with physical screen bounding box [screenX,screenY,w,h].")),
                 new string[] { "pid" }));
 
+            list.Add(MakeTool("cursor",
+                "Control the zero-intrusion dedicated AI visual cursor & status capsule overlay (`quiet-cursor`): check status, turn on/off, hide, configure appearance/layers, or quit the daemon.",
+                Props(
+                    Prop("action", "string", "status (default) | on | off | hide | config | quit"),
+                    Prop("color", "string", "Hex accent color such as #339CFF, #22C55E, #A855F7"),
+                    Prop("show_label", "boolean", "Show short floating action badge beside the AI cursor"),
+                    Prop("show_trail", "boolean", "Show fading trajectory ribbon behind AI cursor motion"),
+                    Prop("show_box", "boolean", "Show target element highlight box"),
+                    Prop("show_status", "boolean", "Show compact floating status capsule with locate, PiP, emergency-stop, and hide buttons (freely draggable, one-click/right-click hide, auto-hides when idle)"),
+                    Prop("reset_status_position", "boolean", "Reset the floating status capsule back to its default top-center position"),
+                    Prop("esc_abort", "boolean", "Enable passive double-ESC emergency stop while AI is active"),
+                    Prop("layer_mode", "string", "window (default: above target window, auto-hidden when occluded or off-screen) | always_top"),
+                    Prop("idle_timeout", "number", "Seconds before idle cursor auto-fades out (0.3-30.0)")),
+                new string[0]));
+
+            list.Add(MakeTool("control",
+                "Manage safety controls: check status, trigger/clear cross-process emergency stop (`abort` / `resume`), or manage sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`).",
+                Props(
+                    Prop("action", "string", "status (default) | abort | resume | allow_app | block_app | guard_on | guard_off"),
+                    Prop("reason", "string", "Optional reason when action=abort"),
+                    Prop("target", "string", "Process name or title keyword when action=allow_app or block_app")),
+                new string[0]));
+
+            list.Add(MakeTool("pip",
+                "Control the zero-intrusion Picture-in-Picture (PiP) live preview (`quiet-cursor`) for watched windows (including occluded and off-screen sandbox windows).",
+                Props(
+                    Prop("action", "string", "status (default) | show | hide | toggle | grid | focus | pin | unpin | select | remove | clear | bring_to_main | send_to_virtual | config"),
+                    Prop("mode", "string", "auto (default: show on activity unless user dismissed) | always | manual | off"),
+                    Prop("layout", "string", "auto (default) | focus | grid"),
+                    Prop("size", "string", "compact | medium (default) | large"),
+                    Prop("corner", "string", "bottom_right (default) | bottom_left | top_right | top_left"),
+                    Prop("wid", "number", "Window HWND integer for action=select or action=remove"),
+                    Prop("fps", "number", "Live capture refresh rate when active (0.5-4.0, default 2.0)"),
+                    Prop("idle_timeout", "number", "Seconds of inactivity before auto-hiding in mode=auto (default 35)"),
+                    Prop("pinned", "boolean", "Keep PiP open without idle auto-hide"),
+                    Prop("auto_follow", "boolean", "Automatically switch Focus preview to the most recently operated window")),
+                new string[0]));
+
             return list;
+        }
+
+        private static KeyValuePair<string, object> PropSteps()
+        {
+            Dictionary<string, object> itemSchema = new Dictionary<string, object>();
+            itemSchema["type"] = "object";
+
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["type"] = "array";
+            body["description"] = "Ordered array of step objects (max 50), each with `op` (`press`|`set`|`scroll`|`drag`|`menu`|`wait`|`find`|`find_and_press`|`find_and_set`|`ocr_find`|`assert`|`shot`).";
+            body["items"] = itemSchema;
+            return new KeyValuePair<string, object>("steps", body);
         }
 
         private static Dictionary<string, object> MakeTool(

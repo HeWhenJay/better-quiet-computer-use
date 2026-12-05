@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "[quiet-computer-use] ERROR: Only supported on macOS." >&2
+  echo "[quiet-computer-use] ERROR: scripts/install.sh is only for macOS. On Windows, run: powershell -ExecutionPolicy Bypass -File .\\scripts\\install.ps1" >&2
   exit 1
 fi
 

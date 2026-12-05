@@ -37,13 +37,38 @@ namespace QuietComputerUse.DesktopMcp
         public string Query { get; private set; }
         public string RoleFilter { get; private set; }
         public int Limit { get; private set; }
+        public bool ResetRefs { get; private set; }
+        public bool ActionableOnly { get; private set; }
 
         public FindElementsQuery(string query, string roleFilter, int limit)
+            : this(query, roleFilter, limit, true, false)
+        {
+        }
+
+        public FindElementsQuery(string query, string roleFilter, int limit, bool resetRefs, bool actionableOnly)
         {
             Query = query ?? string.Empty;
             RoleFilter = roleFilter ?? string.Empty;
             Limit = limit;
+            ResetRefs = resetRefs;
+            ActionableOnly = actionableOnly;
         }
+    }
+
+    internal sealed class FindMatchItem
+    {
+        public string RefId;
+        public string Description;
+        public string Coords;
+        public bool IsExact;
+        public bool IsSettable;
+    }
+
+    internal sealed class FindResultData
+    {
+        public string Text;
+        public string Error;
+        public readonly List<FindMatchItem> Items = new List<FindMatchItem>();
     }
 
     internal sealed class UiaTreeBuilder
@@ -54,6 +79,7 @@ namespace QuietComputerUse.DesktopMcp
             public string Desc;
             public string Coords;
             public bool IsOffscreen;
+            public bool IsSettable;
             public int MatchRank;
             public bool IsExact;
             public int Order;
@@ -62,17 +88,21 @@ namespace QuietComputerUse.DesktopMcp
         private sealed class TreeWalkState
         {
             public readonly int Pid;
+            public readonly IntPtr WindowHwnd;
             public readonly int MaxDepth;
             public readonly CacheRequest Cache;
             public readonly List<string> Lines;
+            public readonly bool InteractiveOnly;
             public int Budget;
 
-            public TreeWalkState(int pid, int maxDepth, int budget, CacheRequest cache)
+            public TreeWalkState(int pid, IntPtr windowHwnd, int maxDepth, int budget, CacheRequest cache, bool interactiveOnly)
             {
                 Pid = pid;
+                WindowHwnd = windowHwnd;
                 MaxDepth = maxDepth;
                 Budget = budget;
                 Cache = cache;
+                InteractiveOnly = interactiveOnly;
                 Lines = new List<string>();
             }
         }
@@ -83,16 +113,18 @@ namespace QuietComputerUse.DesktopMcp
             public readonly CacheRequest Cache;
             public readonly string Query;
             public readonly string RoleFilter;
+            public readonly bool ActionableOnly;
             public readonly List<FindCandidate> Matches;
             public int VisitBudget;
             public int OrderCounter;
 
-            public FindFilterState(CacheRequest cache, string query, string roleFilter, int maxDepth)
+            public FindFilterState(CacheRequest cache, string query, string roleFilter, int maxDepth, bool actionableOnly)
             {
                 Cache = cache;
                 Query = query;
                 RoleFilter = roleFilter;
                 MaxDepth = maxDepth;
+                ActionableOnly = actionableOnly;
                 VisitBudget = 5000;
                 Matches = new List<FindCandidate>();
             }
@@ -106,6 +138,7 @@ namespace QuietComputerUse.DesktopMcp
             public string AutoId;
             public bool IsEnabled;
             public bool IsOffscreen;
+            public bool HasValuePattern;
             public string Value;
             public Rect Bounds;
         }
@@ -137,9 +170,9 @@ namespace QuietComputerUse.DesktopMcp
                 return true;
             }, IntPtr.Zero);
 
-            results.Sort(delegate(WindowInfo a, WindowInfo b)
+            results.Sort(delegate(WindowInfo left, WindowInfo right)
             {
-                return a.Handle.ToInt64().CompareTo(b.Handle.ToInt64());
+                return left.Handle.ToInt64().CompareTo(right.Handle.ToInt64());
             });
             return results;
         }
@@ -180,10 +213,10 @@ namespace QuietComputerUse.DesktopMcp
                 apps.Add(summary);
             }
 
-            apps.Sort(delegate(AppSummary a, AppSummary b)
+            apps.Sort(delegate(AppSummary left, AppSummary right)
             {
-                int cmp = string.Compare(a.ProcessName, b.ProcessName, StringComparison.OrdinalIgnoreCase);
-                return cmp != 0 ? cmp : a.Pid.CompareTo(b.Pid);
+                int cmp = string.Compare(left.ProcessName, right.ProcessName, StringComparison.OrdinalIgnoreCase);
+                return cmp != 0 ? cmp : left.Pid.CompareTo(right.Pid);
             });
             return apps;
         }
@@ -295,6 +328,11 @@ namespace QuietComputerUse.DesktopMcp
 
         public string BuildTree(int pid, long windowArg, int limit, int maxDepth)
         {
+            return BuildTree(pid, windowArg, limit, maxDepth, false);
+        }
+
+        public string BuildTree(int pid, long windowArg, int limit, int maxDepth, bool interactiveOnly)
+        {
             int resolvedIdx;
             string error;
             IntPtr hWnd = ResolveWindowHandle(pid, windowArg, out resolvedIdx, out error);
@@ -317,27 +355,50 @@ namespace QuietComputerUse.DesktopMcp
                 return rootError;
             }
 
-            TreeWalkState state = new TreeWalkState(effectivePid, clampedDepth, clampedLimit, cr);
+            TreeWalkState state = new TreeWalkState(effectivePid, hWnd, clampedDepth, clampedLimit, cr, interactiveOnly);
             string title = OneLine(Win32Native.GetWindowTitle(hWnd));
             string winLabel = resolvedIdx >= 0 ? ("window " + resolvedIdx) : ("wid=0x" + hWnd.ToInt64().ToString("X"));
             state.Lines.Add(string.Format("app: {0} ({1}) {2}: {3}", GetProcessNameSafe(effectivePid), effectivePid, winLabel, title));
 
-            WalkTree(root, 0, state);
+            if (interactiveOnly)
+            {
+                List<string> filteredLines = WalkTreeInteractive(root, 0, state);
+                state.Lines.AddRange(filteredLines);
+            }
+            else
+            {
+                WalkTree(root, 0, state);
+            }
+
             if (state.Budget <= 0)
             {
                 state.Lines.Add(string.Format("... (truncated at {0} elements; increase `limit` or `depth` if needed)", clampedLimit));
             }
+
+            CursorReporter.ReportWindowAction("tree", effectivePid, hWnd, "读取控件树");
             return string.Join("\n", state.Lines.ToArray());
         }
 
         public string FindElements(int pid, long windowArg, FindElementsQuery options)
         {
-            FindElementsQuery effectiveOptions = options ?? new FindElementsQuery(string.Empty, string.Empty, 30);
+            FindResultData data = FindElementsStructured(pid, windowArg, options, true);
+            return string.IsNullOrEmpty(data.Error) ? data.Text : data.Error;
+        }
+
+        public FindResultData FindElementsStructured(
+            int pid,
+            long windowArg,
+            FindElementsQuery options,
+            bool reportCursorEvent)
+        {
+            FindResultData result = new FindResultData();
+            FindElementsQuery effectiveOptions = options ?? new FindElementsQuery(string.Empty, string.Empty, 30, true, false);
             string normQuery = effectiveOptions.Query.Trim();
             string normRole = StripPrefix(effectiveOptions.RoleFilter.Trim(), "ControlType.");
             if (normQuery.Length == 0 && normRole.Length == 0)
             {
-                return "ERROR: query or role is required";
+                result.Error = "ERROR: query or role is required";
+                return result;
             }
 
             int resolvedIdx;
@@ -345,7 +406,8 @@ namespace QuietComputerUse.DesktopMcp
             IntPtr hWnd = ResolveWindowHandle(pid, windowArg, out resolvedIdx, out error);
             if (hWnd == IntPtr.Zero)
             {
-                return error;
+                result.Error = error;
+                return result;
             }
 
             int effectivePid = pid > 0 ? pid : GetPidForWindow(hWnd);
@@ -356,39 +418,61 @@ namespace QuietComputerUse.DesktopMcp
             string rootError;
             if (!TryGetCachedRoot(hWnd, cr, out root, out rootError))
             {
-                return rootError;
+                result.Error = rootError;
+                return result;
             }
 
-            FindFilterState state = new FindFilterState(cr, normQuery, normRole, 20);
+            FindFilterState state = new FindFilterState(cr, normQuery, normRole, 20, effectiveOptions.ActionableOnly);
             CollectMatches(root, 0, state);
             List<FindCandidate> matches = state.Matches;
 
             if (matches.Count == 0)
             {
-                return string.Format("no matching elements found (query=\"{0}\", role=\"{1}\")", normQuery, normRole);
+                result.Text = string.Format("no matching elements found (query=\"{0}\", role=\"{1}\")", normQuery, normRole);
+                return result;
             }
 
-            matches.Sort(delegate(FindCandidate a, FindCandidate b)
+            matches.Sort(delegate(FindCandidate left, FindCandidate right)
             {
-                int visCmp = (a.IsOffscreen ? 1 : 0).CompareTo(b.IsOffscreen ? 1 : 0);
+                int visCmp = (left.IsOffscreen ? 1 : 0).CompareTo(right.IsOffscreen ? 1 : 0);
                 if (visCmp != 0) return visCmp;
-                int rankCmp = a.MatchRank.CompareTo(b.MatchRank);
+                int rankCmp = left.MatchRank.CompareTo(right.MatchRank);
                 if (rankCmp != 0) return rankCmp;
-                return a.Order.CompareTo(b.Order);
+                return left.Order.CompareTo(right.Order);
             });
 
-            _registry.Reset();
+            if (effectiveOptions.ResetRefs)
+            {
+                _registry.Reset();
+            }
+
             int count = Math.Min(clampedLimit, matches.Count);
             List<string> lines = new List<string>();
             lines.Add(string.Format("found {0} match(es), showing top {1}:", matches.Count, count));
             for (int i = 0; i < count; i++)
             {
                 FindCandidate c = matches[i];
-                string refId = _registry.Register(c.Element, c.Desc, effectivePid);
+                string refId = _registry.Register(c.Element, c.Desc, effectivePid, hWnd);
                 string exactTag = c.IsExact ? " [exact]" : string.Empty;
                 lines.Add(string.Format("{0} {1}{2} {3}", refId, c.Desc, exactTag, c.Coords));
+
+                FindMatchItem item = new FindMatchItem();
+                item.RefId = refId;
+                item.Description = c.Desc;
+                item.Coords = c.Coords;
+                item.IsExact = c.IsExact;
+                item.IsSettable = c.IsSettable;
+                result.Items.Add(item);
             }
-            return string.Join("\n", lines.ToArray());
+
+            if (reportCursorEvent)
+            {
+                string label = string.IsNullOrEmpty(normQuery) ? ("查找 " + normRole) : ("查找 " + Clamp(normQuery, 20));
+                CursorReporter.ReportWindowAction("find", effectivePid, hWnd, label);
+            }
+
+            result.Text = string.Join("\n", lines.ToArray());
+            return result;
         }
 
         private void WalkTree(AutomationElement el, int depth, TreeWalkState state)
@@ -412,23 +496,20 @@ namespace QuietComputerUse.DesktopMcp
 
             string desc;
             bool interesting;
-            DescribeCachedElement(el, out desc, out interesting);
+            bool isInteractive;
+            DescribeCachedElement(el, out desc, out interesting, out isInteractive);
             int kidCount = kids != null ? kids.Count : 0;
             bool skip = !interesting && kidCount == 1 && depth > 0;
 
             if (!skip)
             {
-                string refId = _registry.Register(el, desc, state.Pid);
+                string refId = _registry.Register(el, desc, state.Pid, state.WindowHwnd);
                 string pad = new string(' ', depth * 2);
                 string more = kidCount > 0 ? string.Format(" ({0})", kidCount) : string.Empty;
                 state.Lines.Add(string.Format("{0}{1} {2}{3}", pad, refId, desc, more));
             }
 
-            if (depth >= state.MaxDepth)
-            {
-                return;
-            }
-            if (kids == null || kidCount == 0)
+            if (depth >= state.MaxDepth || kids == null || kidCount == 0)
             {
                 return;
             }
@@ -439,6 +520,53 @@ namespace QuietComputerUse.DesktopMcp
                 if (state.Budget <= 0) break;
                 WalkTree(kids[i], nextDepth, state);
             }
+        }
+
+        private List<string> WalkTreeInteractive(AutomationElement el, int depth, TreeWalkState state)
+        {
+            List<string> lines = new List<string>();
+            if (state.Budget <= 0 || el == null)
+            {
+                return lines;
+            }
+            state.Budget--;
+
+            AutomationElementCollection kids = null;
+            if (depth < state.MaxDepth)
+            {
+                AutomationElement nodeWithKids = (depth == 0) ? el : SafeGetUpdatedCache(el, state.Cache);
+                if (nodeWithKids != null)
+                {
+                    el = nodeWithKids;
+                    kids = SafeGetCachedChildren(nodeWithKids);
+                }
+            }
+
+            string desc;
+            bool interesting;
+            bool isInteractive;
+            DescribeCachedElement(el, out desc, out interesting, out isInteractive);
+            int kidCount = kids != null ? kids.Count : 0;
+
+            List<string> childLines = new List<string>();
+            if (depth < state.MaxDepth && kids != null && kidCount > 0)
+            {
+                for (int i = 0; i < kidCount; i++)
+                {
+                    if (state.Budget <= 0) break;
+                    childLines.AddRange(WalkTreeInteractive(kids[i], depth + 1, state));
+                }
+            }
+
+            if (depth == 0 || isInteractive || childLines.Count > 0)
+            {
+                string refId = _registry.Register(el, desc, state.Pid, state.WindowHwnd);
+                string pad = new string(' ', depth * 2);
+                string more = kidCount > 0 ? string.Format(" ({0})", kidCount) : string.Empty;
+                lines.Add(string.Format("{0}{1} {2}{3}", pad, refId, desc, more));
+                lines.AddRange(childLines);
+            }
+            return lines;
         }
 
         private void CollectMatches(AutomationElement el, int depth, FindFilterState state)
@@ -478,6 +606,11 @@ namespace QuietComputerUse.DesktopMcp
                 return;
             }
 
+            if (state.ActionableOnly && !IsInteractiveControlType(info.ControlType) && !info.HasValuePattern)
+            {
+                return;
+            }
+
             if (state.RoleFilter.Length > 0 && !string.Equals(info.ShortRole, state.RoleFilter, StringComparison.OrdinalIgnoreCase))
             {
                 return;
@@ -491,14 +624,16 @@ namespace QuietComputerUse.DesktopMcp
             }
 
             string desc;
-            bool unused;
-            FormatElementDescription(info, out desc, out unused);
+            bool unusedInteresting;
+            bool unusedInteractive;
+            FormatElementDescription(info, out desc, out unusedInteresting, out unusedInteractive);
 
             FindCandidate candidate = new FindCandidate();
             candidate.Element = el;
             candidate.Desc = desc;
             candidate.Coords = FormatBoundingRect(info.Bounds);
             candidate.IsOffscreen = info.IsOffscreen;
+            candidate.IsSettable = info.HasValuePattern || info.ControlType == ControlType.Edit;
             candidate.MatchRank = matchRank;
             candidate.IsExact = isExact;
             candidate.Order = state.OrderCounter++;
@@ -542,16 +677,21 @@ namespace QuietComputerUse.DesktopMcp
             return false;
         }
 
-        private static void DescribeCachedElement(AutomationElement el, out string text, out bool interesting)
+        private static void DescribeCachedElement(
+            AutomationElement el,
+            out string text,
+            out bool interesting,
+            out bool isInteractive)
         {
             CachedElementInfo info;
             if (!TryReadCachedElement(el, false, out info))
             {
                 text = "?";
                 interesting = false;
+                isInteractive = false;
                 return;
             }
-            FormatElementDescription(info, out text, out interesting);
+            FormatElementDescription(info, out text, out interesting, out isInteractive);
         }
 
         private static bool TryReadCachedElement(AutomationElement el, bool readBounds, out CachedElementInfo info)
@@ -588,6 +728,7 @@ namespace QuietComputerUse.DesktopMcp
                 object rawVal = el.GetCachedPropertyValue(ValuePattern.ValueProperty, true);
                 if (rawVal != null && rawVal != AutomationElement.NotSupported)
                 {
+                    info.HasValuePattern = true;
                     string s = rawVal as string;
                     if (s != null && !string.Equals(s, info.Name, StringComparison.Ordinal))
                     {
@@ -614,7 +755,11 @@ namespace QuietComputerUse.DesktopMcp
             }
         }
 
-        private static void FormatElementDescription(CachedElementInfo info, out string text, out bool interesting)
+        private static void FormatElementDescription(
+            CachedElementInfo info,
+            out string text,
+            out bool interesting,
+            out bool isInteractive)
         {
             List<string> parts = new List<string>();
             parts.Add(info.ShortRole);
@@ -642,10 +787,11 @@ namespace QuietComputerUse.DesktopMcp
                 parts.Add("[" + string.Join(" ", flags.ToArray()) + "]");
             }
 
+            isInteractive = IsInteractiveControlType(info.ControlType);
             interesting = !string.IsNullOrEmpty(cleanName)
                 || !string.IsNullOrEmpty(info.Value)
                 || !info.IsEnabled
-                || IsInteractiveControlType(info.ControlType);
+                || isInteractive;
             text = string.Join(" ", parts.ToArray());
         }
 

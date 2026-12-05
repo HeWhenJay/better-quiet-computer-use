@@ -2,7 +2,7 @@
   "name": "quiet-computer-use",
   "displayName": "Quiet Computer Use",
   "version": "2.1.0",
-  "repository": "https://github.com/sheng143998/better-quiet-computer-use",
+  "repository": "https://github.com/HeWhenJay/better-quiet-computer-use",
   "description": "Zero-intrusion silent macOS & Windows Computer Use and invisible off-screen / virtual-display browser & desktop automation. Never hijacks physical mouse/keyboard input, avoids raising background windows, and isolates headful GUI windows safely outside your workspace.",
   "suggestedPrompts": [
     "Run quiet_check to verify the silent display sandbox and background browser status",

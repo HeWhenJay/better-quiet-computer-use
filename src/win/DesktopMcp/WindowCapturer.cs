@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using QuietComputerUse.Common;
 
 namespace QuietComputerUse.DesktopMcp
@@ -42,6 +43,8 @@ namespace QuietComputerUse.DesktopMcp
 
     internal static class WindowCapturer
     {
+        private const int PrintWindowTimeoutMs = 1500;
+
         public static string GetDefaultShotPath(int pid, IntPtr hWnd)
         {
             return Path.Combine(
@@ -105,71 +108,146 @@ namespace QuietComputerUse.DesktopMcp
 
         private static CaptureResult GrabPrintWindowPixels(IntPtr hWnd, int width, int height)
         {
-            IntPtr screenDc = IntPtr.Zero;
-            IntPtr memDc = IntPtr.Zero;
-            IntPtr hDib = IntPtr.Zero;
-            IntPtr oldObj = IntPtr.Zero;
+            ManualResetEvent done = new ManualResetEvent(false);
+            int[] refCount = new int[] { 2 };
+            int[] ownership = new int[] { 0 };
+            Bitmap capturedBmp = null;
+            string workerError = null;
+
+            Thread worker = new Thread(delegate()
+            {
+                Bitmap localBmp = null;
+                try
+                {
+                    localBmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+                    bool printOk;
+                    using (Graphics g = Graphics.FromImage(localBmp))
+                    {
+                        IntPtr hdc = g.GetHdc();
+                        try
+                        {
+                            printOk = Win32Native.PrintWindow(hWnd, hdc, Win32Native.PW_RENDERFULLCONTENT);
+                            if (!printOk)
+                            {
+                                workerError = "ERROR: PrintWindow failed (win32=" + Marshal.GetLastWin32Error() + ")";
+                            }
+                        }
+                        finally
+                        {
+                            g.ReleaseHdc(hdc);
+                        }
+                    }
+
+                    if (printOk)
+                    {
+                        capturedBmp = localBmp;
+                        if (Interlocked.CompareExchange(ref ownership[0], 1, 0) == 0)
+                        {
+                            // Main thread has not timed out; transfer Bitmap ownership to main thread.
+                            localBmp = null;
+                        }
+                        else
+                        {
+                            // Main thread already timed out and abandoned ownership; worker disposes localBmp.
+                            capturedBmp = null;
+                        }
+                    }
+                    else
+                    {
+                        Interlocked.CompareExchange(ref ownership[0], 1, 0);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    workerError = "ERROR: PrintWindow failed (" + ex.Message + ")";
+                    Interlocked.CompareExchange(ref ownership[0], 1, 0);
+                }
+                finally
+                {
+                    if (localBmp != null)
+                    {
+                        localBmp.Dispose();
+                    }
+                    done.Set();
+                    if (Interlocked.Decrement(ref refCount[0]) == 0)
+                    {
+                        done.Dispose();
+                    }
+                }
+            });
+            worker.IsBackground = true;
 
             try
             {
-                screenDc = Win32Native.GetDC(IntPtr.Zero);
-                if (screenDc == IntPtr.Zero)
+                worker.Start();
+            }
+            catch (Exception ex)
+            {
+                done.Dispose();
+                return CaptureResult.Fail("ERROR: failed to start PrintWindow worker: " + ex.Message);
+            }
+
+            bool signaled = done.WaitOne(PrintWindowTimeoutMs);
+            int prevState = Interlocked.CompareExchange(ref ownership[0], 2, 0);
+            if (Interlocked.Decrement(ref refCount[0]) == 0)
+            {
+                done.Dispose();
+            }
+
+            if (!signaled)
+            {
+                if (prevState == 1 && capturedBmp != null)
                 {
-                    return CaptureResult.Fail("ERROR: GetDC(NULL) failed");
+                    capturedBmp.Dispose();
                 }
+                return CaptureResult.Fail(
+                    "ERROR: PrintWindow timed out after " + PrintWindowTimeoutMs + "ms (target window unresponsive)");
+            }
 
-                memDc = Win32Native.CreateCompatibleDC(screenDc);
-                if (memDc == IntPtr.Zero)
-                {
-                    return CaptureResult.Fail("ERROR: CreateCompatibleDC failed");
-                }
+            if (prevState == 0)
+            {
+                return CaptureResult.Fail("ERROR: PrintWindow timed out after " + PrintWindowTimeoutMs + "ms");
+            }
 
-                Win32Native.BITMAPINFO bmi = new Win32Native.BITMAPINFO();
-                bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(Win32Native.BITMAPINFOHEADER));
-                bmi.bmiHeader.biWidth = width;
-                bmi.bmiHeader.biHeight = -height;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = 0;
+            if (capturedBmp == null)
+            {
+                return CaptureResult.Fail(workerError ?? "ERROR: PrintWindow failed");
+            }
 
-                IntPtr bitsPtr;
-                hDib = Win32Native.CreateDIBSection(screenDc, ref bmi, 0, out bitsPtr, IntPtr.Zero, 0);
-                if (hDib == IntPtr.Zero || bitsPtr == IntPtr.Zero)
-                {
-                    return CaptureResult.Fail("ERROR: CreateDIBSection failed (win32=" + Marshal.GetLastWin32Error() + ")");
-                }
-
-                oldObj = Win32Native.SelectObject(memDc, hDib);
-                bool ok = Win32Native.PrintWindow(hWnd, memDc, Win32Native.PW_RENDERFULLCONTENT);
-                if (!ok)
-                {
-                    return CaptureResult.Fail("ERROR: PrintWindow failed (win32=" + Marshal.GetLastWin32Error() + ")");
-                }
-
-                int totalBytes = width * height * 4;
-                byte[] pixels = new byte[totalBytes];
-                Marshal.Copy(bitsPtr, pixels, 0, totalBytes);
+            using (capturedBmp)
+            {
+                byte[] pixels = ExtractBgraPixels(capturedBmp, width, height);
                 return CaptureResult.Success(pixels, width, height, null);
+            }
+        }
+
+        private static byte[] ExtractBgraPixels(Bitmap bmp, int width, int height)
+        {
+            int totalBytes = width * height * 4;
+            byte[] pixels = new byte[totalBytes];
+            Rectangle lockRect = new Rectangle(0, 0, width, height);
+            BitmapData bmpData = bmp.LockBits(lockRect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int rowBytes = width * 4;
+                if (bmpData.Stride == rowBytes)
+                {
+                    Marshal.Copy(bmpData.Scan0, pixels, 0, totalBytes);
+                }
+                else
+                {
+                    for (int y = 0; y < height; y++)
+                    {
+                        IntPtr rowPtr = new IntPtr(bmpData.Scan0.ToInt64() + (long)y * bmpData.Stride);
+                        Marshal.Copy(rowPtr, pixels, y * rowBytes, rowBytes);
+                    }
+                }
             }
             finally
             {
-                if (oldObj != IntPtr.Zero && memDc != IntPtr.Zero)
-                {
-                    Win32Native.SelectObject(memDc, oldObj);
-                }
-                if (hDib != IntPtr.Zero)
-                {
-                    Win32Native.DeleteObject(hDib);
-                }
-                if (memDc != IntPtr.Zero)
-                {
-                    Win32Native.DeleteDC(memDc);
-                }
-                if (screenDc != IntPtr.Zero)
-                {
-                    Win32Native.ReleaseDC(IntPtr.Zero, screenDc);
-                }
+                bmp.UnlockBits(bmpData);
             }
+            return pixels;
         }
 
         private static bool IsAllBlackGrid(byte[] bgra, int width, int height)

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("all", "quietwin", "quiet-win")]
+    [ValidateSet("all", "quietwin", "quiet-win", "quiet-cursor")]
     [string]$Target = "all",
     [string]$OutDir = ""
 )
@@ -123,4 +123,36 @@ if ($Target -eq "all" -or $Target -eq "quiet-win") {
     }
 }
 
-Write-Host "[build] Done ($Target). Output directory: $OutDir"
+if ($Target -eq "all" -or $Target -eq "quiet-cursor") {
+    $OverlayDir = Join-Path $RootDir "src\win\Overlay"
+    $OverlayFiles = @(Get-ChildItem -Path (Join-Path $OverlayDir "*.cs") -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+    if ($OverlayFiles.Count -eq 0) {
+        throw "[build.ps1] FATAL: No source files found in $OverlayDir"
+    }
+
+    $OverlayRefs = @(
+        (Join-Path $FwDir "System.Web.Extensions.dll"),
+        (Join-Path $FwDir "System.Drawing.dll"),
+        (Join-Path $FwDir "System.Windows.Forms.dll")
+    )
+    Assert-PathsExist $OverlayRefs ".NET WinForms assembly"
+
+    $OutCursor = Join-Path $OutDir "quiet-cursor.exe"
+    Write-Host "[build] Compiling quiet-cursor.exe (C# -> $OutCursor)..."
+    $OverlayRefArgs = $OverlayRefs | ForEach-Object { "/r:$_" }
+    $ArgsCursor = @(
+        "/nologo",
+        "/optimize+",
+        "/target:winexe",
+        "/platform:anycpu",
+        "/win32manifest:$Manifest",
+        "/out:$OutCursor"
+    ) + $OverlayRefArgs + $CommonFiles + $OverlayFiles
+
+    & $Csc @ArgsCursor
+    if ($LASTEXITCODE -ne 0) {
+        throw "[build.ps1] Compilation of quiet-cursor.exe failed with exit code $LASTEXITCODE"
+    }
+}
+
+Write-Host "[build] Done."

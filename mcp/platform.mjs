@@ -2,14 +2,15 @@
  * quiet-computer-use 跨平台常量与进程工具。
  *
  * macOS 与 Windows 共用同一套 MCP 服务：本模块集中处理平台差异
- * （quietwin 可执行文件名、Chrome/Edge 可执行路径、进程存活判断、进程树终止），
+ * （quietwin/quiet-cursor 路径、Chrome/Edge 解析、命名管道与哨兵、进程树终止），
  * 业务逻辑仍留在各自的 MCP 服务里。
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import crypto from "node:crypto";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,31 +22,306 @@ export const BIN_DIR = join(PLUGIN_ROOT, "bin");
 export const QWIN = join(BIN_DIR, IS_WIN ? "quietwin.exe" : "quietwin");
 
 const MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const MAC_EDGE = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
+const UID_NUM = typeof process.getuid === "function" ? process.getuid() : 0;
+const PIPE_PREFIX = "\\\\.\\pipe\\";
+
+let lastCursorSpawnAt = 0;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * 探测浏览器可执行文件。返回第一个存在的候选；Windows 下都不存在时返回第一个候选，
- * 让调用方的 `Chrome not found at ...` 报错能展示实际检查过的路径。
+ * 规范化标识 token，规则与 C# `IpcPaths.SanitizeToken` 保持一致。
  */
-export function resolveBrowserBinary() {
-  const override = process.env.PI_BROWSER_CHROME;
-  if (override && existsSync(override)) return override;
-  if (!IS_WIN) return MAC_CHROME;
+export function sanitizeToken(raw, fallback = "default") {
+  const cleaned = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return cleaned || fallback;
+}
 
+export function getNormalizedUserName() {
+  let raw = "";
+  try {
+    raw = userInfo().username || "";
+  } catch {
+    raw = process.env.USERNAME || process.env.USER || "";
+  }
+  return sanitizeToken(raw, "default");
+}
+
+function inferBrowserKind(binPath) {
+  return /msedge|microsoft edge/i.test(String(binPath || "")) ? "edge" : "chrome";
+}
+
+function windowsBrowserCandidates(kind) {
   const programFiles = process.env.ProgramFiles || "C:\\Program Files";
   const programFilesX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
   const localAppData = process.env.LOCALAPPDATA;
-  const candidates = [
+  if (kind === "edge") {
+    const list = [
+      join(programFilesX86, "Microsoft\\Edge\\Application\\msedge.exe"),
+      join(programFiles, "Microsoft\\Edge\\Application\\msedge.exe"),
+    ];
+    if (localAppData) list.push(join(localAppData, "Microsoft\\Edge\\Application\\msedge.exe"));
+    return list;
+  }
+  const list = [
     join(programFiles, "Google\\Chrome\\Application\\chrome.exe"),
     join(programFilesX86, "Google\\Chrome\\Application\\chrome.exe"),
   ];
-  if (localAppData) candidates.push(join(localAppData, "Google\\Chrome\\Application\\chrome.exe"));
-  candidates.push(
-    join(programFiles, "Microsoft\\Edge\\Application\\msedge.exe"),
-    join(programFilesX86, "Microsoft\\Edge\\Application\\msedge.exe")
-  );
-  return candidates.find((p) => existsSync(p)) || candidates[0];
+  if (localAppData) list.push(join(localAppData, "Google\\Chrome\\Application\\chrome.exe"));
+  return list;
+}
+
+/**
+ * 探测浏览器可执行文件并返回 `{ bin, kind }`，支持 `"auto"` / `"chrome"` / `"edge"`。
+ */
+export function resolveBrowserInfo(preferred = "auto") {
+  const rawPref = String(preferred || "auto").trim();
+  const lowerPref = rawPref.toLowerCase();
+
+  if (lowerPref !== "auto" && lowerPref !== "chrome" && lowerPref !== "edge") {
+    if (rawPref && existsSync(rawPref)) {
+      return { bin: rawPref, kind: inferBrowserKind(rawPref) };
+    }
+  }
+
+  let effectivePref = lowerPref === "chrome" || lowerPref === "edge" ? lowerPref : "auto";
+  if (effectivePref === "auto") {
+    const envOverrides = [
+      process.env.QUIET_BROWSER,
+      process.env.PI_BROWSER_BIN,
+      process.env.PI_BROWSER_CHROME,
+    ];
+    for (const val of envOverrides) {
+      const trimmed = String(val || "").trim();
+      if (!trimmed) continue;
+      const lowerVal = trimmed.toLowerCase();
+      if (lowerVal === "chrome" || lowerVal === "edge") {
+        effectivePref = lowerVal;
+        break;
+      }
+      if (lowerVal !== "auto" && existsSync(trimmed)) {
+        return { bin: trimmed, kind: inferBrowserKind(trimmed) };
+      }
+    }
+  }
+
+  if (!IS_WIN) {
+    if (effectivePref === "edge") return { bin: MAC_EDGE, kind: "edge" };
+    if (effectivePref === "chrome") return { bin: MAC_CHROME, kind: "chrome" };
+    if (existsSync(MAC_CHROME)) return { bin: MAC_CHROME, kind: "chrome" };
+    if (existsSync(MAC_EDGE)) return { bin: MAC_EDGE, kind: "edge" };
+    return { bin: MAC_CHROME, kind: "chrome" };
+  }
+
+  const chromeCandidates = windowsBrowserCandidates("chrome");
+  const edgeCandidates = windowsBrowserCandidates("edge");
+
+  if (effectivePref === "edge") {
+    return { bin: edgeCandidates.find((p) => existsSync(p)) || edgeCandidates[0], kind: "edge" };
+  }
+  if (effectivePref === "chrome") {
+    return { bin: chromeCandidates.find((p) => existsSync(p)) || chromeCandidates[0], kind: "chrome" };
+  }
+
+  const foundChrome = chromeCandidates.find((p) => existsSync(p));
+  if (foundChrome) return { bin: foundChrome, kind: "chrome" };
+  const foundEdge = edgeCandidates.find((p) => existsSync(p));
+  if (foundEdge) return { bin: foundEdge, kind: "edge" };
+  return { bin: chromeCandidates[0], kind: "chrome" };
+}
+
+/**
+ * 向后兼容字符串路径导出；内部委托给 `resolveBrowserInfo(preferred)`。
+ */
+export function resolveBrowserBinary(preferred = "auto") {
+  return resolveBrowserInfo(preferred).bin;
+}
+
+export function cursorSocketPath() {
+  if (IS_WIN) {
+    const override = (process.env.QUIET_CURSOR_PIPE || process.env.QUIET_CURSOR_SOCKET || "").trim();
+    if (override) {
+      if (override.toLowerCase().startsWith(PIPE_PREFIX) || override.includes("\\") || override.includes("/")) {
+        return override;
+      }
+      return PIPE_PREFIX + override;
+    }
+    return `${PIPE_PREFIX}quiet-cursor-${getNormalizedUserName()}`;
+  }
+  return (process.env.QUIET_CURSOR_SOCKET || "").trim() || `/tmp/quiet-cursor-${UID_NUM}.sock`;
+}
+
+function cursorPipeName() {
+  const full = cursorSocketPath();
+  return full.toLowerCase().startsWith(PIPE_PREFIX) ? full.slice(PIPE_PREFIX.length) : full;
+}
+
+export function abortSentinelPath() {
+  const override = (process.env.QUIET_ABORT_FILE || "").trim();
+  if (override) return override;
+  if (IS_WIN) {
+    return join(tmpdir(), `quiet-computer-use-abort-${getNormalizedUserName()}.json`);
+  }
+  return `/tmp/quiet-computer-use-abort-${UID_NUM}`;
+}
+
+export function pauseMarkerPath(targetKey) {
+  const safeKey = sanitizeToken(targetKey, "unknown");
+  if (IS_WIN) {
+    return join(tmpdir(), `quiet-win-pause-${getNormalizedUserName()}-${safeKey}.json`);
+  }
+  return `/tmp/quiet-win-pause-${UID_NUM}-${safeKey}`;
+}
+
+export function cursorBinaryPath(rootDir = PLUGIN_ROOT) {
+  return join(rootDir || PLUGIN_ROOT, "bin", IS_WIN ? "quiet-cursor.exe" : "quiet-cursor");
+}
+
+export function readAbortSentinel() {
+  const path = abortSentinelPath();
+  if (!existsSync(path)) return { active: false };
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    return {
+      active: true,
+      reason: parsed?.reason ? String(parsed.reason) : "Emergency stop active",
+      source: parsed?.source ? String(parsed.source) : "",
+    };
+  } catch {
+    return { active: true, reason: "Emergency stop active", source: "" };
+  }
+}
+
+function sendCursorOnce(payloadObj, timeoutMs) {
+  const target = cursorSocketPath();
+  return new Promise((resolve) => {
+    let settled = false;
+    let connected = false;
+    let errCode = "";
+    let buf = "";
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    let sock = null;
+    const timer = setTimeout(() => {
+      try {
+        sock?.destroy();
+      } catch {}
+      finish({ ok: false, code: "ETIMEDOUT" });
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      sock = net.createConnection(target);
+      sock.on("connect", () => {
+        connected = true;
+        try {
+          sock.write(JSON.stringify(payloadObj) + "\n");
+        } catch (err) {
+          try {
+            sock.destroy();
+          } catch {}
+          finish({ ok: false, code: err?.code || "EWRITE" });
+        }
+      });
+      sock.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\n");
+        if (nl < 0) return;
+        const firstLine = buf.slice(0, nl).trim();
+        try {
+          sock.destroy();
+        } catch {}
+        if (!firstLine) {
+          finish({ ok: true, value: { ok: true } });
+          return;
+        }
+        try {
+          finish({ ok: true, value: JSON.parse(firstLine) });
+        } catch {
+          finish({ ok: true, value: { ok: true, raw: firstLine } });
+        }
+      });
+      sock.on("end", () => {
+        if (!connected) {
+          finish({ ok: false, code: errCode || "ECONNRESET" });
+          return;
+        }
+        const trimmed = buf.trim();
+        if (!trimmed) {
+          finish({ ok: true, value: { ok: true } });
+          return;
+        }
+        try {
+          finish({ ok: true, value: JSON.parse(trimmed) });
+        } catch {
+          finish({ ok: true, value: { ok: true, raw: trimmed } });
+        }
+      });
+      sock.on("error", (err) => {
+        errCode = err?.code || "ERROR";
+        try {
+          sock.destroy();
+        } catch {}
+        finish({ ok: false, code: errCode });
+      });
+    } catch (err) {
+      finish({ ok: false, code: err?.code || "ERROR" });
+    }
+  });
+}
+
+/**
+ * 向 `quiet-cursor` 发送单行 JSON IPC 消息，连接失败时按需静默拉起守护进程并等待就绪后重发。
+ */
+export async function sendCursorIpc(
+  payloadObj,
+  { timeoutMs = 250, autoLaunch = true, rootDir = PLUGIN_ROOT } = {}
+) {
+  const first = await sendCursorOnce(payloadObj, timeoutMs);
+  if (first.ok) return first.value;
+
+  const canRetry = first.code === "ENOENT" || first.code === "ECONNREFUSED";
+  if (!autoLaunch || !canRetry) return null;
+
+  const binPath = cursorBinaryPath(rootDir);
+  if (!existsSync(binPath)) return null;
+
+  const now = Date.now();
+  if (now - lastCursorSpawnAt >= 3000) {
+    lastCursorSpawnAt = now;
+    try {
+      const args = IS_WIN
+        ? ["--pipe", cursorPipeName(), "--abort-file", abortSentinelPath(), "--idle-exit", "600"]
+        : ["--socket", cursorSocketPath(), "--abort-file", abortSentinelPath(), "--idle-exit", "600"];
+      const child = spawn(binPath, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.unref();
+    } catch {
+      return null;
+    }
+  }
+
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline) {
+    await sleep(60);
+    const retry = await sendCursorOnce(payloadObj, timeoutMs);
+    if (retry.ok) return retry.value;
+  }
+  return null;
 }
 
 /** Windows 上 `process.kill(pid, 0)` 对无权限的存活进程抛 EPERM，此时进程仍然存在。 */
@@ -333,4 +609,110 @@ class Rfc6455WebSocket {
       this._fail(e);
     }
   }
+}
+
+/* ------------------------------------ Built-in Browser Modal Dialog Cleanup -- */
+
+export function isInternalModalDialogUrl(url) {
+  const u = String(url || "");
+  return (
+    /^(edge|chrome):\/\/(sync-confirmation|signin-dice-web-intercept|profile-picker|intro|welcome|what-is-new)/i.test(u) ||
+    /^(edge|chrome):\/\/[a-z0-9-]+-dialog\b/i.test(u)
+  );
+}
+
+const DIALOG_DISMISS_EXPR = `(() => {
+  const roots = [document];
+  for (let i = 0; i < roots.length; i++) {
+    const r = roots[i];
+    if (!r || !r.querySelectorAll) continue;
+    for (const el of r.querySelectorAll("*")) {
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+  }
+  const safeSelectors = [
+    "#got-it-button",
+    "#cancelButton",
+    "#notNowButton",
+    "#decline-button",
+  ];
+  const fallbackSelectors = /sync-confirmation/i.test(location.href)
+    ? ["fluent-button", "cr-button", "button"]
+    : [];
+  for (const sel of [...safeSelectors, ...fallbackSelectors]) {
+    for (const r of roots) {
+      for (const btn of r.querySelectorAll(sel)) {
+        if (!btn.disabled) {
+          btn.click();
+          return { clicked: sel };
+        }
+      }
+    }
+  }
+  window.close();
+  return { closed: true };
+})()`;
+
+const dismissingDialogUrls = new Set();
+
+export async function dismissDialogTargetWs(wsUrl) {
+  if (!wsUrl || dismissingDialogUrls.has(wsUrl)) return;
+  dismissingDialogUrls.add(wsUrl);
+  let ws = null;
+  let timer = null;
+  try {
+    ws = connectWs(wsUrl, { timeoutMs: 2500 });
+    const pending = new Map();
+    let nextId = 1;
+    ws.on("message", (data) => {
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      if (msg.id && pending.has(msg.id)) {
+        const done = pending.get(msg.id);
+        pending.delete(msg.id);
+        done(msg);
+      }
+    });
+    ws.on("close", () => {
+      for (const done of pending.values()) done(null);
+      pending.clear();
+    });
+    await ws.ready;
+    const evalPromise = new Promise((resolveDone) => {
+      const reqId = nextId++;
+      pending.set(reqId, resolveDone);
+      ws.send(
+        JSON.stringify({
+          id: reqId,
+          method: "Runtime.evaluate",
+          params: { expression: DIALOG_DISMISS_EXPR, returnByValue: true, awaitPromise: true },
+        })
+      );
+    });
+    await Promise.race([
+      evalPromise,
+      new Promise((resolveDone) => {
+        timer = setTimeout(resolveDone, 1500);
+        timer.unref?.();
+      }),
+    ]);
+  } catch {
+  } finally {
+    if (timer) clearTimeout(timer);
+    try { ws?.close(); } catch {}
+    dismissingDialogUrls.delete(wsUrl);
+  }
+}
+
+export async function dismissBuiltinBrowserDialogs(port) {
+  if (!port) return;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    const list = await res.json();
+    if (!Array.isArray(list)) return;
+    const modals = list.filter((t) => isInternalModalDialogUrl(t?.url) && t?.webSocketDebuggerUrl);
+    await Promise.allSettled(modals.map((t) => dismissDialogTargetWs(t.webSocketDebuggerUrl)));
+  } catch {}
 }

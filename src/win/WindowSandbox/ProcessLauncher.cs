@@ -353,6 +353,23 @@ namespace QuietComputerUse.WindowSandbox
             return sb;
         }
 
+        private static bool NeedsCommandLineQuotes(string arg)
+        {
+            if (arg.Length == 0)
+            {
+                return true;
+            }
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char ch = arg[i];
+                if (char.IsWhiteSpace(ch) || ch == '"')
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static void AppendQuotedArg(StringBuilder sb, string arg)
         {
             if (arg == null)
@@ -360,7 +377,7 @@ namespace QuietComputerUse.WindowSandbox
                 sb.Append("\"\"");
                 return;
             }
-            if (arg.Length > 0 && arg.IndexOfAny(new char[] { ' ', '\t', '\n', '\v', '"' }) < 0)
+            if (!NeedsCommandLineQuotes(arg))
             {
                 sb.Append(arg);
                 return;

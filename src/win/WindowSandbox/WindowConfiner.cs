@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 using QuietComputerUse.Common;
@@ -31,6 +32,156 @@ namespace QuietComputerUse.WindowSandbox
     {
         private const int SandboxPad = 24;
         private const int MinWindowDim = 200;
+        private const double StartupGraceSeconds = 1.2;
+
+        private sealed class WatchEdgeTracker
+        {
+            private readonly Dictionary<long, bool> _prevForeground = new Dictionary<long, bool>();
+            private readonly Dictionary<long, bool> _prevIconic = new Dictionary<long, bool>();
+            private bool _hasSeenNonTargetForeground;
+            private bool _wasPaused;
+            private DateTime _graceBaselineUtc = DateTime.UtcNow;
+            private DateTime? _firstConfinedUtc;
+
+            public void MarkPaused()
+            {
+                _wasPaused = true;
+                ResetEdgeState();
+            }
+
+            public void OnUnpausedTick(int windowCount)
+            {
+                if (_wasPaused)
+                {
+                    _wasPaused = false;
+                    _graceBaselineUtc = DateTime.UtcNow;
+                    ResetEdgeState();
+                }
+
+                if (windowCount > 0 && !_firstConfinedUtc.HasValue)
+                {
+                    DateTime now = DateTime.UtcNow;
+                    _firstConfinedUtc = now;
+                    if (now > _graceBaselineUtc)
+                    {
+                        _graceBaselineUtc = now;
+                    }
+                }
+            }
+
+            public bool IsInGracePeriod()
+            {
+                if (!_firstConfinedUtc.HasValue)
+                {
+                    return true;
+                }
+                return (DateTime.UtcNow - _graceBaselineUtc).TotalSeconds < StartupGraceSeconds;
+            }
+
+            public IntPtr DetectRecallWindow(List<IntPtr> windows)
+            {
+                if (windows == null || windows.Count == 0 || IsInGracePeriod())
+                {
+                    return IntPtr.Zero;
+                }
+
+                IntPtr foreground = Win32Native.GetForegroundWindow();
+                for (int i = 0; i < windows.Count; i++)
+                {
+                    IntPtr hWnd = windows[i];
+                    if (!Win32Native.IsWindow(hWnd))
+                    {
+                        continue;
+                    }
+
+                    long key = hWnd.ToInt64();
+                    bool wasForeground;
+                    bool hadFg = _prevForeground.TryGetValue(key, out wasForeground);
+                    bool isForeground = foreground == hWnd;
+                    if (hadFg && _hasSeenNonTargetForeground && !wasForeground && isForeground)
+                    {
+                        return hWnd;
+                    }
+
+                    bool wasIconic;
+                    bool hadIconic = _prevIconic.TryGetValue(key, out wasIconic);
+                    bool isIconic = Win32Native.IsIconic(hWnd);
+                    if (hadIconic && !wasIconic && isIconic)
+                    {
+                        return hWnd;
+                    }
+                }
+
+                return IntPtr.Zero;
+            }
+
+            public void UpdateSnapshot(List<IntPtr> windows)
+            {
+                IntPtr foreground = Win32Native.GetForegroundWindow();
+                bool foregroundIsTarget = false;
+                HashSet<long> activeKeys = new HashSet<long>();
+
+                for (int i = 0; i < windows.Count; i++)
+                {
+                    IntPtr hWnd = windows[i];
+                    if (!Win32Native.IsWindow(hWnd))
+                    {
+                        continue;
+                    }
+
+                    long key = hWnd.ToInt64();
+                    activeKeys.Add(key);
+                    bool isForeground = foreground == hWnd;
+                    if (isForeground)
+                    {
+                        foregroundIsTarget = true;
+                    }
+                    _prevForeground[key] = isForeground;
+                    _prevIconic[key] = Win32Native.IsIconic(hWnd);
+                }
+
+                if (foreground != IntPtr.Zero && !foregroundIsTarget && windows.Count > 0)
+                {
+                    _hasSeenNonTargetForeground = true;
+                }
+
+                PruneClosedWindows(activeKeys);
+            }
+
+            private void ResetEdgeState()
+            {
+                _prevForeground.Clear();
+                _prevIconic.Clear();
+                _hasSeenNonTargetForeground = false;
+            }
+
+            private void PruneClosedWindows(HashSet<long> activeKeys)
+            {
+                List<long> staleKeys = null;
+                foreach (long key in _prevForeground.Keys)
+                {
+                    if (!activeKeys.Contains(key))
+                    {
+                        if (staleKeys == null)
+                        {
+                            staleKeys = new List<long>();
+                        }
+                        staleKeys.Add(key);
+                    }
+                }
+
+                if (staleKeys == null)
+                {
+                    return;
+                }
+
+                for (int i = 0; i < staleKeys.Count; i++)
+                {
+                    _prevForeground.Remove(staleKeys[i]);
+                    _prevIconic.Remove(staleKeys[i]);
+                }
+            }
+        }
 
         public static bool MoveWindowInto(IntPtr hWnd, SandboxBounds bounds, out int lastError)
         {
@@ -157,9 +308,119 @@ namespace QuietComputerUse.WindowSandbox
             return true;
         }
 
+        public static string NormalizeTargetForResolve(string target)
+        {
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = target.Trim();
+            if (trimmed.StartsWith("wid:", StringComparison.OrdinalIgnoreCase))
+            {
+                return "hwnd:" + trimmed.Substring(4).Trim();
+            }
+            if (trimmed.IndexOf(',') >= 0)
+            {
+                string[] parts = trimmed.Split(',');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string part = parts[i].Trim();
+                    if (part.StartsWith("wid:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        parts[i] = "hwnd:" + part.Substring(4).Trim();
+                    }
+                }
+                return string.Join(",", parts);
+            }
+            return trimmed;
+        }
+
+        public static long ExtractExplicitWid(string target)
+        {
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                return 0;
+            }
+
+            string trimmed = target.Trim();
+            if (trimmed.StartsWith("wid:", StringComparison.OrdinalIgnoreCase))
+            {
+                long widVal;
+                if (long.TryParse(trimmed.Substring(4).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out widVal) && widVal > 0)
+                {
+                    return widVal;
+                }
+                return 0;
+            }
+            if (trimmed.StartsWith("hwnd:", StringComparison.OrdinalIgnoreCase))
+            {
+                long hwndVal;
+                string firstToken = trimmed.Substring(5).Split(',')[0].Trim();
+                if (long.TryParse(firstToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out hwndVal) && hwndVal > 0)
+                {
+                    return hwndVal;
+                }
+                return 0;
+            }
+
+            long numericVal;
+            if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out numericVal)
+                && numericVal >= 65536L
+                && Win32Native.IsWindow(new IntPtr(numericVal)))
+            {
+                return numericVal;
+            }
+            return 0;
+        }
+
+        public static void ClearPauseMarkersForTarget(string rawTarget, TargetResolution res)
+        {
+            long explicitWid = ExtractExplicitWid(rawTarget);
+            int primaryPid = res != null ? res.PrimaryPid : 0;
+
+            InspectAndClearPauseKey(rawTarget);
+            string normalized = NormalizeTargetForResolve(rawTarget);
+            if (!string.Equals(normalized, rawTarget, StringComparison.Ordinal))
+            {
+                InspectAndClearPauseKey(normalized);
+            }
+            if (primaryPid > 0)
+            {
+                InspectAndClearPauseKey(primaryPid.ToString(CultureInfo.InvariantCulture));
+            }
+            if (explicitWid > 0)
+            {
+                InspectAndClearPauseKey("wid_" + explicitWid.ToString(CultureInfo.InvariantCulture));
+            }
+
+            if (res != null)
+            {
+                for (int i = 0; i < res.MatchedPids.Count; i++)
+                {
+                    int pid = res.MatchedPids[i];
+                    if (pid > 0)
+                    {
+                        InspectAndClearPauseKey(pid.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
+                for (int i = 0; i < res.Windows.Count; i++)
+                {
+                    long wid = res.Windows[i].ToInt64();
+                    if (wid > 0)
+                    {
+                        InspectAndClearPauseKey("wid_" + wid.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
+            }
+
+            IpcPaths.ClearPauseMarkers(rawTarget, primaryPid, explicitWid);
+        }
+
         public static ConfineResult ConfineTarget(string target, SandboxBounds bounds)
         {
-            TargetResolution res = WindowInspector.ResolveTarget(target, true);
+            string resolvedTarget = NormalizeTargetForResolve(target);
+            TargetResolution res = WindowInspector.ResolveTarget(resolvedTarget, true);
             bool hasTargetMatch = res.MatchedPids.Count > 0 || res.Windows.Count > 0;
             int movedCount = 0;
             int lastError = 0;
@@ -177,41 +438,116 @@ namespace QuietComputerUse.WindowSandbox
                 }
             }
 
+            if (hasTargetMatch && lastError != Win32Native.ERROR_ACCESS_DENIED)
+            {
+                ConfineOwnedPopups(res, bounds, null);
+                ClearPauseMarkersForTarget(target, res);
+            }
+
             return new ConfineResult(res.PrimaryPid, movedCount, lastError, hasTargetMatch);
+        }
+
+        public static void ConfineOwnedPopups(TargetResolution res, SandboxBounds bounds, HashSet<long> sandboxHiddenPopups)
+        {
+            if (res == null || bounds == null)
+            {
+                return;
+            }
+
+            HashSet<long> ownerHwnds;
+            HashSet<int> ownerPids;
+            CollectOwnerSets(res, out ownerHwnds, out ownerPids);
+
+            List<IntPtr> popups = WindowInspector.GetOwnedPopupWindows(ownerHwnds, ownerPids);
+            if (popups.Count == 0)
+            {
+                return;
+            }
+
+            List<ScreenInfo> physicalScreens = DisplayTopology.GetScreens();
+            for (int i = 0; i < popups.Count; i++)
+            {
+                IntPtr popupHwnd = popups[i];
+                if (!Win32Native.IsWindow(popupHwnd))
+                {
+                    continue;
+                }
+
+                uint popupFlags = Win32Native.SWP_NOSIZE
+                    | Win32Native.SWP_NOZORDER
+                    | Win32Native.SWP_NOACTIVATE
+                    | Win32Native.SWP_NOOWNERZORDER
+                    | Win32Native.SWP_NOSENDCHANGING
+                    | Win32Native.SWP_ASYNCWINDOWPOS;
+                bool moved = Win32Native.SetWindowPos(
+                    popupHwnd,
+                    IntPtr.Zero,
+                    bounds.X + SandboxPad,
+                    bounds.Y + SandboxPad,
+                    0,
+                    0,
+                    popupFlags);
+                if (!moved && Marshal.GetLastWin32Error() == Win32Native.ERROR_ACCESS_DENIED)
+                {
+                    continue;
+                }
+
+                Win32Native.RECT rect;
+                if (!Win32Native.GetWindowRect(popupHwnd, out rect))
+                {
+                    continue;
+                }
+
+                if (moved && IntersectsPhysicalScreen(rect, physicalScreens))
+                {
+                    WaitForAsyncWindowMove(popupHwnd);
+                    if (!Win32Native.GetWindowRect(popupHwnd, out rect))
+                    {
+                        continue;
+                    }
+                }
+
+                if (IntersectsPhysicalScreen(rect, physicalScreens))
+                {
+                    Win32Native.ShowWindowAsync(popupHwnd, Win32Native.SW_HIDE);
+                    long popupKey = popupHwnd.ToInt64();
+                    if (sandboxHiddenPopups != null)
+                    {
+                        sandboxHiddenPopups.Add(popupKey);
+                    }
+                    IpcPaths.RecordHiddenPopup(popupKey);
+                }
+            }
         }
 
         public static int WatchDisplay(string target, SandboxBounds bounds, double intervalSec)
         {
             double clampedSec = intervalSec > 0 ? intervalSec : 0.5;
             int sleepMs = Math.Max(50, (int)(clampedSec * 1000.0));
+            string resolvedTarget = NormalizeTargetForResolve(target);
 
             HashSet<long> trackedHwnds = new HashSet<long>();
             HashSet<int> trackedPids = new HashSet<int>();
+            HashSet<long> sandboxHiddenPopups = new HashSet<long>();
+            WatchEdgeTracker edgeTracker = new WatchEdgeTracker();
 
             while (true)
             {
-                TargetResolution res = WindowInspector.ResolveTarget(target, true);
-                for (int i = 0; i < res.ExplicitHwnds.Count; i++)
-                {
-                    trackedHwnds.Add(res.ExplicitHwnds[i].ToInt64());
-                }
-                for (int i = 0; i < res.Windows.Count; i++)
-                {
-                    trackedHwnds.Add(res.Windows[i].ToInt64());
-                }
-                for (int i = 0; i < res.MatchedPids.Count; i++)
-                {
-                    trackedPids.Add(res.MatchedPids[i]);
-                }
+                TargetResolution res = WindowInspector.ResolveTarget(resolvedTarget, true);
+                CollectTrackedTargets(res, trackedHwnds, trackedPids);
 
-                for (int i = 0; i < res.Windows.Count; i++)
+                if (IsTargetOrWindowPaused(target, resolvedTarget, res))
                 {
-                    int winErr;
-                    MoveWindowInto(res.Windows[i], bounds, out winErr);
+                    RestoreSandboxHiddenPopups(res, sandboxHiddenPopups);
+                    edgeTracker.MarkPaused();
+                }
+                else
+                {
+                    HandleUnpausedWatchTick(target, resolvedTarget, bounds, res, edgeTracker, sandboxHiddenPopups);
                 }
 
                 bool anyValidWindow = HasAnyValidWindow(trackedHwnds);
-                bool anyAliveProcess = HasAnyAliveProcess(target, res.IsExplicitHwndTarget, trackedPids);
+                bool anyAliveProcess = HasAnyAliveProcess(resolvedTarget, res.IsExplicitHwndTarget, trackedPids);
                 if (!anyAliveProcess && !anyValidWindow)
                 {
                     return 0;
@@ -223,55 +559,63 @@ namespace QuietComputerUse.WindowSandbox
 
         public static void RestoreToMain(string target, out int primaryPid, out int restoredCount, out int lastError)
         {
-            ScreenInfo main = DisplayTopology.GetMainScreen(DisplayTopology.GetScreens());
-            int mainMidX = main.X + main.W / 2;
-            int mainMidY = main.Y + main.H / 2;
-            int destX = Math.Max(40, mainMidX - 500);
-            int destY = Math.Max(60, mainMidY - 340);
+            RestoreToMain(target, null, out primaryPid, out restoredCount, out lastError);
+        }
 
-            TargetResolution res = WindowInspector.ResolveTarget(target, true, true);
+        public static void RestoreToMain(
+            string target,
+            HashSet<long> sandboxHiddenPopups,
+            out int primaryPid,
+            out int restoredCount,
+            out int lastError)
+        {
+            ScreenInfo main = DisplayTopology.GetMainScreen(DisplayTopology.GetScreens());
+            string resolvedTarget = NormalizeTargetForResolve(target);
+            TargetResolution res = WindowInspector.ResolveTarget(resolvedTarget, true, true);
             primaryPid = res.PrimaryPid;
             restoredCount = 0;
             lastError = 0;
 
-            uint flags = Win32Native.SWP_NOSIZE
-                | Win32Native.SWP_NOACTIVATE
-                | Win32Native.SWP_NOZORDER
-                | Win32Native.SWP_NOOWNERZORDER
-                | Win32Native.SWP_NOSENDCHANGING
-                | Win32Native.SWP_ASYNCWINDOWPOS
-                | Win32Native.SWP_SHOWWINDOW;
+            uint flags = BuildRestoreWindowFlags();
+            IntPtr restoredIconicHwnd = IntPtr.Zero;
 
             for (int i = 0; i < res.Windows.Count; i++)
             {
                 IntPtr hWnd = res.Windows[i];
-                if (!Win32Native.IsWindow(hWnd))
+                if (restoredIconicHwnd == IntPtr.Zero && Win32Native.IsWindow(hWnd) && Win32Native.IsIconic(hWnd))
                 {
-                    continue;
+                    restoredIconicHwnd = hWnd;
                 }
+                RestoreSingleWindowToMain(hWnd, main, flags, ref restoredCount, ref lastError);
+            }
 
-                if (Win32Native.IsIconic(hWnd))
-                {
-                    Win32Native.ShowWindowAsync(hWnd, Win32Native.SW_SHOWNOACTIVATE);
-                }
+            if (restoredIconicHwnd != IntPtr.Zero)
+            {
+                WaitForAsyncWindowMove(restoredIconicHwnd);
+            }
 
-                if (Win32Native.SetWindowPos(hWnd, IntPtr.Zero, destX, destY, 0, 0, flags))
-                {
-                    restoredCount++;
-                    continue;
-                }
+            List<long> cleanedOrRestoredHwnds;
+            List<IntPtr> popupsToRestore = CollectPopupsForRestore(res, sandboxHiddenPopups, out cleanedOrRestoredHwnds);
+            for (int i = 0; i < popupsToRestore.Count; i++)
+            {
+                RestoreSingleWindowToMain(popupsToRestore[i], main, flags, ref restoredCount, ref lastError);
+            }
 
-                int err = Marshal.GetLastWin32Error();
-                if (err == Win32Native.ERROR_ACCESS_DENIED)
-                {
-                    lastError = Win32Native.ERROR_ACCESS_DENIED;
-                }
+            if (cleanedOrRestoredHwnds.Count > 0)
+            {
+                IpcPaths.RemoveHiddenPopups(cleanedOrRestoredHwnds);
+            }
+
+            if (sandboxHiddenPopups != null)
+            {
+                sandboxHiddenPopups.Clear();
             }
         }
 
         public static void HideTarget(string target, out int primaryPid, out int hiddenCount)
         {
-            TargetResolution res = WindowInspector.ResolveTarget(target, true);
+            string resolvedTarget = NormalizeTargetForResolve(target);
+            TargetResolution res = WindowInspector.ResolveTarget(resolvedTarget, true);
             primaryPid = res.PrimaryPid;
             hiddenCount = 0;
 
@@ -287,6 +631,480 @@ namespace QuietComputerUse.WindowSandbox
                     hiddenCount++;
                 }
             }
+        }
+
+        private static void HandleUnpausedWatchTick(
+            string rawTarget,
+            string resolvedTarget,
+            SandboxBounds bounds,
+            TargetResolution res,
+            WatchEdgeTracker edgeTracker,
+            HashSet<long> sandboxHiddenPopups)
+        {
+            edgeTracker.OnUnpausedTick(res.Windows.Count);
+
+            IntPtr recalledHwnd = edgeTracker.DetectRecallWindow(res.Windows);
+            if (recalledHwnd != IntPtr.Zero)
+            {
+                int notifyPid = res.PrimaryPid > 0 ? res.PrimaryPid : GetWindowProcessId(recalledHwnd);
+                long wid = recalledHwnd.ToInt64();
+                IpcPaths.WritePauseMarker(rawTarget, notifyPid, wid, "taskbar_recall");
+
+                int restoredPid;
+                int restoredCount;
+                int restoreErr;
+                RestoreToMain(resolvedTarget, sandboxHiddenPopups, out restoredPid, out restoredCount, out restoreErr);
+                if (notifyPid <= 0)
+                {
+                    notifyPid = restoredPid;
+                }
+
+                NotifyPipRecalledAsync(notifyPid, wid);
+                edgeTracker.MarkPaused();
+                return;
+            }
+
+            for (int i = 0; i < res.Windows.Count; i++)
+            {
+                int winErr;
+                MoveWindowInto(res.Windows[i], bounds, out winErr);
+            }
+
+            ConfineOwnedPopups(res, bounds, sandboxHiddenPopups);
+            edgeTracker.UpdateSnapshot(res.Windows);
+        }
+
+        private static void CollectOwnerSets(TargetResolution res, out HashSet<long> ownerHwnds, out HashSet<int> ownerPids)
+        {
+            ownerHwnds = new HashSet<long>();
+            ownerPids = new HashSet<int>();
+            if (res == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < res.Windows.Count; i++)
+            {
+                long wid = res.Windows[i].ToInt64();
+                if (wid > 0)
+                {
+                    ownerHwnds.Add(wid);
+                }
+            }
+            for (int i = 0; i < res.ExplicitHwnds.Count; i++)
+            {
+                long wid = res.ExplicitHwnds[i].ToInt64();
+                if (wid > 0)
+                {
+                    ownerHwnds.Add(wid);
+                }
+            }
+            if (res.PrimaryPid > 0)
+            {
+                ownerPids.Add(res.PrimaryPid);
+            }
+            for (int i = 0; i < res.MatchedPids.Count; i++)
+            {
+                if (res.MatchedPids[i] > 0)
+                {
+                    ownerPids.Add(res.MatchedPids[i]);
+                }
+            }
+        }
+
+        private static bool IntersectsPhysicalScreen(Win32Native.RECT rect, List<ScreenInfo> screens)
+        {
+            if (screens == null || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < screens.Count; i++)
+            {
+                ScreenInfo s = screens[i];
+                if (s.IsVirtual || s.W <= 0 || s.H <= 0)
+                {
+                    continue;
+                }
+
+                int sRight = s.X + s.W;
+                int sBottom = s.Y + s.H;
+                if (rect.Left < sRight && rect.Right > s.X && rect.Top < sBottom && rect.Bottom > s.Y)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void WaitForAsyncWindowMove(IntPtr hWnd)
+        {
+            IntPtr dummy;
+            Win32Native.SendMessageTimeoutW(
+                hWnd,
+                0,
+                IntPtr.Zero,
+                IntPtr.Zero,
+                Win32Native.SMTO_ABORTIFHUNG,
+                60,
+                out dummy);
+            Thread.Sleep(25);
+        }
+
+        private static uint BuildRestoreWindowFlags()
+        {
+            return Win32Native.SWP_NOSIZE
+                | Win32Native.SWP_NOACTIVATE
+                | Win32Native.SWP_NOZORDER
+                | Win32Native.SWP_NOOWNERZORDER
+                | Win32Native.SWP_NOSENDCHANGING
+                | Win32Native.SWP_ASYNCWINDOWPOS
+                | Win32Native.SWP_SHOWWINDOW;
+        }
+
+        private sealed class HiddenPopupRestorePlan
+        {
+            public readonly List<IntPtr> PopupsToRestore = new List<IntPtr>();
+            public readonly HashSet<long> SeenPopups = new HashSet<long>();
+            public readonly List<long> CleanedHwnds = new List<long>();
+        }
+
+        private static bool IsPopupOwnedByTarget(
+            IntPtr popupHwnd,
+            HashSet<long> ownerHwnds,
+            HashSet<int> ownerPids)
+        {
+            IntPtr owner = Win32Native.GetWindow(popupHwnd, Win32Native.GW_OWNER);
+            if (owner != IntPtr.Zero && ownerHwnds.Contains(owner.ToInt64()))
+            {
+                return true;
+            }
+
+            int popupPid = GetWindowProcessId(popupHwnd);
+            return popupPid > 0 && ownerPids.Contains(popupPid);
+        }
+
+        private static HiddenPopupRestorePlan CollectSandboxHiddenPopups(
+            TargetResolution res,
+            HashSet<long> sandboxHiddenPopups)
+        {
+            HiddenPopupRestorePlan plan = new HiddenPopupRestorePlan();
+
+            if (sandboxHiddenPopups != null && sandboxHiddenPopups.Count > 0)
+            {
+                foreach (long wid in sandboxHiddenPopups)
+                {
+                    if (wid <= 0)
+                    {
+                        continue;
+                    }
+                    IntPtr popupHwnd = new IntPtr(wid);
+                    if (!Win32Native.IsWindow(popupHwnd))
+                    {
+                        plan.CleanedHwnds.Add(wid);
+                        continue;
+                    }
+                    Win32Native.ShowWindowAsync(popupHwnd, Win32Native.SW_SHOWNOACTIVATE);
+                    plan.CleanedHwnds.Add(wid);
+                    if (plan.SeenPopups.Add(wid))
+                    {
+                        plan.PopupsToRestore.Add(popupHwnd);
+                    }
+                }
+            }
+
+            HashSet<long> persisted = IpcPaths.ReadHiddenPopups();
+            if (persisted.Count > 0)
+            {
+                HashSet<long> ownerHwnds;
+                HashSet<int> ownerPids;
+                CollectOwnerSets(res, out ownerHwnds, out ownerPids);
+
+                foreach (long wid in persisted)
+                {
+                    if (wid == 0)
+                    {
+                        continue;
+                    }
+                    IntPtr popupHwnd = new IntPtr(wid);
+                    if (!Win32Native.IsWindow(popupHwnd))
+                    {
+                        plan.CleanedHwnds.Add(wid);
+                        continue;
+                    }
+                    if (plan.SeenPopups.Contains(wid))
+                    {
+                        plan.CleanedHwnds.Add(wid);
+                        continue;
+                    }
+                    if (IsPopupOwnedByTarget(popupHwnd, ownerHwnds, ownerPids))
+                    {
+                        Win32Native.ShowWindowAsync(popupHwnd, Win32Native.SW_SHOWNOACTIVATE);
+                        plan.CleanedHwnds.Add(wid);
+                        if (plan.SeenPopups.Add(wid))
+                        {
+                            plan.PopupsToRestore.Add(popupHwnd);
+                        }
+                    }
+                }
+            }
+
+            return plan;
+        }
+
+        private static List<IntPtr> CollectPopupsForRestore(
+            TargetResolution res,
+            HashSet<long> sandboxHiddenPopups,
+            out List<long> cleanedHwnds)
+        {
+            HiddenPopupRestorePlan plan = CollectSandboxHiddenPopups(res, sandboxHiddenPopups);
+            cleanedHwnds = plan.CleanedHwnds;
+
+            HashSet<long> ownerHwnds;
+            HashSet<int> ownerPids;
+            CollectOwnerSets(res, out ownerHwnds, out ownerPids);
+            List<IntPtr> visiblePopups = WindowInspector.GetOwnedPopupWindows(ownerHwnds, ownerPids);
+            for (int i = 0; i < visiblePopups.Count; i++)
+            {
+                IntPtr popupHwnd = visiblePopups[i];
+                long wid = popupHwnd.ToInt64();
+                if (wid > 0 && Win32Native.IsWindow(popupHwnd) && plan.SeenPopups.Add(wid))
+                {
+                    plan.PopupsToRestore.Add(popupHwnd);
+                }
+            }
+
+            return plan.PopupsToRestore;
+        }
+
+        private static void RestoreSandboxHiddenPopups(TargetResolution res, HashSet<long> sandboxHiddenPopups)
+        {
+            HiddenPopupRestorePlan plan = CollectSandboxHiddenPopups(res, sandboxHiddenPopups);
+            if (plan.PopupsToRestore.Count > 0)
+            {
+                ScreenInfo main = DisplayTopology.GetMainScreen(DisplayTopology.GetScreens());
+                uint flags = BuildRestoreWindowFlags();
+                int restoredCount = 0;
+                int lastError = 0;
+
+                for (int i = 0; i < plan.PopupsToRestore.Count; i++)
+                {
+                    RestoreSingleWindowToMain(plan.PopupsToRestore[i], main, flags, ref restoredCount, ref lastError);
+                }
+            }
+
+            if (plan.CleanedHwnds.Count > 0)
+            {
+                IpcPaths.RemoveHiddenPopups(plan.CleanedHwnds);
+            }
+
+            if (sandboxHiddenPopups != null)
+            {
+                sandboxHiddenPopups.Clear();
+            }
+        }
+
+        private static void RestoreSingleWindowToMain(
+            IntPtr hWnd,
+            ScreenInfo main,
+            uint flags,
+            ref int restoredCount,
+            ref int lastError)
+        {
+            if (!Win32Native.IsWindow(hWnd))
+            {
+                return;
+            }
+
+            int destX;
+            int destY;
+            ComputeCenteredMainPosition(hWnd, main, restoredCount, out destX, out destY);
+
+            if (Win32Native.IsIconic(hWnd))
+            {
+                UpdateIconicNormalPosition(hWnd, destX, destY);
+                Win32Native.ShowWindowAsync(hWnd, Win32Native.SW_SHOWNOACTIVATE);
+            }
+
+            if (Win32Native.SetWindowPos(hWnd, IntPtr.Zero, destX, destY, 0, 0, flags))
+            {
+                restoredCount++;
+                return;
+            }
+
+            int err = Marshal.GetLastWin32Error();
+            if (err == Win32Native.ERROR_ACCESS_DENIED)
+            {
+                lastError = Win32Native.ERROR_ACCESS_DENIED;
+            }
+        }
+
+        private static void CollectTrackedTargets(TargetResolution res, HashSet<long> trackedHwnds, HashSet<int> trackedPids)
+        {
+            for (int i = 0; i < res.ExplicitHwnds.Count; i++)
+            {
+                trackedHwnds.Add(res.ExplicitHwnds[i].ToInt64());
+            }
+            for (int i = 0; i < res.Windows.Count; i++)
+            {
+                trackedHwnds.Add(res.Windows[i].ToInt64());
+            }
+            for (int i = 0; i < res.MatchedPids.Count; i++)
+            {
+                trackedPids.Add(res.MatchedPids[i]);
+            }
+        }
+
+        private static bool IsTargetOrWindowPaused(string rawTarget, string resolvedTarget, TargetResolution res)
+        {
+            if (IpcPaths.IsTargetPaused(rawTarget, res.PrimaryPid))
+            {
+                return true;
+            }
+            if (!string.Equals(resolvedTarget, rawTarget, StringComparison.Ordinal)
+                && IpcPaths.IsTargetPaused(resolvedTarget, 0))
+            {
+                return true;
+            }
+            for (int i = 0; i < res.MatchedPids.Count; i++)
+            {
+                if (IpcPaths.IsTargetPaused(null, res.MatchedPids[i]))
+                {
+                    return true;
+                }
+            }
+            for (int i = 0; i < res.Windows.Count; i++)
+            {
+                long wid = res.Windows[i].ToInt64();
+                if (wid > 0 && IpcPaths.IsTargetPaused("wid_" + wid.ToString(CultureInfo.InvariantCulture), 0))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void InspectAndClearPauseKey(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                return;
+            }
+
+            string pausePath = IpcPaths.GetPauseFilePath(key);
+            Dictionary<string, object> saved = IpcPaths.ReadJsonDictionary(pausePath);
+            if (saved != null)
+            {
+                string savedTarget = ReadDictString(saved, "target");
+                int savedPid = (int)ReadDictLong(saved, "pid");
+                long savedWid = ReadDictLong(saved, "wid");
+                IpcPaths.ClearPauseMarkers(savedTarget, savedPid, savedWid);
+            }
+            IpcPaths.DeleteFileSafe(pausePath);
+        }
+
+        private static string ReadDictString(Dictionary<string, object> dict, string key)
+        {
+            object val;
+            if (dict != null && dict.TryGetValue(key, out val) && val != null)
+            {
+                return Convert.ToString(val);
+            }
+            return string.Empty;
+        }
+
+        private static long ReadDictLong(Dictionary<string, object> dict, string key)
+        {
+            object val;
+            if (dict == null || !dict.TryGetValue(key, out val) || val == null)
+            {
+                return 0;
+            }
+            try
+            {
+                return Convert.ToInt64(val, CultureInfo.InvariantCulture);
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+
+        private static int GetWindowProcessId(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero)
+            {
+                return 0;
+            }
+            uint rawPid = 0;
+            Win32Native.GetWindowThreadProcessId(hWnd, out rawPid);
+            return (int)rawPid;
+        }
+
+        private static void NotifyPipRecalledAsync(int primaryPid, long wid)
+        {
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["cmd"] = "pip";
+            payload["action"] = "recalled";
+            payload["pid"] = primaryPid;
+            payload["wid"] = wid;
+            CursorPipeClient.NotifyAsync(payload, false);
+        }
+
+        private static void ComputeCenteredMainPosition(IntPtr hWnd, ScreenInfo main, int cascadeIndex, out int destX, out int destY)
+        {
+            int winW = 1000;
+            int winH = 680;
+            if (!Win32Native.IsIconic(hWnd))
+            {
+                Win32Native.RECT rect;
+                if (Win32Native.GetWindowRect(hWnd, out rect) && rect.Width > 0 && rect.Height > 0)
+                {
+                    winW = rect.Width;
+                    winH = rect.Height;
+                }
+            }
+            else
+            {
+                Win32Native.WINDOWPLACEMENT placement = new Win32Native.WINDOWPLACEMENT();
+                placement.length = Marshal.SizeOf(typeof(Win32Native.WINDOWPLACEMENT));
+                if (Win32Native.GetWindowPlacement(hWnd, ref placement)
+                    && placement.rcNormalPosition.Width > 0
+                    && placement.rcNormalPosition.Height > 0)
+                {
+                    winW = placement.rcNormalPosition.Width;
+                    winH = placement.rcNormalPosition.Height;
+                }
+            }
+
+            int clampedW = Math.Min(winW, Math.Max(320, main.W - 80));
+            int clampedH = Math.Min(winH, Math.Max(240, main.H - 120));
+            int cascade = (cascadeIndex % 6) * 28;
+            int rawX = main.X + Math.Max(40, (main.W - clampedW) / 2) + cascade;
+            int rawY = main.Y + Math.Max(40, (main.H - clampedH) / 2) + cascade;
+
+            int maxRightBound = main.X + Math.Max(80, main.W - 240);
+            int maxBottomBound = main.Y + Math.Max(80, main.H - 180);
+            destX = rawX <= maxRightBound ? rawX : main.X + 40 + (cascadeIndex % 3) * 24;
+            destY = rawY <= maxBottomBound ? rawY : main.Y + 40 + (cascadeIndex % 3) * 24;
+        }
+
+        private static void UpdateIconicNormalPosition(IntPtr hWnd, int destX, int destY)
+        {
+            Win32Native.WINDOWPLACEMENT placement = new Win32Native.WINDOWPLACEMENT();
+            placement.length = Marshal.SizeOf(typeof(Win32Native.WINDOWPLACEMENT));
+            if (!Win32Native.GetWindowPlacement(hWnd, ref placement))
+            {
+                return;
+            }
+
+            int normW = placement.rcNormalPosition.Width > 0 ? placement.rcNormalPosition.Width : 1000;
+            int normH = placement.rcNormalPosition.Height > 0 ? placement.rcNormalPosition.Height : 680;
+            placement.rcNormalPosition.Left = destX;
+            placement.rcNormalPosition.Top = destY;
+            placement.rcNormalPosition.Right = destX + normW;
+            placement.rcNormalPosition.Bottom = destY + normH;
+            Win32Native.SetWindowPlacement(hWnd, ref placement);
         }
 
         private static bool HasAnyValidWindow(HashSet<long> hwnds)

@@ -19,14 +19,25 @@ import { promisify } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { IS_WIN, QWIN, resolveBrowserBinary, pidAlive, terminateProcess, connectWs } from "./platform.mjs";
+import {
+  IS_WIN,
+  QWIN,
+  PLUGIN_ROOT,
+  resolveBrowserInfo,
+  pidAlive,
+  terminateProcess,
+  pauseMarkerPath,
+  sendCursorIpc,
+  dismissBuiltinBrowserDialogs,
+  connectWs,
+  isInternalModalDialogUrl,
+} from "./platform.mjs";
 
 const execFileP = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = dirname(__dirname);
 const BIN_DIR = join(PLUGIN_ROOT, "bin");
 const VDISP = join(BIN_DIR, "vdisplay");
-const CHROME = resolveBrowserBinary();
+const UID_NUM = typeof process.getuid === "function" ? process.getuid() : 0;
 
 // 与 ~/.pi/agent/quietchrome 共享状态目录，做到无缝认领与复用同一个常驻虚拟屏/静默 Chrome，绝不多占 CGVirtualDisplay 槽位！
 const STATE_DIR = join(homedir(), ".pi", "agent", "quietchrome");
@@ -35,9 +46,76 @@ const APPS_STATE = join(STATE_DIR, "confined-apps.json");
 const LOGDIR = join(STATE_DIR, "logs");
 
 const SANDBOX_NAME = "WindowsOffscreenSandbox";
+const PIP_ENABLED = !["0", "false", "off", "no"].includes(
+  String(process.env.QUIET_PIP || "auto").trim().toLowerCase()
+);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.error("[quiet-display]", ...a);
+
+function collectPauseKeys(target, pid, hwnds = []) {
+  const keys = new Set();
+  const numPid = Number(pid);
+  if (numPid > 0) keys.add(String(numPid));
+  const targetStr = String(target || "").trim();
+  if (targetStr) keys.add(targetStr);
+  for (const wid of hwnds || []) {
+    const numWid = Number(wid);
+    if (numWid > 0) keys.add(`wid_${numWid}`);
+  }
+  return Array.from(keys);
+}
+
+function isPausedOnMain(target, pid, hwnds = []) {
+  for (const key of collectPauseKeys(target, pid, hwnds)) {
+    if (existsSync(pauseMarkerPath(key))) return true;
+    if (!IS_WIN && existsSync(`/tmp/quiet-win-pause-${UID_NUM}-${key}`)) return true;
+  }
+  return false;
+}
+
+function clearPausedMarkers(target, pid, hwnds = []) {
+  for (const key of collectPauseKeys(target, pid, hwnds)) {
+    try { rmSync(pauseMarkerPath(key), { force: true }); } catch {}
+    if (!IS_WIN) {
+      try { rmSync(`/tmp/quiet-win-pause-${UID_NUM}-${key}`, { force: true }); } catch {}
+    }
+  }
+}
+
+async function notifyPiP(payloadObj, autoLaunch = true) {
+  if (!PIP_ENABLED) return null;
+  try {
+    return await sendCursorIpc(payloadObj, { timeoutMs: 250, autoLaunch, rootDir: PLUGIN_ROOT });
+  } catch {
+    return null;
+  }
+}
+
+function isBrowserApp(target, label = "") {
+  return /chrome|msedge|edge|firefox|brave|arc|opera|vivaldi/i.test(`${target || ""} ${label || ""}`);
+}
+
+function browserDisplayName(kind) {
+  return kind === "edge" ? "Microsoft Edge" : "Google Chrome";
+}
+
+function inferBrowserKindFromState(st) {
+  if (!st) return null;
+  if (st.browserKind === "edge" || st.browserKind === "chrome") return st.browserKind;
+  if (st.profile && /edge-profile/i.test(String(st.profile))) return "edge";
+  if (st.browserBin && /msedge|microsoft edge/i.test(String(st.browserBin))) return "edge";
+  return "chrome";
+}
+
+async function waitPidExit(pid, timeoutMs = 3000) {
+  if (!pid || pid <= 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!pidAlive(pid)) return;
+    await sleep(100);
+  }
+}
 
 function readJson(path, fallback = null) {
   try { return JSON.parse(readFileSync(path, "utf8")); } catch { return fallback; }
@@ -390,17 +468,16 @@ async function waitLiveChromePort(profile) {
 }
 
 /**
- * 同步更新所有受控进程（Chrome + 其他隔离 App）的守护进程坐标（例如虚拟屏刚迁移到对角安全区之后）。
+ * 同步更新所有受控进程（Chrome/Edge + 其他隔离 App）的守护进程坐标（例如虚拟屏刚迁移到对角安全区之后）。
  */
-async function refreshGuardForPid(target, oldGuardPid, disp) {
+async function refreshGuardForPid(target, oldGuardPid, disp, respectUserMainView = false) {
   if (oldGuardPid && pidAlive(oldGuardPid)) {
-    if (IS_WIN) {
-      await terminateProcess(oldGuardPid);
-    } else {
-      try { process.kill(oldGuardPid, "SIGTERM"); } catch {}
-    }
+    await terminateProcess(oldGuardPid, 0);
   }
-  await confineToDisplay(target, disp);
+  const numTarget = Number(target);
+  if (!(respectUserMainView && isPausedOnMain(numTarget > 0 ? null : target, numTarget > 0 ? numTarget : null))) {
+    await confineToDisplay(target, disp);
+  }
   return spawnGuard(target, disp);
 }
 
@@ -412,22 +489,69 @@ function guardTargetFrom(info, fallback) {
   return String(fallback);
 }
 
+async function stopPreviousBrowserForSwitch(prev) {
+  if (!prev) return;
+  let oldPid = prev.chromePid;
+  if ((!oldPid || !pidAlive(oldPid)) && prev.profile) {
+    oldPid = await chromePidByProfile(prev.profile);
+  }
+  if (prev.guardPid && pidAlive(prev.guardPid)) {
+    await terminateProcess(prev.guardPid, 0);
+  }
+  if (oldPid && oldPid > 0) {
+    await notifyPiP({ cmd: "pip", action: "remove_pid", pid: oldPid }, false);
+    if (pidAlive(oldPid)) {
+      await terminateProcess(oldPid, 1000);
+      await waitPidExit(oldPid, 3000);
+    }
+    clearPausedMarkers(null, oldPid);
+  }
+  if (prev.profile) {
+    try { rmSync(join(prev.profile, "DevToolsActivePort"), { force: true }); } catch {}
+  }
+}
+
 export async function quietStart(opts = {}) {
   const size = opts.size || "1280x860";
   const [vw, vh] = size.split("x").map(Number);
-  const profile = opts.profile || join(STATE_DIR, "profile");
+  const prev = readJson(STATE);
+  const prevKind = inferBrowserKindFromState(prev);
+
+  const hasEnvBrowser = Boolean(
+    process.env.QUIET_BROWSER || process.env.PI_BROWSER_BIN || process.env.PI_BROWSER_CHROME
+  );
+  const prevAlive = Boolean(
+    prev && ((prev.chromePid && pidAlive(prev.chromePid)) || (prev.profile && (await chromePidByProfile(prev.profile))))
+  );
+
+  let prefBrowser = String(opts.browser || "auto").trim().toLowerCase();
+  if (!["auto", "chrome", "edge"].includes(prefBrowser)) prefBrowser = "auto";
+  if (opts.browser === undefined && !hasEnvBrowser && prevAlive && prevKind) {
+    prefBrowser = prevKind;
+  }
+
+  const browserInfo = resolveBrowserInfo(prefBrowser);
+  const browserBin = browserInfo.bin;
+  const browserKind = browserInfo.kind;
+  const defaultProfile = join(STATE_DIR, browserKind === "edge" ? "edge-profile" : "profile");
+  const profile = opts.profile || defaultProfile;
   const url = opts.url || "about:blank";
 
+  const switchedBrowser = Boolean(prev && prevAlive && prevKind && prevKind !== browserKind);
+  if (switchedBrowser) {
+    await stopPreviousBrowserForSwitch(prev);
+  }
+
   mkdirSync(profile, { recursive: true });
-  const prev = readJson(STATE);
   const disp = await ensureVirtualDisplay(Math.max(1920, (vw || 1280) + 80), Math.max(1080, (vh || 860) + 80));
 
   let pid = await chromePidByProfile(profile);
+  const freshlyLaunched = !pid;
   const beforeFront = await getFrontmost();
   let port = null;
 
   if (!pid) {
-    // 陈旧的端口文件会让等待逻辑误认领上一个 Chrome 的端口。
+    // 陈旧的端口文件会让等待逻辑误认领上一个浏览器实例的端口。
     try { rmSync(join(profile, "DevToolsActivePort"), { force: true }); } catch {}
 
     const args = [
@@ -440,17 +564,22 @@ export async function quietStart(opts = {}) {
       "--disable-background-timer-throttling",
       "--disable-backgrounding-occluded-windows",
       "--disable-renderer-backgrounding",
-      "--disable-features=CalculateNativeWinOcclusion,Translate,MediaRouter",
+      "--disable-features=CalculateNativeWinOcclusion,Translate,MediaRouter,msImplicitSignIn,msEdgeSync,msFre,EdgeFre,SyncPromoAfterSigninIntercept",
+      "--disable-sync",
+      "--no-service-autorun",
       "--disable-blink-features=AutomationControlled",
       url,
     ];
 
     if (IS_WIN) {
+      if (!existsSync(browserBin)) {
+        throw new Error(`${browserDisplayName(browserKind)} not found at ${browserBin}`);
+      }
       const r = await sh(
         QWIN,
         [
           "launch",
-          CHROME,
+          browserBin,
           String(disp.originX),
           String(disp.originY),
           String(disp.width),
@@ -462,45 +591,65 @@ export async function quietStart(opts = {}) {
       );
       const launched = parseJsonOutput(r.out);
       if (!r.ok || launched?.ok === false) {
-        throw new Error("quietwin launch Chrome failed: " + (launched?.error || r.err || r.out));
+        throw new Error(`quietwin launch ${browserKind} failed: ` + (launched?.error || r.err || r.out));
       }
       port = await waitLiveChromePort(profile);
-      if (!port) throw new Error("Chrome did not expose a debugging port in time");
+      if (!port) throw new Error(`${browserDisplayName(browserKind)} did not expose a debugging port in time`);
       pid = await chromePidByProfile(profile);
-      if (!pid) throw new Error("Chrome did not start");
+      if (!pid) throw new Error(`${browserDisplayName(browserKind)} did not start`);
       await confineToDisplay(pid, disp);
     } else {
-      const r = await sh("/usr/bin/open", ["-g", "-j", "-n", "-a", CHROME, "--args", ...args], { timeout: 30000 });
-      if (!r.ok) throw new Error("open Chrome failed: " + r.err);
+      if (!existsSync(browserBin)) {
+        throw new Error(`${browserDisplayName(browserKind)} not found at ${browserBin}`);
+      }
+      const r = await sh("/usr/bin/open", ["-g", "-j", "-n", "-a", browserBin, "--args", ...args], { timeout: 30000 });
+      if (!r.ok) throw new Error(`open ${browserDisplayName(browserKind)} failed: ` + r.err);
 
+      port = await waitLiveChromePort(profile);
+      if (!port) throw new Error(`${browserDisplayName(browserKind)} did not expose a debugging port in time`);
       for (let i = 0; i < 60 && !pid; i++) {
         await sleep(250);
         pid = await chromePidByProfile(profile);
       }
-      if (!pid) throw new Error("Chrome did not start");
+      if (!pid) throw new Error(`${browserDisplayName(browserKind)} did not start`);
     }
   }
 
-  if (!port) port = IS_WIN ? await waitLiveChromePort(profile) : await chromePort(profile);
-  // 若虚拟屏坐标发生了变化或原先守护已死，重启守护以锁定新坐标
+  if (freshlyLaunched) {
+    clearPausedMarkers(null, pid);
+  }
+  if (!port) port = await waitLiveChromePort(profile);
+  if (port) {
+    await dismissBuiltinBrowserDialogs(port);
+    setTimeout(() => dismissBuiltinBrowserDialogs(port).catch(() => {}), 1500).unref?.();
+  }
+
+  // 若虚拟屏坐标发生了变化、浏览器已切换或原先守护已死，重启守护以锁定新目标/坐标；
+  // 若用户已主动将现有浏览器召回主屏查看（pauseMarker 存在且非首次新启动），则绝不强行拽回！
   const coordsChanged =
     !prev || prev.originX !== disp.originX || prev.originY !== disp.originY;
-  let guardPid = prev?.guardPid;
-  if (coordsChanged || !pidAlive(guardPid)) {
-    guardPid = await refreshGuardForPid(pid, guardPid, disp);
-  } else {
+  const userViewing = !freshlyLaunched && isPausedOnMain(null, pid);
+  const pidChanged = Boolean(!prev || prev.chromePid !== pid || switchedBrowser);
+  let guardPid = switchedBrowser ? null : prev?.guardPid;
+  if (pidChanged || coordsChanged || !pidAlive(guardPid)) {
+    guardPid = await refreshGuardForPid(pid, guardPid, disp, userViewing);
+  } else if (!userViewing) {
     await confineToDisplay(pid, disp);
   }
 
+  const wins = await windowsOf(pid);
+  const primaryWid = wins.find((w) => w.w > 200)?.wid || wins[0]?.wid || 0;
   const afterFront = await getFrontmost();
   const st = {
     mode: disp.mode,
+    browserKind,
+    browserBin,
     chromePid: pid,
     port,
     profile,
     vdisplayPid: disp.pid,
     guardPid,
-    displayID: disp.displayID ?? null,
+    displayID: disp.displayID ?? prev?.displayID ?? null,
     originX: disp.originX,
     originY: disp.originY,
     width: disp.width,
@@ -508,15 +657,32 @@ export async function quietStart(opts = {}) {
     mainRightX: disp.mainRightX,
     mainBottomY: disp.mainBottomY,
     diagonalSafe: disp.diagonalSafe,
-    startedAt: prev?.startedAt || new Date().toISOString(),
+    startedAt: (!switchedBrowser && prev?.startedAt) || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     size,
   };
   writeJson(STATE, st);
 
+  notifyPiP(
+    {
+      cmd: "pip",
+      action: "register",
+      pid,
+      ...(primaryWid ? { wid: primaryWid } : {}),
+      app: browserDisplayName(browserKind),
+      title: browserKind === "edge" ? "静默 Edge" : "静默浏览器",
+      label: userViewing ? "主屏查看中" : "虚拟屏浏览器已就绪",
+      virtualDisplay: !userViewing,
+      browser: true,
+      source: "display",
+    },
+    true
+  ).catch(() => {});
+
   return {
     ok: true,
     mode: disp.mode,
+    browserKind,
     cdpPort: port,
     chromePid: pid,
     virtualDisplay: {
@@ -540,7 +706,7 @@ export async function quietStatus() {
   const confinedApps = readJson(APPS_STATE, {});
 
   if (!st && !vScreen) {
-    return { running: false, screens, confinedApps: [] };
+    return { running: false, browserKind: null, paused: false, screens, confinedApps: [] };
   }
 
   const sandboxMode = Boolean(st) && (st.mode === "offscreen-sandbox" || (IS_WIN && !vScreen));
@@ -550,6 +716,7 @@ export async function quietStatus() {
     chromePid = await chromePidByProfile(st.profile);
   }
   const chromeAlive = pidAlive(chromePid);
+  const browserKind = inferBrowserKindFromState(st);
   const vdispPid = sandboxMode
     ? null
     : ((st?.vdisplayPid && pidAlive(st.vdisplayPid)) ? st.vdisplayPid : await findRunningVdisplayPid());
@@ -570,7 +737,7 @@ export async function quietStatus() {
     activeScreen = refreshed.find((s) => s.displayID === activeScreen.displayID) || activeScreen;
     if (chromeAlive && st) {
       const disp = { originX: activeScreen.x, originY: activeScreen.y, width: activeScreen.w, height: activeScreen.h };
-      st.guardPid = await refreshGuardForPid(chromePid, st.guardPid, disp);
+      st.guardPid = await refreshGuardForPid(chromePid, st.guardPid, disp, true);
       st.originX = activeScreen.x;
       st.originY = activeScreen.y;
       st.diagonalSafe = isDiagonalSafe(activeScreen, safe);
@@ -591,18 +758,31 @@ export async function quietStatus() {
   const liveConfined = [];
   for (const [k, info] of Object.entries(confinedApps)) {
     const p = Number(k);
+    const ownerPid = p > 0 ? p : Number(info?.ownerPids?.[0] || 0);
     const alive = p > 0 ? pidAlive(p) : pidAlive(info?.guardPid);
     if (alive) {
-      liveConfined.push({ key: k, pid: p > 0 ? p : null, ...info, guardAlive: pidAlive(info?.guardPid) });
+      const appPaused = isPausedOnMain(info?.target || k, ownerPid, info?.hwnds || []);
+      liveConfined.push({
+        key: k,
+        pid: ownerPid > 0 ? ownerPid : null,
+        ...info,
+        guardAlive: pidAlive(info?.guardPid),
+        paused: appPaused,
+        userViewingOnMain: appPaused,
+      });
     }
   }
 
+  const browserPaused = isPausedOnMain(null, chromePid);
   const front = await getFrontmost();
   return {
     running: sandboxMode ? Boolean(chromeAlive && parkedWins.length > 0) : (chromeAlive && vdispAlive),
     mode: st?.mode || (vScreen ? "vdisplay" : null),
+    browserKind,
+    paused: browserPaused,
     chromeAlive,
     chromePid: chromePid || null,
+    chromeUserViewingOnMain: browserPaused,
     cdpPort: st?.port || null,
     vdispAlive,
     vdisplayPid: vdispPid || null,
@@ -631,13 +811,22 @@ export async function quietStatus() {
 export async function quietStop() {
   const st = readJson(STATE);
   const confinedApps = readJson(APPS_STATE, {});
-  for (const info of Object.values(confinedApps)) {
+  for (const [k, info] of Object.entries(confinedApps)) {
     await terminateProcess(info?.guardPid, 0);
+    const appPid = Number(k) > 0 ? Number(k) : Number(info?.ownerPids?.[0] || 0);
+    if (appPid > 0) {
+      await notifyPiP({ cmd: "pip", action: "release", pid: appPid }, false);
+    }
+    clearPausedMarkers(info?.target || k, appPid, info?.hwnds || []);
   }
   try { rmSync(APPS_STATE, { force: true }); } catch {}
 
   if (st) {
     await terminateProcess(st.guardPid, 0);
+    if (st.chromePid) {
+      await notifyPiP({ cmd: "pip", action: "release", pid: st.chromePid }, false);
+      clearPausedMarkers(null, st.chromePid);
+    }
     await terminateProcess(st.chromePid, 1000);
     if (st.mode !== "offscreen-sandbox") {
       await terminateProcess(st.vdisplayPid, 500);
@@ -702,9 +891,29 @@ async function confineAppWindows(target, disp) {
   };
   writeJson(APPS_STATE, appsMap);
 
+  const primaryPid = ownerPids[0] || resolvedPid || null;
+  const primaryWid = hwnds[0] || 0;
+  clearPausedMarkers(target, primaryPid, hwnds);
+  if (primaryPid || primaryWid) {
+    notifyPiP(
+      {
+        cmd: "pip",
+        action: "register",
+        ...(primaryPid ? { pid: primaryPid } : {}),
+        ...(primaryWid ? { wid: primaryWid } : {}),
+        app: /^\d+$/.test(String(target)) ? "" : String(target),
+        label: "虚拟屏后台运行",
+        virtualDisplay: true,
+        browser: isBrowserApp(target),
+        source: "display",
+      },
+      true
+    ).catch(() => {});
+  }
+
   return {
     ok: true,
-    pid: ownerPids[0] || resolvedPid || null,
+    pid: primaryPid,
     windowsMoved,
     windows: hwnds,
     guardTarget,
@@ -753,6 +962,26 @@ export async function quietConfineApp(target) {
   };
   writeJson(APPS_STATE, appsMap);
 
+  clearPausedMarkers(target, resolvedPid);
+  if (resolvedPid > 0) {
+    const wins = await windowsOf(resolvedPid);
+    const primaryWid = wins[0]?.wid || 0;
+    notifyPiP(
+      {
+        cmd: "pip",
+        action: "register",
+        pid: resolvedPid,
+        ...(primaryWid ? { wid: primaryWid } : {}),
+        app: /^\d+$/.test(String(target)) ? "" : String(target),
+        label: "虚拟屏后台运行",
+        virtualDisplay: true,
+        browser: isBrowserApp(target),
+        source: "display",
+      },
+      true
+    ).catch(() => {});
+  }
+
   return {
     ok: true,
     pid: resolvedPid,
@@ -796,11 +1025,31 @@ async function launchAppWindows(appName, extraArgs, disp) {
   };
   writeJson(APPS_STATE, appsMap);
 
+  const primaryPid = info.launchedPid || ownerPids[0] || null;
+  const primaryWid = hwnds[0] || 0;
+  clearPausedMarkers(appName, primaryPid, hwnds);
+  if (primaryPid || primaryWid) {
+    notifyPiP(
+      {
+        cmd: "pip",
+        action: "register",
+        ...(primaryPid ? { pid: primaryPid } : {}),
+        ...(primaryWid ? { wid: primaryWid } : {}),
+        app: String(appName),
+        label: "虚拟屏后台运行",
+        virtualDisplay: true,
+        browser: isBrowserApp(appName),
+        source: "display",
+      },
+      true
+    ).catch(() => {});
+  }
+
   const after = await getFrontmost();
   return {
     ok: true,
     appName,
-    pid: info.launchedPid || ownerPids[0] || null,
+    pid: primaryPid,
     windows: hwnds,
     windowsMoved: Number(info.windowsMoved ?? 0),
     guardTarget,
@@ -851,13 +1100,19 @@ export async function quietReleaseApp(target) {
   if (!showRes.ok) throw new Error(showRes.err || `Failed to release ${target}`);
   const pidMatch = showRes.out.match(/pid (\d+):/);
   const resolvedPid = pidMatch ? Number(pidMatch[1]) : Number(target);
+  const primaryPid = (Number.isFinite(resolvedPid) && resolvedPid > 0 ? resolvedPid : null) || Number(info?.ownerPids?.[0] || 0) || null;
 
   const mapKey = key || (Number.isFinite(resolvedPid) && appsMap[resolvedPid] ? resolvedPid : null);
   if (mapKey) {
     delete appsMap[mapKey];
     writeJson(APPS_STATE, appsMap);
   }
-  return { ok: true, pid: resolvedPid || null, message: showRes.out };
+
+  clearPausedMarkers(target, primaryPid, info?.hwnds || []);
+  if (primaryPid) {
+    notifyPiP({ cmd: "pip", action: "release", pid: primaryPid }, false).catch(() => {});
+  }
+  return { ok: true, pid: primaryPid, message: showRes.out };
 }
 
 async function cdpEval(port, expression, timeoutMs = 8000) {
@@ -869,7 +1124,13 @@ async function cdpEval(port, expression, timeoutMs = 8000) {
     });
     const list = await res.json();
     const tab = list.find(
-      (t) => t.type === "page" && !t.url.startsWith("chrome") && !t.url.startsWith("devtools")
+      (t) =>
+        t.type === "page" &&
+        typeof t.url === "string" &&
+        !t.url.startsWith("chrome") &&
+        !t.url.startsWith("edge") &&
+        !t.url.startsWith("devtools") &&
+        !isInternalModalDialogUrl(t.url)
     );
     if (!tab) return { error: "no page tab" };
 
@@ -919,12 +1180,16 @@ async function migrateSandboxIfNeeded() {
   const disp = { originX: st.originX, originY: st.originY, width: st.width, height: st.height };
 
   const chromeTarget = pidAlive(st.chromePid) ? st.chromePid : null;
-  if (chromeTarget) st.guardPid = await refreshGuardForPid(chromeTarget, st.guardPid, disp);
+  if (chromeTarget) st.guardPid = await refreshGuardForPid(chromeTarget, st.guardPid, disp, true);
 
   const appsMap = readJson(APPS_STATE, {});
   for (const [key, info] of Object.entries(appsMap)) {
     const target = guardTargetFrom(info, key);
-    info.guardPid = await refreshGuardForPid(target, info.guardPid, disp);
+    const appPid = Number(key) > 0 ? Number(key) : Number(info?.ownerPids?.[0] || 0);
+    const paused = isPausedOnMain(info?.target || key, appPid, info?.hwnds || []);
+    if (!paused) {
+      info.guardPid = await refreshGuardForPid(target, info.guardPid, disp, true);
+    }
     info.display = { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height };
   }
   writeJson(APPS_STATE, appsMap);
@@ -963,13 +1228,21 @@ const TOOLS = [
   {
     name: "quiet_start",
     description:
-      "Start or reuse the invisible headful Chrome in the isolation area (60fps, visibilityState=visible, zero pixels on physical screen, never steals focus).",
+      "Start or reuse the invisible headful Chrome/Edge in the isolation area (60fps, visibilityState=visible, zero pixels on physical screen, never steals focus). Switching `browser` stops the previous managed browser, cleans up its guard/PiP card, and launches the requested browser.",
     inputSchema: {
       type: "object",
       properties: {
+        browser: {
+          type: "string",
+          enum: ["auto", "chrome", "edge"],
+          description: "Browser to launch or switch to: auto (default), chrome, or edge",
+        },
         url: { type: "string", description: "Initial URL, default about:blank" },
         size: { type: "string", description: "Window size WxH, default 1280x860" },
-        profile: { type: "string", description: "Chrome user-data-dir; default ~/.pi/agent/quietchrome/profile" },
+        profile: {
+          type: "string",
+          description: "Browser user-data-dir; defaults to ~/.pi/agent/quietchrome/profile (Chrome) or edge-profile (Edge)",
+        },
       },
     },
   },

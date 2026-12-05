@@ -64,6 +64,7 @@ namespace QuietComputerUse.WindowSandbox
     {
         private const int MinWindowWidth = 81;
         private const int MinWindowHeight = 51;
+        private const int MinOwnedPopupDim = 40;
         private const long MinValidHwndValue = 65536L;
         private const long WS_CAPTION = 0x00C00000L;
         private const long WS_THICKFRAME = 0x00040000L;
@@ -173,6 +174,72 @@ namespace QuietComputerUse.WindowSandbox
                 rec.IsCloaked = Win32Native.IsWindowCloaked(hWnd);
                 rec.Bounds = bounds;
                 results.Add(rec);
+                return true;
+            };
+
+            Win32Native.EnumWindows(callback, IntPtr.Zero);
+            return results;
+        }
+
+        public static List<IntPtr> GetOwnedPopupWindows(HashSet<long> ownerHwnds, HashSet<int> ownerPids)
+        {
+            List<IntPtr> results = new List<IntPtr>();
+            bool hasHwnds = ownerHwnds != null && ownerHwnds.Count > 0;
+            bool hasPids = ownerPids != null && ownerPids.Count > 0;
+            if (!hasHwnds && !hasPids)
+            {
+                return results;
+            }
+
+            Win32Native.EnumWindowsProc callback = delegate(IntPtr hWnd, IntPtr lParam)
+            {
+                if (!Win32Native.IsWindow(hWnd) || !Win32Native.IsWindowVisible(hWnd))
+                {
+                    return true;
+                }
+
+                if (hasHwnds && ownerHwnds.Contains(hWnd.ToInt64()))
+                {
+                    return true;
+                }
+
+                IntPtr owner = Win32Native.GetWindow(hWnd, Win32Native.GW_OWNER);
+                if (owner == IntPtr.Zero)
+                {
+                    return true;
+                }
+
+                if (Win32Native.IsWindowCloaked(hWnd))
+                {
+                    return true;
+                }
+
+                long exStyle = Win32Native.GetWindowLongValue(hWnd, Win32Native.GWL_EXSTYLE);
+                if ((exStyle & Win32Native.WS_EX_TRANSPARENT) != 0)
+                {
+                    return true;
+                }
+
+                Win32Native.RECT bounds;
+                if (!Win32Native.GetWindowRect(hWnd, out bounds))
+                {
+                    return true;
+                }
+                if (bounds.Width < MinOwnedPopupDim || bounds.Height < MinOwnedPopupDim)
+                {
+                    return true;
+                }
+
+                uint rawPid = 0;
+                Win32Native.GetWindowThreadProcessId(hWnd, out rawPid);
+                int pid = (int)rawPid;
+
+                bool matchesOwner = hasHwnds && ownerHwnds.Contains(owner.ToInt64());
+                bool matchesPid = hasPids && pid > 0 && ownerPids.Contains(pid);
+                if (matchesOwner || matchesPid)
+                {
+                    results.Add(hWnd);
+                }
                 return true;
             };
 

@@ -1,13 +1,17 @@
-# macOS metadata
+# macOS & Windows metadata
 .DS_Store
 .AppleDouble
 .LSOverride
 ._*
+Thumbs.db
 
-# Compiled local binaries (build with ./scripts/build.sh)
+# Compiled local binaries & symbols (build with ./scripts/build.sh or .\scripts\build.ps1)
 bin/
+obj/
+*.exe
+*.pdb
 
-# Machine-specific MCP config containing absolute paths (generate with ./scripts/install.sh)
+# Machine-specific MCP config containing absolute paths (generate with ./scripts/install.sh or .\scripts\install.ps1)
 mcp_config.json
 
 # Logs and temporary artifacts

@@ -13,7 +13,7 @@ if (-not (Test-Path -LiteralPath $BuildScript -PathType Leaf)) {
     throw "[install] FATAL: build script not found: $BuildScript"
 }
 
-Write-Host "[install] Building quietwin.exe and quiet-win.exe..."
+Write-Host "[install] Building quietwin.exe, quiet-win.exe, and quiet-cursor.exe..."
 & $BuildScript -Target all
 if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
     throw "[install] FATAL: build.ps1 exited with code $LASTEXITCODE"
@@ -52,7 +52,8 @@ $NodeExe = Resolve-NodeExe
 
 $QuietWin = Join-Path $RootDir "bin\quiet-win.exe"
 $QuietWinSandbox = Join-Path $RootDir "bin\quietwin.exe"
-foreach ($binary in @($QuietWin, $QuietWinSandbox)) {
+$QuietCursor = Join-Path $RootDir "bin\quiet-cursor.exe"
+foreach ($binary in @($QuietWin, $QuietWinSandbox, $QuietCursor)) {
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
         throw "[install] FATAL: missing build output: $binary"
     }
