@@ -61,6 +61,7 @@ namespace QuietComputerUse.Common
         public const uint WM_SETTEXT = 0x000C;
         public const uint WM_GETTEXT = 0x000D;
         public const uint WM_GETTEXTLENGTH = 0x000E;
+        public const uint BM_CLICK = 0x00F5;
         public const int WM_MOUSEACTIVATE = 0x0021;
         public const int WM_NCHITTEST = 0x0084;
         public const uint WM_KEYDOWN = 0x0100;
@@ -326,6 +327,17 @@ namespace QuietComputerUse.Common
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        public static string GetWindowClassName(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return string.Empty;
+            StringBuilder sb = new StringBuilder(128);
+            int read = GetClassNameW(hWnd, sb, sb.Capacity);
+            return read > 0 ? sb.ToString() : string.Empty;
+        }
 
         public static string GetWindowTitle(IntPtr hWnd)
         {

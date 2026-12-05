@@ -83,7 +83,8 @@ namespace QuietComputerUse.DesktopMcp
             int toX,
             int toY,
             int durationMs,
-            string label)
+            string label,
+            int holdMs = 0)
         {
             Win32Native.RECT winRect;
             if (!TryGetWindowRectSafe(hWnd, out winRect))
@@ -95,6 +96,10 @@ namespace QuietComputerUse.DesktopMcp
             extra["fromX"] = fromX;
             extra["fromY"] = fromY;
             extra["duration"] = Math.Max(0.06, durationMs / 1000.0);
+            if (holdMs > 0)
+            {
+                extra["hold"] = holdMs / 1000.0;
+            }
             ReportCore("drag", pid, hWnd, toX, toY, null, winRect, label, extra);
         }
 

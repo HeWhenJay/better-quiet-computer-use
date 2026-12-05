@@ -6,17 +6,52 @@
 
 ---
 
-## 实机演示（macOS 15.3 真实录屏）
+## 双平台实机演示
 
-以下为 **macOS 15.3（Apple Silicon）** 真实单镜录屏：直接执行 `bin/quiet-mac` MCP 工具操控 `QuietVirtualDisplay` 后台窗口，同步展示原生 `quiet-cursor` 穿透光标、顶部状态胶囊与 `ScreenCaptureKit` 多窗画中画——全程 **0 次抢焦点、物理鼠标 0 像素移动**：
+以下均为真实物理机单镜直录，全程保持**零前台抢焦点**与**零物理鼠标劫持**。
 
-![Better Quiet Computer Use 实机演示](./assets/demo.gif)
+### Windows 11 25H2 (Build 26200)
 
-> **演示内容（[观看 1080p 高清原片 MP4](./assets/demo.mp4)）：**
-> 1. **00:00–00:05 · 零抢焦点后台写入与点击**：直接写入后台窗口 `AXValue` 并触发 `AXPress`，前台工作窗口完全不受打扰（`AI Focus Stolen: 0`，`AI Physical Mouse Hijack: 0 px`）。
-> 2. **00:05–00:10 · 后台鼠标滚轮翻页**：单通道 `.pixel` 平滑滚轮（`scroll(pid, direction: "down")`）翻阅多页文档，无需定位 `AXScrollBar`。
-> 3. **00:10–00:16 · 后台左键按住拖拽**：缓动 `drag()` 拖动后台滑块（`18% → 86%`）并跨列拖拽看板卡片（`In Progress → Verified ✓`），实时呈现虚线轨迹反馈。
-> 4. **00:16–00:20 · 多窗实况画中画（单窗 → 2 列网格）与本地 Vision OCR**：原生 `ScreenCaptureKit` 画中画一键切双列同屏预览，AI 光标严格硬件夹层渲染于用户前台窗口之后。
+> **实机审计：** `AI Focus Stolen: 0` · `Mouse Hijack: 0 px` · [观看完整高清 MP4](./assets/demo-win.mp4)
+
+<p align="center">
+  <img src="./assets/demo-win.gif" alt="Windows 11 25H2 零干扰单镜实机演示" width="880" />
+</p>
+
+1. **零焦点写入与点击** — 对后台原生控件静默执行 `WM_SETTEXT` 文本写入与 `BM_CLICK` 触发，绝不置顶后台窗或抢夺键盘焦点。
+2. **后台鼠标滚轮滚动** — 在用户前台工作区完全锁定的情况下，流畅滚动 60 行多页文档（`P1 -> P6 (96%)`）。
+3. **平滑按住拖拽** — 连续后台拖动进度滑块（`18% -> 87%`）并将看板卡片从 `In Progress` 拖入 `Verified` 列。
+4. **双列实况画中画与屏外 WinRT OCR** — 实时切换多窗 PiP（`Focus -> Grid`），并对屏外沙盒窗口执行原生 `Windows.Media.Ocr` 离线识别。
+
+<details>
+<summary><strong>macOS 15.3（Apple Silicon）实机演示</strong> — 点击展开（GIF + 1080p 高清 MP4）</summary>
+
+<br />
+
+> **实机审计：** `AI Focus Stolen: 0` · `AI Physical Mouse Hijack: 0 px` · [观看 1080p 高清原片 MP4](./assets/demo.mp4)
+
+<p align="center">
+  <img src="./assets/demo.gif" alt="macOS 15.3 零干扰实机演示" width="880" />
+</p>
+
+1. **00:00–00:05 · 零抢焦点后台写入与点击**：直接写入后台窗口 `AXValue` 并触发 `AXPress`，前台工作窗口完全不受打扰。
+2. **00:05–00:10 · 后台鼠标滚轮翻页**：单通道 `.pixel` 平滑滚轮（`scroll(pid, direction: "down")`）翻阅多页文档，无需定位 `AXScrollBar`。
+3. **00:10–00:16 · 后台左键按住拖拽**：缓动 `drag()` 拖动后台滑块（`18% → 86%`）并跨列拖拽看板卡片（`In Progress → Verified ✓`）。
+4. **00:16–00:20 · 多窗实况画中画（单窗 → 2 列网格）与本地 Vision OCR**：原生 `ScreenCaptureKit` 画中画一键切双列同屏预览，AI 光标严格硬件夹层渲染于用户前台窗口之后。
+
+</details>
+
+---
+
+## 双平台功能对等总览
+
+| 核心能力 | macOS | Windows 10 / 11 | 对等状态 |
+| :--- | :--- | :--- | :---: |
+| **核心桌面操控** | `quiet-mac`（**16 工具**） | `quiet-win`（**16 工具**） | 完全对齐 |
+| **屏外沙盒与零置顶启停重启** | `quiet-display`（**8 工具**，含 `quiet_restart_app` 与 Chrome/Edge 切换） | `quiet-display`（**8 工具**，含 `quiet_restart_app` 与 Chrome/Edge 切换） | 完全对齐 |
+| **有头浏览器自动化** | `quiet-browser`（**14 工具**，含 `screenshot(full_page)`） | `quiet-browser`（**14 工具**，含 `screenshot(full_page)`） | 完全对齐 |
+| **视觉反馈与安全急停** | 穿透 AI 光标 · 状态胶囊 · 多窗实况 PiP · 双击 `ESC` 急停 | 穿透 AI 光标 · 状态胶囊 · 多窗实况 PiP · 双击 `ESC` 急停 | 双端内置 |
+| **原生 Gemini 桌面桥接** | `gemini-desktop`（**15 工具**，检测到 `Gemini.app` 自动启用） | — *（Windows 暂无原生 Gemini 桌面端）* | macOS 可选专属 |
 
 ---
 
@@ -152,6 +187,41 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 - **macOS 权限要求**：需在系统设置中为宿主应用开启「辅助功能」与「录屏与系统录音」，已在 macOS 15.3（Apple Silicon `arm64`）完整实机验证。
 - **Windows UIPI 权限隔离**：普通权限运行的 `quiet-win.exe`、`quietwin.exe` 与 `quiet-cursor.exe` 无法操控管理员提权窗口；当前台为管理员窗口时无法读取被动双击 `ESC`，可通过状态胶囊 **`立即急停`** 或 `control(action: "abort")` 触发急停。
 - **Windows 硬件加速窗口截图与拖拽**：`PrintWindow` 对 GDI 与 WPF 窗口可直接后台捕获，遇到全黑 DirectComposition 表面时 `shot` 与画中画会明确提示（网页操作与截图请使用 `quiet-browser` 的 `screenshot`）；后台 `PostMessageW` 拖拽适用于不依赖全局 `SetCapture` 校验的自绘画布。
+
+## 贡献者与协作规范
+
+<table>
+  <tr>
+    <td align="center" width="220">
+      <a href="https://github.com/HeWhenJay">
+        <img src="https://github.com/HeWhenJay.png?size=80" width="80" height="80" alt="HeWhenJay" /><br />
+        <sub><b>@HeWhenJay</b></sub>
+      </a><br />
+      <sub>项目作者与维护者</sub>
+    </td>
+    <td align="center" width="380">
+      <a href="https://github.com/sheng143998">
+        <img src="https://github.com/sheng143998.png?size=80" width="80" height="80" alt="sheng143998" /><br />
+        <sub><b>@sheng143998</b></sub>
+      </a><br />
+      <sub>核心贡献者 · PR #1 贡献零依赖 Windows 10/11 <code>quiet-win</code>、<code>quiet-cursor</code>、<code>quietwin</code> 离屏沙盒与跨平台 MCP 底座</sub>
+    </td>
+  </tr>
+</table>
+
+<p>
+  <a href="https://github.com/HeWhenJay/better-quiet-computer-use/graphs/contributors">
+    <img src="https://contrib.rocks/image?repo=HeWhenJay/better-quiet-computer-use" alt="Contributors" />
+  </a>
+</p>
+
+### 协作与 PR 规范
+
+- **分支保护：** `main` 分支已启用保护，所有外部改动均须通过 Pull Request 提交。
+- **双平台 CI 门禁：** 每个 PR 均须自动通过 **macOS + Windows** 原生编译构建、Node 语法检查与 **LF** 换行符校验。
+- **代码审阅：** 所有 PR 均须经由 `CODEOWNERS` 审阅通过后方可合并。
+
+---
 
 ## 开源协议
 

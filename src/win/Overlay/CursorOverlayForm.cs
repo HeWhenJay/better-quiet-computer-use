@@ -29,6 +29,10 @@ namespace QuietComputerUse.Overlay
         private int _scrollDelta;
         private DateTime _lastActionUtc;
         private DateTime _rippleStartUtc;
+        private bool _dragAnimActive;
+        private DateTime _dragStartUtc;
+        private double _dragDurationSec;
+        private double _dragHoldSec;
         private bool _isVisibleOnScreen;
         private bool _isLayeredVisible;
         private bool _occluded;
@@ -48,7 +52,7 @@ namespace QuietComputerUse.Overlay
             Bounds = new Rectangle(-32000, -32000, 1, 1);
 
             _animTimer = new Timer();
-            _animTimer.Interval = 33;
+            _animTimer.Interval = 16;
             _animTimer.Tick += OnAnimationTick;
         }
 
@@ -99,33 +103,16 @@ namespace QuietComputerUse.Overlay
             PointF? screenPoint,
             PointF? fromPoint,
             RectangleF? boxRect,
-            int scrollDelta)
+            int scrollDelta,
+            double dragDurationSec = 0.0,
+            double dragHoldSec = 0.0)
         {
             _targetHwnd = targetHwnd;
             _actionKind = kind ?? string.Empty;
             _actionLabel = OverlayHelpers.TruncateText(label ?? string.Empty, 15);
             _scrollDelta = scrollDelta;
             _lastActionUtc = DateTime.UtcNow;
-
-            if (screenPoint.HasValue)
-            {
-                PointF nextPt = screenPoint.Value;
-                if (!_hasPos)
-                {
-                    _currentPos = nextPt;
-                    _hasPos = true;
-                }
-                _targetPos = nextPt;
-                _trail.Add(new TrailPoint
-                {
-                    ScreenPoint = nextPt,
-                    TimestampUtc = _lastActionUtc
-                });
-                if (_trail.Count > 18)
-                {
-                    _trail.RemoveAt(0);
-                }
-            }
+            _dragAnimActive = false;
 
             if (fromPoint.HasValue)
             {
@@ -135,6 +122,46 @@ namespace QuietComputerUse.Overlay
             else
             {
                 _hasFromPos = false;
+            }
+
+            if (screenPoint.HasValue)
+            {
+                PointF nextPt = screenPoint.Value;
+                if (_actionKind == "drag" && _hasFromPos && dragDurationSec > 0.04)
+                {
+                    // Synchronize AI cursor exactly with the real smoothstep drag timeline
+                    _currentPos = _fromPos;
+                    _hasPos = true;
+                    _targetPos = nextPt;
+                    _dragAnimActive = true;
+                    _dragStartUtc = _lastActionUtc;
+                    _dragDurationSec = Math.Max(0.06, Math.Min(dragDurationSec, 5.0));
+                    _dragHoldSec = Math.Max(0.0, Math.Min(dragHoldSec, 1.5));
+                    _trail.Clear();
+                    _trail.Add(new TrailPoint
+                    {
+                        ScreenPoint = _fromPos,
+                        TimestampUtc = _lastActionUtc
+                    });
+                }
+                else
+                {
+                    if (!_hasPos)
+                    {
+                        _currentPos = nextPt;
+                        _hasPos = true;
+                    }
+                    _targetPos = nextPt;
+                    _trail.Add(new TrailPoint
+                    {
+                        ScreenPoint = nextPt,
+                        TimestampUtc = _lastActionUtc
+                    });
+                    if (_trail.Count > 18)
+                    {
+                        _trail.RemoveAt(0);
+                    }
+                }
             }
 
             if (boxRect.HasValue && boxRect.Value.Width > 0 && boxRect.Value.Height > 0)
@@ -196,6 +223,41 @@ namespace QuietComputerUse.Overlay
 
             double elapsed = (DateTime.UtcNow - _lastActionUtc).TotalSeconds;
             double totalLife = _config.IdleTimeout + 0.45;
+            if (_dragAnimActive)
+            {
+                DateTime now = DateTime.UtcNow;
+                double dt = (now - _dragStartUtc).TotalSeconds;
+                if (dt <= _dragHoldSec)
+                {
+                    _currentPos = _fromPos;
+                }
+                else
+                {
+                    double rawT = Math.Min(1.0, (dt - _dragHoldSec) / _dragDurationSec);
+                    double easedT = rawT * rawT * (3.0 - (2.0 * rawT));
+                    _currentPos = new PointF(
+                        _fromPos.X + ((_targetPos.X - _fromPos.X) * (float)easedT),
+                        _fromPos.Y + ((_targetPos.Y - _fromPos.Y) * (float)easedT));
+                    _trail.Add(new TrailPoint
+                    {
+                        ScreenPoint = _currentPos,
+                        TimestampUtc = now
+                    });
+                    if (_trail.Count > 24)
+                    {
+                        _trail.RemoveAt(0);
+                    }
+                    if (rawT >= 1.0)
+                    {
+                        _currentPos = _targetPos;
+                        _dragAnimActive = false;
+                        _lastActionUtc = now;
+                    }
+                }
+                RenderAndPresent();
+                return;
+            }
+
             if (elapsed >= totalLife)
             {
                 HideOverlay();

@@ -587,11 +587,16 @@ namespace QuietComputerUse.Overlay
                 ? (PointF?)relFromVal
                 : null;
 
+            double dragDurationSec = 0.0;
+            double dragHoldSec = 0.0;
+            OverlayHelpers.TryGetDouble(payload, "duration", out dragDurationSec);
+            OverlayHelpers.TryGetDouble(payload, "hold", out dragHoldSec);
+
             IntPtr targetHwnd = wid > 0 ? new IntPtr(wid) : IntPtr.Zero;
             bool onPhysicalScreen = IsWindowOnPhysicalMonitor(targetHwnd);
             if (!silentCursor || onPhysicalScreen)
             {
-                _cursorForm.RecordEvent(targetHwnd, kind, label, screenPoint, fromPoint, boxRect, scrollDelta);
+                _cursorForm.RecordEvent(targetHwnd, kind, label, screenPoint, fromPoint, boxRect, scrollDelta, dragDurationSec, dragHoldSec);
             }
 
             string capsuleText = FormatCompactStatusText(app, label);

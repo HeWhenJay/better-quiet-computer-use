@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -515,7 +516,8 @@ namespace QuietComputerUse.DesktopMcp
                 target.EndX,
                 target.EndY,
                 durationMs,
-                string.Format("静默拖拽 {0}px", (int)Math.Round(dist)));
+                string.Format("静默拖拽 {0}px", (int)Math.Round(dist)),
+                holdMs);
 
             IntPtr startLParam = Win32Native.MakeLParam(startClient.X, startClient.Y);
             IntPtr lastLParam = startLParam;
@@ -535,7 +537,9 @@ namespace QuietComputerUse.DesktopMcp
                 }
             }
 
-            int stepDelay = Math.Max(5, durationMs / steps);
+            // Pace drag steps against wall-clock Stopwatch so real widget movement matches
+            // quiet-cursor's smoothstep animation timeline (avoiding Thread.Sleep 15.6ms drift).
+            Stopwatch dragClock = Stopwatch.StartNew();
             for (int i = 1; i <= steps; i++)
             {
                 string abortReason;
@@ -547,6 +551,13 @@ namespace QuietComputerUse.DesktopMcp
                 }
 
                 double rawT = (double)i / steps;
+                long targetElapsedMs = (long)Math.Round(rawT * durationMs);
+                long remainMs = targetElapsedMs - dragClock.ElapsedMilliseconds;
+                if (remainMs > 2)
+                {
+                    Thread.Sleep((int)remainMs);
+                }
+
                 double easedT = rawT * rawT * (3.0 - (2.0 * rawT));
                 int cx = (int)Math.Round(startClient.X + ((endClient.X - startClient.X) * easedT));
                 int cy = (int)Math.Round(startClient.Y + ((endClient.Y - startClient.Y) * easedT));
@@ -556,11 +567,6 @@ namespace QuietComputerUse.DesktopMcp
                 {
                     Win32Native.PostMessageW(childHwnd, msgs.Up, IntPtr.Zero, lastLParam);
                     return FormatPostMessageError(childHwnd, "drag move");
-                }
-
-                if (i < steps)
-                {
-                    Thread.Sleep(stepDelay);
                 }
             }
 

@@ -6,17 +6,52 @@ Zero-intrusion, cross-platform (**macOS & Windows 10/11**) silent Computer Use, 
 
 ---
 
-## Live Real-Machine Demo (macOS 15.3)
+## Live Real-Machine Demos
 
-Recorded live on **macOS 15.3 (Apple Silicon)** executing real `bin/quiet-mac` MCP calls against background windows on `QuietVirtualDisplay` with the real `quiet-cursor` overlay, Top Status Capsule, and Codex-style `ScreenCaptureKit` PiP — **0 focus stolen, 0 px physical mouse movement**:
+Verified single-take desktop captures on real hardware with **zero foreground interruption** and **zero physical cursor hijacking**.
 
-![Better Quiet Computer Use Real-Machine Demo](./assets/demo.gif)
+### Windows 11 25H2 (Build 26200)
 
-> **What you are seeing (real single-take recording · [Watch Full HD 1080p MP4](./assets/demo.mp4)):**
-> 1. **00:00–00:05 · Zero Focus Theft & Silent AX Write/Click**: Writes directly to a background window's `AXValue` and triggers `AXPress` while the foreground workspace remains completely untouched (`AI Focus Stolen: 0`, `AI Physical Mouse Hijack: 0 px`).
-> 2. **00:05–00:10 · Background Mouse-Wheel Scrolling**: Smooth single-channel `.pixel` wheel scrolling (`scroll(pid, direction: "down")`) turns multi-page documents cleanly without needing an `AXScrollBar` ref.
-> 3. **00:10–00:16 · Background Left-Button Press & Drag**: Smoothstep `drag()` pulls a background slider (`18% → 86%`) and drags a Kanban card across columns (`In Progress → Verified ✓`) with live dashed trajectory feedback.
-> 4. **00:16–00:20 · Codex-Style Multi-Window Live PiP (Focus → 2-Column Grid) & Silent Vision OCR**: Real `ScreenCaptureKit` PiP switches to 2-column live Grid showing both controlled windows side-by-side while the AI cursor & camera brackets stay hardware-sandwiched strictly behind the foreground workspace.
+> **Live Audit Result:** `AI Focus Stolen: 0` · `Mouse Hijack: 0 px` · [Watch Full HD MP4](./assets/demo-win.mp4)
+
+<p align="center">
+  <img src="./assets/demo-win.gif" alt="Windows 11 25H2 single-take zero-focus automation demo" width="880" />
+</p>
+
+1. **Zero-Focus Write & Click** — Silent Win32 `WM_SETTEXT` input and `BM_CLICK` invocation on background native controls without raising or focusing the target window.
+2. **Background Mouse-Wheel Scroll** — Smooth wheel scrolling across a 60-line multi-page document (`P1 -> P6 (96%)`) while the user's workspace stays locked in foreground.
+3. **Smooth Press & Drag** — Continuous background dragging on a progress slider (`18% -> 87%`) and Kanban card transfer (`In Progress -> Verified`).
+4. **2-Column Live PiP Grid & Off-Screen WinRT OCR** — Real-time multi-window Picture-in-Picture (`Focus -> Grid`) paired with native `Windows.Media.Ocr` on an off-screen sandbox window.
+
+<details>
+<summary><strong>macOS 15.3 (Apple Silicon) Real-Machine Demo</strong> — click to expand (GIF + Full HD 1080p MP4)</summary>
+
+<br />
+
+> **Live Audit Result:** `AI Focus Stolen: 0` · `AI Physical Mouse Hijack: 0 px` · [Watch Full HD 1080p MP4](./assets/demo.mp4)
+
+<p align="center">
+  <img src="./assets/demo.gif" alt="macOS 15.3 real-machine zero-focus automation demo" width="880" />
+</p>
+
+1. **00:00–00:05 · Zero Focus Theft & Silent AX Write/Click**: Direct `AXValue` write and `AXPress` on a background window while the foreground workspace remains completely untouched.
+2. **00:05–00:10 · Background Mouse-Wheel Scrolling**: Smooth single-channel `.pixel` wheel scrolling (`scroll(pid, direction: "down")`) turns multi-page documents without an `AXScrollBar` ref.
+3. **00:10–00:16 · Background Left-Button Press & Drag**: Smoothstep `drag()` pulls a background slider (`18% → 86%`) and drags a Kanban card across columns (`In Progress → Verified ✓`).
+4. **00:16–00:20 · Codex-Style Multi-Window Live PiP (Focus → 2-Column Grid) & Silent Vision OCR**: Real `ScreenCaptureKit` PiP switches to 2-column live Grid while the AI cursor stays hardware-sandwiched behind the foreground workspace.
+
+</details>
+
+---
+
+## Feature Parity: macOS vs Windows
+
+| Capability | macOS | Windows 10 / 11 | Parity |
+| :--- | :--- | :--- | :---: |
+| **Core Desktop Control** | `quiet-mac` (**16 tools**) | `quiet-win` (**16 tools**) | Full |
+| **Off-Screen Sandbox & Zero-Focus Lifecycle** | `quiet-display` (**8 tools**, incl. `quiet_restart_app` & Chrome/Edge switching) | `quiet-display` (**8 tools**, incl. `quiet_restart_app` & Chrome/Edge switching) | Full |
+| **Headed Browser Automation** | `quiet-browser` (**14 tools**, incl. `screenshot(full_page)`) | `quiet-browser` (**14 tools**, incl. `screenshot(full_page)`) | Full |
+| **Visual Overlay & Safety Controls** | Click-through AI cursor · Status capsule · Multi-window live PiP · Double-`ESC` emergency stop | Click-through AI cursor · Status capsule · Multi-window live PiP · Double-`ESC` emergency stop | Built-in |
+| **Native Gemini Desktop Bridge** | `gemini-desktop` (**15 tools**, auto-enabled when macOS `Gemini.app` is installed) | — *(no native Windows Gemini desktop client)* | macOS-only (Optional) |
 
 ---
 
@@ -156,6 +191,41 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 - **macOS Permissions**: Requires Accessibility & Screen Recording permissions on your MCP host app. Tested on macOS 15.3 (Apple Silicon `arm64`).
 - **Windows UIPI Isolation**: A non-elevated `quiet-win.exe`, `quietwin.exe`, or `quiet-cursor.exe` process cannot control Administrator-elevated windows or read passive `ESC` presses while an elevated window holds focus (use the status capsule button or `control(action: "abort")` instead).
 - **Windows DirectComposition Surfaces**: `PrintWindow` captures GDI and WPF windows reliably; hardware-accelerated DirectComposition surfaces may return an all-black buffer off-screen, which `shot` and PiP detect explicitly (use `quiet-browser` + `screenshot` for web pages).
+
+## Contributors & Contributing
+
+<table>
+  <tr>
+    <td align="center" width="220">
+      <a href="https://github.com/HeWhenJay">
+        <img src="https://github.com/HeWhenJay.png?size=80" width="80" height="80" alt="HeWhenJay" /><br />
+        <sub><b>@HeWhenJay</b></sub>
+      </a><br />
+      <sub>Creator & Maintainer</sub>
+    </td>
+    <td align="center" width="380">
+      <a href="https://github.com/sheng143998">
+        <img src="https://github.com/sheng143998.png?size=80" width="80" height="80" alt="sheng143998" /><br />
+        <sub><b>@sheng143998</b></sub>
+      </a><br />
+      <sub>Core Contributor · PR #1: Zero-dependency Windows 10/11 <code>quiet-win</code>, <code>quiet-cursor</code>, <code>quietwin</code> off-screen sandbox & cross-platform MCP core</sub>
+    </td>
+  </tr>
+</table>
+
+<p>
+  <a href="https://github.com/HeWhenJay/better-quiet-computer-use/graphs/contributors">
+    <img src="https://contrib.rocks/image?repo=HeWhenJay/better-quiet-computer-use" alt="Contributors" />
+  </a>
+</p>
+
+### Contributing Guidelines
+
+- **Pull Requests Only:** The `main` branch is protected. Please fork the repository and submit all changes via a Pull Request.
+- **Dual-Platform CI Checks:** Every PR must pass **macOS** & **Windows** native builds, Node syntax validation, and **LF** line-ending checks.
+- **Code Review:** All Pull Requests require review and approval from `CODEOWNERS` before merging.
+
+---
 
 ## License
 

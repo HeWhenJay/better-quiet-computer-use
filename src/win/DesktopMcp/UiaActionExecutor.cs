@@ -213,14 +213,34 @@ namespace QuietComputerUse.DesktopMcp
             string result;
             try
             {
-                object patObj;
-                if (entry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                // Avoid UIAutomationCore's Win32 EDIT ValuePattern.SetValue proxy calling SetFocus and raising
+                // background windows: for native Win32/WinForms EDIT HWNDs in non-foreground windows, try
+                // pure WM_SETTEXT + WM_GETTEXT read-back first before falling back to ValuePattern.
+                int nativeEditHandle = 0;
+                try { nativeEditHandle = entry.Element.Current.NativeWindowHandle; } catch { nativeEditHandle = 0; }
+                bool triedNativeFirst = false;
+                result = string.Empty;
+                if (nativeEditHandle != 0 && (rootHwnd == IntPtr.Zero || rootHwnd != Win32Native.GetForegroundWindow()))
                 {
-                    result = SetViaValuePattern(entry, (ValuePattern)patObj, safeText);
+                    string editCls = Win32Native.GetWindowClassName(new IntPtr(nativeEditHandle));
+                    if (!string.IsNullOrEmpty(editCls) && editCls.IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        triedNativeFirst = true;
+                        result = SetViaNativeHwnd(entry, safeText);
+                    }
                 }
-                else
+
+                if (!triedNativeFirst || !result.StartsWith("ok:", StringComparison.Ordinal))
                 {
-                    result = SetViaNativeHwnd(entry, safeText);
+                    object patObj;
+                    if (entry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                    {
+                        result = SetViaValuePattern(entry, (ValuePattern)patObj, safeText);
+                    }
+                    else if (!triedNativeFirst)
+                    {
+                        result = SetViaNativeHwnd(entry, safeText);
+                    }
                 }
             }
             catch (ElementNotEnabledException ex)
@@ -839,6 +859,36 @@ namespace QuietComputerUse.DesktopMcp
             object pat;
             if (isDefault && el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
             {
+                // Avoid UIAutomationCore's Win32 BUTTON proxy stealing foreground focus/raising background windows:
+                // for native Win32/WinForms BUTTON HWNDs in non-foreground windows, send BM_CLICK directly with hard timeout.
+                int nativeHandle = 0;
+                try { nativeHandle = el.Current.NativeWindowHandle; } catch { nativeHandle = 0; }
+                if (nativeHandle != 0)
+                {
+                    IntPtr btnHwnd = new IntPtr(nativeHandle);
+                    string cls = Win32Native.GetWindowClassName(btnHwnd);
+                    if (!string.IsNullOrEmpty(cls) && cls.IndexOf("BUTTON", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        IntPtr rootHwnd = Win32Native.GetAncestor(btnHwnd, Win32Native.GA_ROOT);
+                        if (rootHwnd == IntPtr.Zero || rootHwnd != Win32Native.GetForegroundWindow())
+                        {
+                            IntPtr cmdRes;
+                            IntPtr ok = Win32Native.SendMessageTimeoutW(
+                                btnHwnd,
+                                Win32Native.BM_CLICK,
+                                IntPtr.Zero,
+                                IntPtr.Zero,
+                                Win32Native.SMTO_ABORTIFHUNG,
+                                1500,
+                                out cmdRes);
+                            if (ok != IntPtr.Zero)
+                            {
+                                invokedName = "Invoke(BM_CLICK)";
+                                return true;
+                            }
+                        }
+                    }
+                }
                 ((InvokePattern)pat).Invoke();
                 invokedName = "Invoke";
                 return true;
