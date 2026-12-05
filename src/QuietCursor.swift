@@ -113,6 +113,62 @@ func isParkedOnVirtual(pid: Int) -> Bool {
     return FileManager.default.fileExists(atPath: parkedMarkerPathForPid(pid))
 }
 
+func launchGuardLeasePath(bundleId: String) -> String {
+    let safe = bundleId.replacingOccurrences(of: "/", with: "_")
+    return "/tmp/quiet-win-guard-\(getuid())/\(safe).json"
+}
+
+func hasActiveLaunchGuardLease(bundleId: String) -> Bool {
+    guard !bundleId.isEmpty else { return false }
+    let path = launchGuardLeasePath(bundleId: bundleId)
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let untilMs = (obj["suppressRecallUntilMs"] as? NSNumber)?.int64Value else {
+        return false
+    }
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+    if nowMs > untilMs {
+        unlink(path)
+        return false
+    }
+    return true
+}
+
+func clearLaunchGuardLease(bundleId: String) {
+    guard !bundleId.isEmpty else { return }
+    unlink(launchGuardLeasePath(bundleId: bundleId))
+}
+
+func isGenuineUserSwitchGestureHID() -> Bool {
+    let src = CGEventSourceStateID.hidSystemState
+    let mouseDownAge = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseDown)
+    let mouseUpAge   = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseUp)
+    let flagsAge     = CGEventSource.secondsSinceLastEventType(src, eventType: .flagsChanged)
+    let keyDownAge   = CGEventSource.secondsSinceLastEventType(src, eventType: .keyDown)
+    if min(mouseDownAge, mouseUpAge) < 0.55 {
+        if let mouseLoc = CGEvent(source: nil)?.location {
+            if mouseLoc.y <= 38.0 { return true }
+            if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+                let owners: Set<String> = ["Dock", "Spotlight", "SystemUIServer", "Control Center"]
+                for info in list {
+                    guard let owner = info[kCGWindowOwnerName as String] as? String, owners.contains(owner) else { continue }
+                    let layer = info[kCGWindowLayer as String] as? Int ?? -1
+                    if owner == "Dock" && layer < 10 { continue }
+                    guard let b = info[kCGWindowBounds as String] as? [String: Double] else { continue }
+                    let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+                    if rect.width >= 30 && rect.height >= 24 && rect.insetBy(dx: -10, dy: -10).contains(mouseLoc) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    if flagsAge < 0.45 && keyDownAge < 1.20 {
+        return true
+    }
+    return false
+}
+
 func physicalScreensQuartzBounds() -> [CGRect] {
     var rects: [CGRect] = []
     let pH = primaryScreenHeight()
@@ -1459,6 +1515,17 @@ final class OverlayController: NSObject {
             if bundle == "com.apple.dock" || bundle == "com.apple.notificationcenterui" || bundle == "com.apple.UserNotificationCenter" {
                 return
             }
+            // Gate 1 & 2: Never mis-recall a silently launching/restarting app when it self-activates!
+            let userSwitched = isGenuineUserSwitchGestureHID()
+            if hasActiveLaunchGuardLease(bundleId: bundle) {
+                if userSwitched {
+                    clearLaunchGuardLease(bundleId: bundle)
+                } else {
+                    return
+                }
+            } else if let launched = app.launchDate, Date().timeIntervalSince(launched) < 4.5, !userSwitched {
+                return
+            }
             // User explicitly switched to this app -> clear any "parked" marker and recall if its windows are stuck on virtual display
             clearParkedOnVirtual(pid: pid)
             self.recallVirtualWindowsIfNeeded(pid: pid, app: app, reason: "user activated app")
@@ -1480,6 +1547,7 @@ final class OverlayController: NSObject {
                 if bundle == "com.apple.dock" || bundle == "com.apple.finder" && !self.appHasWindowsStuckOnVirtual(pid: pid) {
                     return
                 }
+                clearLaunchGuardLease(bundleId: bundle)
                 clearParkedOnVirtual(pid: pid)
                 self.recallVirtualWindowsIfNeeded(pid: pid, app: front, reason: "user clicked Dock icon")
             }

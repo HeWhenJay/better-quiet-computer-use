@@ -81,6 +81,57 @@ static void clearParkedForPid(pid_t pid) {
     unlink([parkedMarkerPathForPid(pid) UTF8String]);
 }
 
+static NSString *launchLeasePathForBundle(NSString *bundleId) {
+    if (!bundleId.length) return nil;
+    NSString *safe = [bundleId stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    return [NSString stringWithFormat:@"/tmp/quiet-win-guard-%u/%@.json", (unsigned)getuid(), safe];
+}
+
+static BOOL hasActiveLaunchLeaseForBundle(NSString *bundleId) {
+    NSString *path = launchLeasePathForBundle(bundleId);
+    if (!path.length) return NO;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return NO;
+    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return NO;
+    int64_t untilMs = [obj[@"suppressRecallUntilMs"] longLongValue];
+    int64_t nowMs = (int64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+    if (nowMs > untilMs) {
+        unlink([path UTF8String]);
+        return NO;
+    }
+    return YES;
+}
+
+static void clearLaunchLeaseForBundle(NSString *bundleId) {
+    NSString *path = launchLeasePathForBundle(bundleId);
+    if (path.length) unlink([path UTF8String]);
+}
+
+static BOOL isCocoaPointInDockZone(NSPoint cocoaPt, CGDirectDisplayID vDid);
+
+static BOOL isGenuineUserSwitchGestureHID(CGDirectDisplayID vDid) {
+    CGEventSourceStateID src = kCGEventSourceStateHIDSystemState;
+    CFTimeInterval clickAge = MIN(
+        CGEventSourceSecondsSinceLastEventType(src, kCGEventLeftMouseDown),
+        CGEventSourceSecondsSinceLastEventType(src, kCGEventLeftMouseUp)
+    );
+    CFTimeInterval flagsAge = CGEventSourceSecondsSinceLastEventType(src, kCGEventFlagsChanged);
+    CFTimeInterval keyAge   = CGEventSourceSecondsSinceLastEventType(src, kCGEventKeyDown);
+    if (clickAge < 0.55) {
+        NSPoint pt = [NSEvent mouseLocation];
+        CGRect mainB = CGDisplayBounds(CGMainDisplayID());
+        CGFloat pH = mainB.size.height > 0 ? mainB.size.height : 956.0;
+        if ((pH - pt.y) <= 38.0 || isCocoaPointInDockZone(pt, vDid)) {
+            return YES;
+        }
+    }
+    if (flagsAge < 0.45 && keyAge < 1.20) {
+        return YES;
+    }
+    return NO;
+}
+
 static CGRect mainVisibleQuartzRect(void) {
     CGRect full = CGDisplayBounds(CGMainDisplayID());
     NSScreen *mainScr = nil;
@@ -386,6 +437,17 @@ int main(int argc, const char **argv) {
                     usingBlock:^(NSNotification *note) {
                         NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
                         if (!app) return;
+                        NSString *bundle = app.bundleIdentifier ?: @"";
+                        BOOL userSwitched = isGenuineUserSwitchGestureHID((CGDirectDisplayID)did);
+                        if (hasActiveLaunchLeaseForBundle(bundle)) {
+                            if (userSwitched) {
+                                clearLaunchLeaseForBundle(bundle);
+                            } else {
+                                return; // Active silent launch/restart shield -> never mis-recall!
+                            }
+                        } else if (app.launchDate && [[NSDate date] timeIntervalSinceDate:app.launchDate] < 4.5 && !userSwitched) {
+                            return; // Freshly launched app self-activating -> ignore!
+                        }
                         clearParkedForPid(app.processIdentifier);
                         recallAppWindowsFromVirtual(app, (CGDirectDisplayID)did, @"vdisplay activation recall");
                     }];
@@ -397,6 +459,7 @@ int main(int argc, const char **argv) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(140 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
                 if (!front) return;
+                clearLaunchLeaseForBundle(front.bundleIdentifier ?: @"");
                 clearParkedForPid(front.processIdentifier);
                 recallAppWindowsFromVirtual(front, (CGDirectDisplayID)did, @"vdisplay Dock click recall");
             });

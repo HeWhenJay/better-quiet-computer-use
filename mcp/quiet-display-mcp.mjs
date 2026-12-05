@@ -271,20 +271,51 @@ async function ensureVirtualDisplay(width = 1920, height = 1080) {
   };
 }
 
-function spawnGuard(pid, disp) {
-  const p = spawn(
-    QWIN,
-    [
-      "watchdisp",
-      String(pid),
-      String(disp.originX),
-      String(disp.originY),
-      String(disp.width),
-      String(disp.height),
-      "0.3",
-    ],
-    { stdio: "ignore", detached: true }
-  );
+const GUARD_DIR = `/tmp/quiet-win-guard-${UID_NUM}`;
+function writeLaunchLease(bundleId, mode = "vdisplay", graceMs = 5000, reason = "mcp_pre_arm") {
+  if (!bundleId) return;
+  try {
+    mkdirSync(GUARD_DIR, { recursive: true, mode: 0o700 });
+    const now = Date.now();
+    const safe = String(bundleId).replaceAll("/", "_");
+    writeFileSync(
+      join(GUARD_DIR, `${safe}.json`),
+      JSON.stringify({
+        version: 1,
+        bundleId,
+        mode,
+        startedAtMs: now,
+        suppressRecallUntilMs: now + graceMs + 2000,
+        beforeFrontPid: -1,
+        reason,
+      }),
+      { mode: 0o600 }
+    );
+  } catch {}
+}
+
+function spawnGuard(pid, disp, bundleId = "") {
+  const args = bundleId
+    ? [
+        "watchdisp",
+        "--bundle",
+        String(bundleId),
+        String(disp.originX),
+        String(disp.originY),
+        String(disp.width),
+        String(disp.height),
+        "0.3",
+      ]
+    : [
+        "watchdisp",
+        String(pid),
+        String(disp.originX),
+        String(disp.originY),
+        String(disp.width),
+        String(disp.height),
+        "0.3",
+      ];
+  const p = spawn(QWIN, args, { stdio: "ignore", detached: true });
   p.unref();
   return p.pid;
 }
@@ -378,6 +409,8 @@ export async function quietStart(opts = {}) {
   const beforeFront = await getFrontmost();
 
   if (!pid) {
+    // Pre-arm launch guard lease so Chrome startup never triggers false Dock recall or focus theft
+    writeLaunchLease("com.google.Chrome", "vdisplay", 5000, "quiet_start_chrome");
     const pos = `${disp.originX + 24},${disp.originY + 24}`;
     const args = [
       `--user-data-dir=${profile}`,
@@ -646,27 +679,133 @@ export async function quietConfineApp(target) {
 }
 
 /**
- * 在后台静默启动任意 macOS App（`open -g -j`，绝不抢焦点）并立即把它的窗口压到虚拟屏上。
+ * 零闪屏、零置顶后台启动任意 macOS App（使用 NSWorkspace.OpenConfiguration + AXObserver 启动前护盾 + 跨 PID 守护）。
  */
-export async function quietLaunchApp(appName, extraArgs = []) {
-  const disp = await ensureVirtualDisplay(1920, 1080);
-  const before = await getFrontmost();
-  const openArgs = ["-g", "-j", "-a", String(appName)];
-  if (Array.isArray(extraArgs) && extraArgs.length > 0) {
-    openArgs.push("--args", ...extraArgs.map(String));
+export async function quietLaunchApp(appName, extraArgs = [], opts = {}) {
+  const confine = opts.confine !== false;
+  const disp = confine ? await ensureVirtualDisplay(1920, 1080) : null;
+  const vdispArg = disp ? `${disp.originX},${disp.originY},${disp.width},${disp.height}` : "";
+  const cliArgs = [
+    "launch",
+    "--app",
+    String(appName),
+    "--mode",
+    confine ? "vdisplay" : "behind",
+    "--grace-ms",
+    String(Number(opts.graceMs) || 4500),
+  ];
+  if (vdispArg) cliArgs.push("--vdisplay", vdispArg);
+  if (Array.isArray(extraArgs)) {
+    for (const a of extraArgs) cliArgs.push("--arg", String(a));
   }
-  const r = await sh("/usr/bin/open", openArgs, { timeout: 20000 });
-  if (!r.ok) throw new Error(`open -g -j -a "${appName}" failed: ${r.err}`);
 
-  await sleep(800);
-  const confined = await quietConfineApp(appName);
-  const after = await getFrontmost();
-  return {
-    ...confined,
-    appName,
-    frontmostUnchanged: before.pid === after.pid,
-    frontmost: after.name,
-  };
+  const r = await sh(QWIN, cliArgs, { timeout: 25000 });
+  let launchInfo = null;
+  try { launchInfo = JSON.parse(r.out); } catch {}
+  if (!r.ok || !launchInfo?.ok) {
+    throw new Error(launchInfo?.error || r.err || `quietwin launch "${appName}" failed`);
+  }
+
+  if (confine && disp && launchInfo.pid > 0) {
+    const appsMap = readJson(APPS_STATE, {});
+    if (appsMap[launchInfo.pid]?.guardPid && pidAlive(appsMap[launchInfo.pid].guardPid)) {
+      try { process.kill(appsMap[launchInfo.pid].guardPid, "SIGTERM"); } catch {}
+    }
+    const guardPid = spawnGuard(launchInfo.pid, disp, launchInfo.bundleId || "");
+    appsMap[launchInfo.pid] = {
+      target: String(appName),
+      bundleId: launchInfo.bundleId || "",
+      guardPid,
+      confinedAt: new Date().toISOString(),
+      display: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height },
+    };
+    writeJson(APPS_STATE, appsMap);
+    notifyPiP({
+      cmd: "pip",
+      action: "register",
+      pid: launchInfo.pid,
+      app: launchInfo.appName || String(appName),
+      label: "虚拟屏零闪屏启动",
+      virtualDisplay: true,
+      browser: false,
+      source: "display",
+    }).catch(() => {});
+    return {
+      ...launchInfo,
+      guardPid,
+      virtualDisplay: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height, diagonalSafe: disp.diagonalSafe },
+    };
+  }
+
+  return launchInfo;
+}
+
+/**
+ * 原子静默重启任意 macOS App（先预写防召回租约 → 优雅退出旧实例 → 预挂 15ms 启动拦截护盾 → 零置顶重建并跨 PID 续盯）。
+ * 支持 confine=true（默认：重启到虚拟屏）与 confine=false（保持在主屏用户当前前台窗后面，绝不跳到最顶层）。
+ */
+export async function quietRestartApp(target, opts = {}) {
+  const confine = opts.confine !== false;
+  const disp = confine ? await ensureVirtualDisplay(1920, 1080) : null;
+  const vdispArg = disp ? `${disp.originX},${disp.originY},${disp.width},${disp.height}` : "";
+  const extraArgs = Array.isArray(opts.args) ? opts.args : [];
+
+  const cliArgs = [
+    "restart",
+    "--app",
+    String(target),
+    "--mode",
+    confine ? "vdisplay" : "behind",
+    "--grace-ms",
+    String(Number(opts.graceMs) || 4500),
+  ];
+  if (vdispArg) cliArgs.push("--vdisplay", vdispArg);
+  for (const a of extraArgs) cliArgs.push("--arg", String(a));
+
+  const r = await sh(QWIN, cliArgs, { timeout: 30000 });
+  let res = null;
+  try { res = JSON.parse(r.out); } catch {}
+  if (!r.ok || !res?.ok) {
+    throw new Error(res?.error || r.err || `quietwin restart "${target}" failed`);
+  }
+
+  // Update confined-apps registry & replace old PID guard with bundle-aware cross-PID guard
+  if (confine && disp && res.pid > 0) {
+    const appsMap = readJson(APPS_STATE, {});
+    if (res.oldPid && appsMap[res.oldPid]) {
+      const oldGuard = appsMap[res.oldPid].guardPid;
+      if (oldGuard && pidAlive(oldGuard)) {
+        try { process.kill(oldGuard, "SIGTERM"); } catch {}
+      }
+      delete appsMap[res.oldPid];
+    }
+    const guardPid = spawnGuard(res.pid, disp, res.bundleId || "");
+    appsMap[res.pid] = {
+      target: String(target),
+      bundleId: res.bundleId || "",
+      guardPid,
+      confinedAt: new Date().toISOString(),
+      display: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height },
+    };
+    writeJson(APPS_STATE, appsMap);
+    notifyPiP({
+      cmd: "pip",
+      action: "register",
+      pid: res.pid,
+      app: res.appName || String(target),
+      label: "虚拟屏静默重启",
+      virtualDisplay: true,
+      browser: false,
+      source: "display",
+    }).catch(() => {});
+    return {
+      ...res,
+      guardPid,
+      virtualDisplay: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height, diagonalSafe: disp.diagonalSafe },
+    };
+  }
+
+  return res;
 }
 
 /**
@@ -774,14 +913,29 @@ const TOOLS = [
   {
     name: "quiet_launch_app",
     description:
-      "Launch ANY macOS GUI app silently in the background (`open -g -j`, never steals focus) and immediately confine all its windows onto the invisible virtual display with a background guard.",
+      "Launch ANY macOS GUI app silently with zero main-screen top intrusion using pre-armed NSWorkspace.OpenConfiguration + AXObserver launch-guard, confining it to the invisible virtual display (or behind user's foreground window when confine=false) with cross-PID respawn protection.",
     inputSchema: {
       type: "object",
       properties: {
-        app: { type: "string", description: "App name or path, e.g. 'Notes', 'Safari', '/Applications/Calculator.app'" },
-        args: { type: "array", items: { type: "string" }, description: "Optional --args passed to the app" },
+        app: { type: "string", description: "App name, bundle ID, or .app path, e.g. 'Notes', 'com.apple.TextEdit', '/Applications/Calculator.app'" },
+        args: { type: "array", items: { type: "string" }, description: "Optional launch arguments passed to the app" },
+        confine: { type: "boolean", description: "Confine launched windows to the diagonal virtual display (default true). If false, launches silently behind user's current foreground window." },
       },
       required: ["app"],
+    },
+  },
+  {
+    name: "quiet_restart_app",
+    description:
+      "Atomically restart ANY macOS GUI app with zero focus theft and zero main-screen topmost pop-up: pre-arms a cross-daemon anti-recall lease, gracefully exits the old PID, launches the new instance with a 15ms AXObserver launch shield, restores user's foreground window immediately if the app attempts self-activation, and keeps cross-PID bundle supervision active.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string", description: "App name, PID, bundle ID, or .app path to restart (e.g. 'TextEdit', 'WPS Office', 'com.google.Chrome')" },
+        confine: { type: "boolean", description: "Confine restarted app to virtual display (default true). If false, restarts silently in-place behind user's current foreground window." },
+        args: { type: "array", items: { type: "string" }, description: "Optional launch arguments" },
+      },
+      required: ["target"],
     },
   },
   {
@@ -824,7 +978,9 @@ async function handleTool(name, args = {}) {
     case "quiet_check":
       return await quietCheck();
     case "quiet_launch_app":
-      return await quietLaunchApp(args.app, args.args);
+      return await quietLaunchApp(args.app, args.args, { confine: args.confine });
+    case "quiet_restart_app":
+      return await quietRestartApp(args.target, { confine: args.confine, args: args.args });
     case "quiet_confine_app":
       return await quietConfineApp(args.target);
     case "quiet_release_app":
@@ -839,7 +995,7 @@ async function handleTool(name, args = {}) {
 /* ----------------------------------------------------------- CLI / MCP dual -- */
 
 const cliCmd = process.argv[2];
-if (cliCmd && ["start", "status", "stop", "check", "confine", "release", "launch"].includes(cliCmd)) {
+if (cliCmd && ["start", "status", "stop", "check", "confine", "release", "launch", "restart"].includes(cliCmd)) {
   (async () => {
     try {
       let res;
@@ -850,6 +1006,7 @@ if (cliCmd && ["start", "status", "stop", "check", "confine", "release", "launch
       else if (cliCmd === "confine") res = await quietConfineApp(process.argv[3]);
       else if (cliCmd === "release") res = await quietReleaseApp(process.argv[3]);
       else if (cliCmd === "launch") res = await quietLaunchApp(process.argv[3]);
+      else if (cliCmd === "restart") res = await quietRestartApp(process.argv[3]);
       console.log(JSON.stringify(res, null, 2));
       process.exit(0);
     } catch (e) {

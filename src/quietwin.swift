@@ -10,7 +10,11 @@
 //   quietwin list                               列出有窗口的 App（pid\t名称）
 //   quietwin windows <pid|name>                 打印该进程所有窗口 id/层级/onscreen/位置
 //   quietwin moveinto <pid|name> x y w h        把所有真窗口限制在虚拟屏区域内（并清除主屏暂停标记）
-//   quietwin watchdisp <pid|name> x y w h [秒]  智能守护：后台压回虚拟屏；用户主动切到前台时自动召回主屏
+//   quietwin watchdisp <pid|name> x y w h [秒]  智能守护：后台压回虚拟屏、跨 PID 续盯重启；仅用户主动切窗才召回主屏
+//   quietwin watchdisp --bundle <bid> x y w h   按 BundleID 跨 PID 持续守护（捕获 App 自重启换新 PID）
+//   quietwin launch --app <name|path> [--mode vdisplay|behind] [--vdisplay x,y,w,h] [--grace-ms 4500] [--arg ...]
+//   quietwin restart --app <name|path|bundle> [--mode vdisplay|behind] [--vdisplay x,y,w,h] [--grace-ms 4500] [--arg ...]
+//   quietwin audit --target-bundle <bid> --baseline-pid <pid> --vdisplay x,y,w,h [--duration-ms 5000]
 //   quietwin reposition <displayID> x y         动态把已有虚拟屏挪到斜对角安全区（防鼠标滑入）
 //   quietwin show <pid|name> [wid]              将窗口安全居中移回主屏并解除隐藏/最小化（写入暂停标记）
 //   quietwin resume <pid|name>                  清除主屏查看暂停标记，允许守护将窗口收回虚拟屏
@@ -63,6 +67,627 @@ func isParkedOnVirtual(_ pid: pid_t) -> Bool {
 
 func clearParkedOnVirtual(_ pid: pid_t) {
     unlink("/tmp/quiet-win-parked-\(getuid())-\(pid)")
+}
+
+// ------------------------------ Shared Silent Launch/Restart Lease Guard --
+
+enum QuietLaunchMode: String, Codable {
+    case vdisplay = "vdisplay"
+    case behindFrontmost = "behind"
+}
+
+struct LaunchGuardLease: Codable {
+    let version: Int
+    let bundleId: String
+    let mode: String
+    let startedAtMs: Int64
+    let suppressRecallUntilMs: Int64
+    let beforeFrontPid: Int32
+    var oldPid: Int32?
+    var newPid: Int32?
+    let reason: String
+}
+
+enum QuietLaunchGuard {
+    static var dirURL: URL {
+        let dir = URL(fileURLWithPath: "/tmp/quiet-win-guard-\(getuid())", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return dir
+    }
+
+    static func leaseURL(for bundleId: String) -> URL {
+        let safe = bundleId.replacingOccurrences(of: "/", with: "_")
+        return dirURL.appendingPathComponent("\(safe).json")
+    }
+
+    static func nowMs() -> Int64 {
+        return Int64(Date().timeIntervalSince1970 * 1000.0)
+    }
+
+    static func writeLease(_ lease: LaunchGuardLease) {
+        guard !lease.bundleId.isEmpty, let data = try? JSONEncoder().encode(lease) else { return }
+        let url = leaseURL(for: lease.bundleId)
+        try? data.write(to: url, options: .atomic)
+        chmod(url.path, 0o600)
+    }
+
+    static func readActiveLease(for bundleId: String) -> LaunchGuardLease? {
+        guard !bundleId.isEmpty else { return nil }
+        let url = leaseURL(for: bundleId)
+        guard let data = try? Data(contentsOf: url),
+              let lease = try? JSONDecoder().decode(LaunchGuardLease.self, from: data) else {
+            return nil
+        }
+        if nowMs() > lease.suppressRecallUntilMs {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return lease
+    }
+
+    static func clearLease(for bundleId: String) {
+        guard !bundleId.isEmpty else { return }
+        try? FileManager.default.removeItem(at: leaseURL(for: bundleId))
+    }
+
+    /// 正交信号判定本次激活是否源于真实物理用户的切窗操作（Dock 点击 / 菜单栏 / Cmd+Tab），
+    /// 通过 .hidSystemState 严格隔离后台静默注入事件与前台正常打字。
+    static func isGenuineUserSwitchGesture() -> Bool {
+        let src = CGEventSourceStateID.hidSystemState
+        let mouseDownAge = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseDown)
+        let mouseUpAge   = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseUp)
+        let flagsAge     = CGEventSource.secondsSinceLastEventType(src, eventType: .flagsChanged)
+        let keyDownAge   = CGEventSource.secondsSinceLastEventType(src, eventType: .keyDown)
+
+        // Path A: recent physical click on Dock / Cmd+Tab switcher / Stage Manager / Menu Bar
+        if min(mouseDownAge, mouseUpAge) < 0.55 {
+            if let mouseLoc = CGEvent(source: nil)?.location {
+                if mouseLoc.y <= 38.0 || isPointInSystemSwitcher(mouseLoc) {
+                    return true
+                }
+            }
+        }
+        // Path B: keyboard Cmd+Tab release (modifier transition right before activation)
+        if flagsAge < 0.45 && keyDownAge < 1.20 {
+            return true
+        }
+        return false
+    }
+
+    private static func isPointInSystemSwitcher(_ pt: CGPoint) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let owners: Set<String> = ["Dock", "Spotlight", "SystemUIServer", "Control Center"]
+        for info in list {
+            guard let owner = info[kCGWindowOwnerName as String] as? String,
+                  owners.contains(owner) else { continue }
+            let layer = info[kCGWindowLayer as String] as? Int ?? -1
+            if owner == "Dock" && layer < 10 { continue } // skip desktop wallpaper layer
+            guard let b = info[kCGWindowBounds as String] as? [String: Double] else { continue }
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            if rect.width >= 30 && rect.height >= 24 && rect.insetBy(dx: -10, dy: -10).contains(pt) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func shouldAllowRecallOnActivation(app: NSRunningApplication) -> Bool {
+        let bundleId = app.bundleIdentifier ?? ""
+        let userSwitch = isGenuineUserSwitchGesture()
+
+        // Gate 1: Active silent launch/restart shield lease
+        if !bundleId.isEmpty, readActiveLease(for: bundleId) != nil {
+            if userSwitch {
+                clearLease(for: bundleId)
+                return true
+            }
+            return false
+        }
+
+        // Gate 2: Freshly launched process (< 4.5s old) self-activating without user switch gesture
+        if let launched = app.launchDate, Date().timeIntervalSince(launched) < 4.5, !userSwitch {
+            return false
+        }
+        return true
+    }
+}
+
+struct FocusSnapshot {
+    let pid: pid_t
+    let bundleId: String?
+    let appAX: AXUIElement
+    let focusedWindowAX: AXUIElement?
+
+    static func capture(excludingBundle excludedBundleId: String) -> FocusSnapshot? {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != getpid(),
+              front.bundleIdentifier != excludedBundleId else { return nil }
+        let ax = AXUIElementCreateApplication(front.processIdentifier)
+        var winRef: CFTypeRef?
+        let ok = AXUIElementCopyAttributeValue(ax, kAXFocusedWindowAttribute as CFString, &winRef) == .success
+        let winAX: AXUIElement? = (ok && winRef != nil) ? unsafeBitCast(winRef!, to: AXUIElement.self) : nil
+        return FocusSnapshot(pid: front.processIdentifier, bundleId: front.bundleIdentifier, appAX: ax, focusedWindowAX: winAX)
+    }
+
+    /// 仅用于立即撤销新重启/启动 App 的非法自发抢焦：通过 AX 特权通道绕过 macOS 15 Cooperative Activation 归还焦点给用户原前台窗口。
+    func restoreImmediately() {
+        guard NSRunningApplication(processIdentifier: pid) != nil else { return }
+        _ = AXUIElementSetAttributeValue(appAX, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if let win = focusedWindowAX {
+            _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(win, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        }
+        if #available(macOS 14.0, *) {
+            if let running = NSRunningApplication(processIdentifier: pid) {
+                NSApp.yieldActivation(to: running)
+                _ = running.activate()
+            }
+        } else {
+            _ = NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps])
+        }
+    }
+}
+
+func resolveAppBundle(target: String, explicitBundle: String?) -> (url: URL, bundleId: String, appName: String)? {
+    let ws = NSWorkspace.shared
+    // 1. Explicit bundle ID
+    if let bid = explicitBundle, !bid.isEmpty, let u = ws.urlForApplication(withBundleIdentifier: bid) {
+        let name = Bundle(url: u)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle(url: u)?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? u.deletingPathExtension().lastPathComponent
+        return (u, bid, name)
+    }
+    // 2. Direct PID of running app
+    if let pid = pid_t(target), let running = NSRunningApplication(processIdentifier: pid),
+       let u = running.bundleURL, let bid = running.bundleIdentifier {
+        return (u, bid, running.localizedName ?? u.deletingPathExtension().lastPathComponent)
+    }
+    // 3. Direct .app path
+    if target.hasSuffix(".app") && FileManager.default.fileExists(atPath: target) {
+        let u = URL(fileURLWithPath: target)
+        let b = Bundle(url: u)
+        let bid = b?.bundleIdentifier ?? ""
+        let name = b?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? b?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? u.deletingPathExtension().lastPathComponent
+        if !bid.isEmpty { return (u, bid, name) }
+    }
+    // 4. Target itself is a bundle ID
+    if target.contains("."), let u = ws.urlForApplication(withBundleIdentifier: target) {
+        let name = Bundle(url: u)?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle(url: u)?.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? u.deletingPathExtension().lastPathComponent
+        return (u, target, name)
+    }
+    // 5. Running app by localized name / bundle substring
+    for app in ws.runningApplications {
+        let ln = app.localizedName ?? ""
+        let bid = app.bundleIdentifier ?? ""
+        if (!ln.isEmpty && ln.caseInsensitiveCompare(target) == .orderedSame) ||
+           (!bid.isEmpty && bid.caseInsensitiveCompare(target) == .orderedSame) {
+            if let u = app.bundleURL, !bid.isEmpty {
+                return (u, bid, ln.isEmpty ? target : ln)
+            }
+        }
+    }
+    // 6. Standard macOS Application directories
+    let clean = target.hasSuffix(".app") ? target : "\(target).app"
+    let searchDirs = [
+        "/Applications",
+        "/System/Applications",
+        "/System/Applications/Utilities",
+        (NSHomeDirectory() as NSString).appendingPathComponent("Applications"),
+    ]
+    for dir in searchDirs {
+        let p = (dir as NSString).appendingPathComponent(clean)
+        if FileManager.default.fileExists(atPath: p) {
+            let u = URL(fileURLWithPath: p)
+            if let bid = Bundle(url: u)?.bundleIdentifier, !bid.isEmpty {
+                return (u, bid, u.deletingPathExtension().lastPathComponent)
+            }
+        }
+    }
+    // 7. Partial match on running apps
+    for app in ws.runningApplications {
+        let ln = app.localizedName ?? ""
+        let bid = app.bundleIdentifier ?? ""
+        if (!ln.isEmpty && ln.localizedCaseInsensitiveContains(target)) ||
+           (!bid.isEmpty && bid.localizedCaseInsensitiveContains(target)) {
+            if let u = app.bundleURL, !bid.isEmpty {
+                return (u, bid, ln.isEmpty ? target : ln)
+            }
+        }
+    }
+    return nil
+}
+
+func parseRectCSV(_ s: String) -> CGRect? {
+    let parts = s.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+    guard parts.count == 4, parts[2] > 50, parts[3] > 50 else { return nil }
+    return CGRect(x: parts[0], y: parts[1], width: parts[2], height: parts[3])
+}
+
+final class QuietLaunchEngine {
+    let bundleId: String
+    let appURL: URL
+    let appName: String
+    let mode: QuietLaunchMode
+    let vdisplayRect: CGRect
+    let graceMs: Int64
+    let shouldRestart: Bool
+
+    private var baselineFocus: FocusSnapshot?
+    private var axObservers: [pid_t: AXObserver] = [:]
+    private var savedMainFrames: [CGRect] = []
+    private var unhiddenFallbackTriggered = false
+    private var focusRestoredCount = 0
+
+    init(bundleId: String, appURL: URL, appName: String, mode: QuietLaunchMode, vdisplayRect: CGRect, graceMs: Int64, shouldRestart: Bool) {
+        self.bundleId = bundleId
+        self.appURL = appURL
+        self.appName = appName
+        self.mode = mode
+        self.vdisplayRect = vdisplayRect
+        self.graceMs = max(1200, min(15000, graceMs))
+        self.shouldRestart = shouldRestart
+    }
+
+    func execute(extraArgs: [String]) -> [String: Any] {
+        let nsApp = NSApplication.shared
+        nsApp.setActivationPolicy(.prohibited)
+
+        baselineFocus = FocusSnapshot.capture(excludingBundle: bundleId)
+        let oldApps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+        let oldPid = oldApps.first?.processIdentifier ?? 0
+
+        if mode == .behindFrontmost && oldPid > 0 {
+            savedMainFrames = realWindows(oldPid).compactMap { w in
+                guard let p = axPoint(w, kAXPositionAttribute as String),
+                      let s = axSizeOf(w), s.width > 80, s.height > 60 else { return nil }
+                return CGRect(origin: p, size: s)
+            }
+        }
+
+        // Step 1: Pre-arm shared launch/restart guard lease BEFORE terminating or launching
+        let nowStart = QuietLaunchGuard.nowMs()
+        QuietLaunchGuard.writeLease(LaunchGuardLease(
+            version: 1,
+            bundleId: bundleId,
+            mode: mode.rawValue,
+            startedAtMs: nowStart,
+            suppressRecallUntilMs: nowStart + graceMs + 2500,
+            beforeFrontPid: baselineFocus?.pid ?? -1,
+            oldPid: oldPid > 0 ? oldPid : nil,
+            newPid: nil,
+            reason: shouldRestart ? "quiet_restart_app" : "quiet_launch_app"
+        ))
+
+        // Step 2: If restarting, terminate existing instance(s) cleanly and wait until fully exited
+        if shouldRestart && !oldApps.isEmpty {
+            for old in oldApps {
+                clearPausedOnMain(old.processIdentifier)
+                terminateAndWait(app: old, timeoutMs: 2200)
+            }
+            // Brief settle for LaunchServices process table
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        }
+
+        // Step 3: Arm zero-millisecond Workspace + KVO interceptors BEFORE calling openApplication
+        var launchedPid: pid_t = 0
+        var openErrStr: String? = nil
+        var tokens: [NSObjectProtocol] = []
+        let nc = NSWorkspace.shared.notificationCenter
+
+        let onCandidate: (NSRunningApplication) -> Void = { [weak self] app in
+            guard let self = self, app.bundleIdentifier == self.bundleId else { return }
+            let pid = app.processIdentifier
+            guard pid > 0, (!self.shouldRestart || pid != oldPid) else { return }
+            launchedPid = pid
+            self.attachAXObserverIfNeeded(pid: pid)
+            _ = self.enforcePlacementAndFocus(pid: pid)
+        }
+
+        tokens.append(nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                onCandidate(app)
+            }
+        })
+        tokens.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self = self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier == self.bundleId else { return }
+            if !QuietLaunchGuard.isGenuineUserSwitchGesture() {
+                self.restoreBaselineIfStolen(by: app.processIdentifier)
+                _ = self.enforcePlacementAndFocus(pid: app.processIdentifier)
+            }
+        })
+        let kvo = NSWorkspace.shared.observe(\.frontmostApplication, options: [.new]) { [weak self] ws, _ in
+            guard let self = self,
+                  let front = ws.frontmostApplication,
+                  front.bundleIdentifier == self.bundleId else { return }
+            if !QuietLaunchGuard.isGenuineUserSwitchGesture() {
+                self.restoreBaselineIfStolen(by: front.processIdentifier)
+                _ = self.enforcePlacementAndFocus(pid: front.processIdentifier)
+            }
+        }
+
+        defer {
+            tokens.forEach { nc.removeObserver($0) }
+            kvo.invalidate()
+            for obs in axObservers.values {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            }
+            axObservers.removeAll()
+        }
+
+        // Step 4: Launch with NSWorkspace.OpenConfiguration (activates=false, hides=true) + framework frame-0 args
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.hides = true
+        config.addsToRecentItems = false
+        config.promptsUserIfNeeded = false
+        config.arguments = buildFrameworkLaunchArgs(extraArgs: extraArgs)
+
+        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { app, err in
+            DispatchQueue.main.async {
+                if let err = err { openErrStr = err.localizedDescription }
+                if let app = app { onCandidate(app) }
+            }
+        }
+
+        // Step 5: Dual-speed burst shield (15ms for first 1500ms, then 50ms) to catch splash->main window swaps
+        let launchStart = QuietLaunchGuard.nowMs()
+        let deadline = launchStart + graceMs
+        var settledAt: Int64? = nil
+        var finalWinCount = 0
+
+        while QuietLaunchGuard.nowMs() < deadline {
+            if let e = openErrStr {
+                return ["ok": false, "error": e, "bundleId": bundleId]
+            }
+            let elapsed = QuietLaunchGuard.nowMs() - launchStart
+            let stepSec = (elapsed < 1500) ? 0.015 : 0.050
+            RunLoop.main.run(until: Date().addingTimeInterval(stepSec))
+
+            let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+                .filter { !shouldRestart || $0.processIdentifier != oldPid }
+            for app in candidates {
+                let pid = app.processIdentifier
+                guard pid > 0 else { continue }
+                launchedPid = pid
+                attachAXObserverIfNeeded(pid: pid)
+                let wc = enforcePlacementAndFocus(pid: pid)
+                finalWinCount = max(finalWinCount, wc)
+                if wc > 0 && settledAt == nil {
+                    settledAt = QuietLaunchGuard.nowMs()
+                } else if wc == 0 && elapsed > 380 && !unhiddenFallbackTriggered {
+                    // macOS 15 SwiftUI hides=true headless trap: unhide via AXHidden=false while AXObserver is armed
+                    unhiddenFallbackTriggered = true
+                    _ = AXUIElementSetAttributeValue(appElement(pid), "AXHidden" as CFString, kCFBooleanFalse)
+                }
+            }
+
+            if let seen = settledAt, (QuietLaunchGuard.nowMs() - seen) >= 1100, elapsed >= 1800 {
+                break
+            }
+        }
+
+        // Final placement & focus verification
+        if launchedPid > 0 {
+            clearPausedOnMain(launchedPid)
+            finalWinCount = enforcePlacementAndFocus(pid: launchedPid)
+            // Keep trailing 1.5s shield lease so delayed didActivate notifications never trigger false recall
+            QuietLaunchGuard.writeLease(LaunchGuardLease(
+                version: 1,
+                bundleId: bundleId,
+                mode: mode.rawValue,
+                startedAtMs: launchStart,
+                suppressRecallUntilMs: QuietLaunchGuard.nowMs() + 1500,
+                beforeFrontPid: baselineFocus?.pid ?? -1,
+                oldPid: oldPid > 0 ? oldPid : nil,
+                newPid: launchedPid,
+                reason: shouldRestart ? "quiet_restart_settled" : "quiet_launch_settled"
+            ))
+        }
+
+        let afterFront = NSWorkspace.shared.frontmostApplication
+        let preserved = (baselineFocus == nil) || (afterFront?.processIdentifier == baselineFocus?.pid)
+        return [
+            "ok": launchedPid > 0,
+            "bundleId": bundleId,
+            "appName": appName,
+            "mode": mode.rawValue,
+            "oldPid": Int(oldPid),
+            "pid": Int(launchedPid),
+            "windowsCount": finalWinCount,
+            "focusRestoredCount": focusRestoredCount,
+            "frontmostBefore": baselineFocus?.bundleId ?? "",
+            "frontmostAfter": afterFront?.localizedName ?? "",
+            "frontmostPidAfter": Int(afterFront?.processIdentifier ?? -1),
+            "frontmostPreserved": preserved,
+        ]
+    }
+
+    private func restoreBaselineIfStolen(by pid: pid_t) {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        guard !QuietLaunchGuard.isGenuineUserSwitchGesture() else { return }
+        baselineFocus?.restoreImmediately()
+        focusRestoredCount += 1
+    }
+
+    @discardableResult
+    private func enforcePlacementAndFocus(pid: pid_t) -> Int {
+        restoreBaselineIfStolen(by: pid)
+        let wins = realWindows(pid)
+        guard !wins.isEmpty else { return 0 }
+
+        let appEl = appElement(pid)
+        switch mode {
+        case .vdisplay:
+            _ = moveInto(pid, area: vdisplayRect, verbose: false)
+            _ = AXUIElementSetAttributeValue(appEl, "AXHidden" as CFString, kCFBooleanFalse)
+        case .behindFrontmost:
+            for (idx, w) in wins.enumerated() where idx < savedMainFrames.count {
+                setPoint(w, kAXPositionAttribute as String, savedMainFrames[idx].origin)
+                setSize(w, savedMainFrames[idx].size)
+            }
+            _ = AXUIElementSetAttributeValue(appEl, "AXHidden" as CFString, kCFBooleanFalse)
+            baselineFocus?.restoreImmediately()
+        }
+        restoreBaselineIfStolen(by: pid)
+        return wins.count
+    }
+
+    private func attachAXObserverIfNeeded(pid: pid_t) {
+        guard axObservers[pid] == nil else { return }
+        var observer: AXObserver?
+        let cb: AXObserverCallback = { _, element, _, refcon in
+            guard let refcon = refcon else { return }
+            let engine = Unmanaged<QuietLaunchEngine>.fromOpaque(refcon).takeUnretainedValue()
+            var p: pid_t = 0
+            AXUIElementGetPid(element, &p)
+            if p > 0 { _ = engine.enforcePlacementAndFocus(pid: p) }
+        }
+        guard AXObserverCreate(pid, cb, &observer) == .success, let obs = observer else { return }
+        let appEl = appElement(pid)
+        let ptr = Unmanaged.passUnretained(self).toOpaque()
+        let notifs: [String] = [
+            kAXWindowCreatedNotification as String,
+            kAXMainWindowChangedNotification as String,
+            kAXFocusedWindowChangedNotification as String,
+            kAXApplicationActivatedNotification as String,
+            kAXApplicationShownNotification as String,
+        ]
+        var added = 0
+        for n in notifs {
+            let rc = AXObserverAddNotification(obs, appEl, n as CFString, ptr)
+            if rc == .success || rc == .notificationAlreadyRegistered { added += 1 }
+        }
+        guard added > 0 else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        axObservers[pid] = obs
+    }
+
+    private func buildFrameworkLaunchArgs(extraArgs: [String]) -> [String] {
+        var args = extraArgs
+        guard mode == .vdisplay else { return args }
+        let tx = Int(vdisplayRect.origin.x + 24)
+        let ty = Int(vdisplayRect.origin.y + 24)
+        let fwPath = appURL.appendingPathComponent("Contents/Frameworks").path
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: fwPath)) ?? []
+        let isChromium = items.contains { $0.contains("Electron Framework") || $0.contains("Chrome Framework") || $0.contains("Chromium Framework") }
+        let isQt = items.contains { $0.hasPrefix("QtGui") || $0.hasPrefix("QtCore") }
+        if isChromium {
+            if !args.contains(where: { $0.hasPrefix("--window-position=") }) {
+                args.append("--window-position=\(tx),\(ty)")
+            }
+        } else if isQt {
+            if !args.contains("-qwindowgeometry") {
+                args.append(contentsOf: ["-qwindowgeometry", "1280x800+\(tx)+\(ty)"])
+            }
+        } else {
+            if !args.contains("-ApplePersistenceIgnoreState") {
+                args.append(contentsOf: ["-ApplePersistenceIgnoreState", "YES"])
+            }
+        }
+        return args
+    }
+
+    private func terminateAndWait(app: NSRunningApplication, timeoutMs: Int64) {
+        let pid = app.processIdentifier
+        _ = app.terminate()
+        let start = QuietLaunchGuard.nowMs()
+        while !app.isTerminated && (QuietLaunchGuard.nowMs() - start) < timeoutMs {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        if !app.isTerminated {
+            _ = app.forceTerminate()
+            let wait2 = QuietLaunchGuard.nowMs()
+            while !app.isTerminated && (QuietLaunchGuard.nowMs() - wait2) < 600 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+        if !app.isTerminated && pid > 0 {
+            kill(pid, SIGKILL)
+            let wait3 = QuietLaunchGuard.nowMs()
+            while kill(pid, 0) == 0 && (QuietLaunchGuard.nowMs() - wait3) < 400 {
+                usleep(15_000)
+            }
+        }
+    }
+}
+
+func runLaunchAudit(targetBundle: String, baselinePid: pid_t, vdisplayRect: CGRect, durationMs: Int64) {
+    let mainRect = CGDisplayBounds(CGMainDisplayID())
+    let start = QuietLaunchGuard.nowMs()
+    var totalSamples = 0
+    var focusStolenSamples = 0
+    var mainTopIntrusionSamples = 0
+    var finalVDisplayWindows = 0
+    var observedPids: Set<Int> = []
+
+    while (QuietLaunchGuard.nowMs() - start) < durationMs {
+        totalSamples += 1
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        if baselinePid > 0 && frontPid != baselinePid {
+            focusStolenSamples += 1
+        }
+        let targetApps = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundle)
+        let targetPids = Set(targetApps.map { Int($0.processIdentifier) })
+        observedPids.formUnion(targetPids)
+
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            var seenBaseline = false
+            var vdCount = 0
+            for info in list {
+                let layer = info[kCGWindowLayer as String] as? Int ?? -1
+                if layer != 0 { continue }
+                let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+                if alpha <= 0.05 { continue }
+                let owner = info[kCGWindowOwnerPID as String] as? Int ?? 0
+                let b = info[kCGWindowBounds as String] as? [String: Double] ?? [:]
+                let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+                if rect.width < 120 || rect.height < 80 { continue }
+
+                if owner == Int(baselinePid) {
+                    seenBaseline = true
+                }
+                if targetPids.contains(owner) {
+                    if vdisplayRect.intersects(rect) {
+                        vdCount += 1
+                    }
+                    if mainRect.intersects(rect) && !seenBaseline {
+                        mainTopIntrusionSamples += 1
+                    }
+                }
+            }
+            finalVDisplayWindows = vdCount
+        }
+        usleep(5_000) // 200Hz (5ms) high-frequency Z-order audit
+    }
+
+    let finalFront = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+    let passed = (mainTopIntrusionSamples == 0) && (focusStolenSamples <= 3) && (baselinePid <= 0 || finalFront == baselinePid)
+    outJson([
+        "ok": true,
+        "passed": passed,
+        "targetBundle": targetBundle,
+        "baselinePid": Int(baselinePid),
+        "finalFrontmostPid": Int(finalFront),
+        "totalSamples": totalSamples,
+        "focusStolenSamples": focusStolenSamples,
+        "mainTopIntrusionSamples": mainTopIntrusionSamples,
+        "finalVDisplayWindows": finalVDisplayWindows,
+        "observedPids": Array(observedPids).sorted(),
+    ])
+    exit(passed ? 0 : 1)
 }
 
 func notifyCursorDaemon(_ payloadObj: [String: Any]) {
@@ -465,71 +1090,239 @@ case "moveinto":
     let n = moveInto(pid, area: CGRect(x: x, y: y, width: ww, height: hh), verbose: true)
     out("pid \(pid): confined \(n) window(s) into \(Int(x)),\(Int(y)) \(Int(ww))x\(Int(hh))")
 
+case "launch", "restart":
+    let isRestart = (cmd == "restart")
+    var targetApp = ""
+    var explicitBundle: String? = nil
+    var modeStr = "vdisplay"
+    var vdispStr = ""
+    var graceMs: Int64 = 4500
+    var extraArgs: [String] = []
+    var i = 1
+    while i < argv.count {
+        let a = argv[i]
+        let next = (i + 1 < argv.count) ? argv[i + 1] : nil
+        if a == "--app", let v = next { targetApp = v; i += 2 }
+        else if a == "--bundle", let v = next { explicitBundle = v; i += 2 }
+        else if a == "--mode", let v = next { modeStr = v.lowercased(); i += 2 }
+        else if a == "--vdisplay", let v = next { vdispStr = v; i += 2 }
+        else if a == "--grace-ms", let v = next, let g = Int64(v) { graceMs = g; i += 2 }
+        else if a == "--arg", let v = next { extraArgs.append(v); i += 2 }
+        else { if targetApp.isEmpty { targetApp = a }; i += 1 }
+    }
+    guard let resolved = resolveAppBundle(target: targetApp, explicitBundle: explicitBundle) else {
+        outJson(["ok": false, "error": "could not resolve application bundle for '\(targetApp.isEmpty ? (explicitBundle ?? "") : targetApp)'"])
+        exit(2)
+    }
+    let launchMode: QuietLaunchMode = (modeStr == "behind" || modeStr == "behind_frontmost") ? .behindFrontmost : .vdisplay
+    var vRect = parseRectCSV(vdispStr) ?? CGRect(x: 1590, y: 1076, width: 1920, height: 1080)
+    if vdispStr.isEmpty {
+        for s in NSScreen.screens where s.localizedName.contains("VirtualDisplay") {
+            let num = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+            if num != 0 { vRect = CGDisplayBounds(num); break }
+        }
+    }
+    let engine = QuietLaunchEngine(
+        bundleId: resolved.bundleId,
+        appURL: resolved.url,
+        appName: resolved.appName,
+        mode: launchMode,
+        vdisplayRect: vRect,
+        graceMs: graceMs,
+        shouldRestart: isRestart
+    )
+    let result = engine.execute(extraArgs: extraArgs)
+    outJson(result)
+    exit((result["ok"] as? Bool ?? false) ? 0 : 1)
+
+case "audit":
+    var targetBundle = ""
+    var baselinePid: pid_t = 0
+    var vdispStr = ""
+    var durationMs: Int64 = 5000
+    var i = 1
+    while i < argv.count {
+        let a = argv[i]
+        let next = (i + 1 < argv.count) ? argv[i + 1] : nil
+        if a == "--target-bundle", let v = next { targetBundle = v; i += 2 }
+        else if a == "--baseline-pid", let v = next, let p = pid_t(v) { baselinePid = p; i += 2 }
+        else if a == "--vdisplay", let v = next { vdispStr = v; i += 2 }
+        else if a == "--duration-ms", let v = next, let d = Int64(v) { durationMs = d; i += 2 }
+        else { i += 1 }
+    }
+    guard !targetBundle.isEmpty else {
+        err("usage: quietwin audit --target-bundle <bundleId> --baseline-pid <pid> --vdisplay x,y,w,h [--duration-ms 5000]")
+        exit(2)
+    }
+    let vRect = parseRectCSV(vdispStr) ?? CGRect(x: 1590, y: 1076, width: 1920, height: 1080)
+    runLaunchAudit(targetBundle: targetBundle, baselinePid: baselinePid, vdisplayRect: vRect, durationMs: durationMs)
+
 case "watchdisp":
-    let pid = needPid()
-    guard argv.count > 5,
-          let x = Double(argv[2]), let y = Double(argv[3]),
-          let ww = Double(argv[4]), let hh = Double(argv[5]) else {
-        err("usage: quietwin watchdisp <pid|name> <x> <y> <w> <h> [interval]"); exit(2)
+    var watchedBundleId = ""
+    var initialPid: pid_t = 0
+    var coordStartIdx = 2
+    if argv.count > 2 && argv[1] == "--bundle" {
+        watchedBundleId = argv[2]
+        coordStartIdx = 3
+        initialPid = NSRunningApplication.runningApplications(withBundleIdentifier: watchedBundleId).first?.processIdentifier ?? 0
+    } else {
+        initialPid = needPid()
+        watchedBundleId = NSRunningApplication(processIdentifier: initialPid)?.bundleIdentifier ?? ""
+        coordStartIdx = 2
+    }
+    guard argv.count > coordStartIdx + 3,
+          let x = Double(argv[coordStartIdx]),
+          let y = Double(argv[coordStartIdx + 1]),
+          let ww = Double(argv[coordStartIdx + 2]),
+          let hh = Double(argv[coordStartIdx + 3]) else {
+        err("usage: quietwin watchdisp <pid|name|--bundle bundleId> <x> <y> <w> <h> [interval]"); exit(2)
     }
     let area = CGRect(x: x, y: y, width: ww, height: hh)
-    let requestedInterval = argv.count > 6 ? (Double(argv[6]) ?? 0.35) : 0.35
-    let interval = max(0.15, min(requestedInterval, 0.35))
+    let requestedInterval = argv.count > coordStartIdx + 4 ? (Double(argv[coordStartIdx + 4]) ?? 0.30) : 0.30
+    let steadyInterval = max(0.15, min(requestedInterval, 0.35))
 
-    // Initialize prohibited AppKit + Workspace notification observer so we detect Dock/Cmd+Tab activation immediately
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
 
+    var activePid: pid_t = initialPid
     let startedAt = CFAbsoluteTimeGetCurrent()
-    var recalledByActivation = false
+    var burstUntilMs: Int64 = QuietLaunchGuard.nowMs() + 2500
+    var exitGraceUntilMs: Int64 = 0
+    var preservedFocusOnExit: FocusSnapshot? = nil
+    var exitSource: DispatchSourceProcess? = nil
 
-    func recallTargetToMain(reason: String) {
+    func recallTargetToMain(_ pid: pid_t, reason: String) {
         markPausedOnMain(pid, reason: reason)
         let moved = bringBack(pid, preferredWid: 0, onlyIfOutsideMain: true)
         notifyCursorDaemon(["cmd": "pip", "action": "release", "pid": Int(pid)])
         out("user activated pid \(pid) (\(reason)): brought \(moved) window(s) to main screen and paused confinement")
     }
 
-    let obs = NSWorkspace.shared.notificationCenter.addObserver(
-        forName: NSWorkspace.didActivateApplicationNotification,
-        object: nil,
-        queue: nil
-    ) { note in
-        guard CFAbsoluteTimeGetCurrent() - startedAt >= 1.0 else { return }
-        if let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           activated.processIdentifier == pid {
-            clearParkedOnVirtual(pid)
-            if !isPausedOnMain(pid) || hasWindowInsideArea(pid, area: area) {
-                recalledByActivation = true
-                recallTargetToMain(reason: "user activated app")
+    func armExitSource(for pid: pid_t) {
+        exitSource?.cancel()
+        exitSource = nil
+        guard pid > 0, !watchedBundleId.isEmpty else { return }
+        let src = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        src.setEventHandler {
+            // Kernel-level NOTE_EXIT: target exited -> immediately pre-arm 7s auto-respawn shield!
+            preservedFocusOnExit = FocusSnapshot.capture(excludingBundle: watchedBundleId)
+            let now = QuietLaunchGuard.nowMs()
+            burstUntilMs = now + 7000
+            exitGraceUntilMs = now + 8000
+            if QuietLaunchGuard.readActiveLease(for: watchedBundleId) == nil {
+                QuietLaunchGuard.writeLease(LaunchGuardLease(
+                    version: 1,
+                    bundleId: watchedBundleId,
+                    mode: QuietLaunchMode.vdisplay.rawValue,
+                    startedAtMs: now,
+                    suppressRecallUntilMs: now + 7000,
+                    beforeFrontPid: preservedFocusOnExit?.pid ?? -1,
+                    oldPid: pid,
+                    newPid: nil,
+                    reason: "watchdisp_auto_respawn_shield"
+                ))
             }
+            out("target pid \(pid) (\(watchedBundleId)) exited; armed 7s cross-PID respawn shield")
+        }
+        src.resume()
+        exitSource = src
+    }
+
+    if activePid > 0 { armExitSource(for: activePid) }
+
+    let nc = NSWorkspace.shared.notificationCenter
+    let launchObs = nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
+        guard !watchedBundleId.isEmpty,
+              let launched = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              launched.bundleIdentifier == watchedBundleId else { return }
+        let newPid = launched.processIdentifier
+        guard newPid > 0 else { return }
+        activePid = newPid
+        exitGraceUntilMs = 0
+        burstUntilMs = QuietLaunchGuard.nowMs() + 5000
+        clearPausedOnMain(newPid)
+        armExitSource(for: newPid)
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == newPid && !QuietLaunchGuard.isGenuineUserSwitchGesture() {
+            preservedFocusOnExit?.restoreImmediately()
+        }
+        _ = moveInto(newPid, area: area)
+        out("caught respawned \(watchedBundleId) with new pid=\(newPid); confining to virtual display")
+    }
+
+    let activateObs = nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
+        guard let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        let actPid = activated.processIdentifier
+        let matches = (actPid == activePid) || (!watchedBundleId.isEmpty && activated.bundleIdentifier == watchedBundleId)
+        guard matches else { return }
+
+        // Gate 1 & 2: Ignore launch/restart self-activations and immediately return focus to user!
+        if !QuietLaunchGuard.shouldAllowRecallOnActivation(app: activated) {
+            preservedFocusOnExit?.restoreImmediately()
+            if let lease = QuietLaunchGuard.readActiveLease(for: watchedBundleId), lease.beforeFrontPid > 0 {
+                let beforeAX = AXUIElementCreateApplication(lease.beforeFrontPid)
+                _ = AXUIElementSetAttributeValue(beforeAX, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            }
+            _ = moveInto(actPid, area: area)
+            return
+        }
+
+        guard CFAbsoluteTimeGetCurrent() - startedAt >= 1.0 else { return }
+        clearParkedOnVirtual(actPid)
+        if !isPausedOnMain(actPid) || hasWindowInsideArea(actPid, area: area) {
+            recallTargetToMain(actPid, reason: "user activated app")
         }
     }
-    defer { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+    defer {
+        nc.removeObserver(launchObs)
+        nc.removeObserver(activateObs)
+        exitSource?.cancel()
+    }
 
-    out("confining pid \(pid) into \(Int(x)),\(Int(y)) \(Int(ww))x\(Int(hh)) every \(interval)s (auto-recall on user activation)")
+    out("confining pid=\(activePid) bundle=\(watchedBundleId) into \(Int(x)),\(Int(y)) \(Int(ww))x\(Int(hh)) (cross-PID respawn shield enabled)")
     var first = true
     while true {
-        if NSRunningApplication(processIdentifier: pid) == nil { break }
-
-        let now = CFAbsoluteTimeGetCurrent()
-        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        if frontPid == pid && (now - startedAt) >= 1.0 && !isParkedOnVirtual(pid) {
-            if !isPausedOnMain(pid) || hasWindowInsideArea(pid, area: area) {
-                recallTargetToMain(reason: "frontmost app check")
+        let nowMs = QuietLaunchGuard.nowMs()
+        // Resolve live PID across restarts if we have a bundleId
+        if activePid <= 0 || NSRunningApplication(processIdentifier: activePid) == nil {
+            if !watchedBundleId.isEmpty,
+               let respawned = NSRunningApplication.runningApplications(withBundleIdentifier: watchedBundleId).first {
+                activePid = respawned.processIdentifier
+                exitGraceUntilMs = 0
+                burstUntilMs = nowMs + 5000
+                clearPausedOnMain(activePid)
+                armExitSource(for: activePid)
+            } else if !watchedBundleId.isEmpty && (exitGraceUntilMs > nowMs || QuietLaunchGuard.readActiveLease(for: watchedBundleId) != nil) {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.025))
+                continue
+            } else {
+                break
             }
-        } else if !isPausedOnMain(pid) {
-            if recalledByActivation { recalledByActivation = false }
-            let n = moveInto(pid, area: area)
+        }
+
+        let liveApp = NSRunningApplication(processIdentifier: activePid)
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let inShield = (!watchedBundleId.isEmpty && QuietLaunchGuard.readActiveLease(for: watchedBundleId) != nil) || (nowMs < burstUntilMs)
+
+        if frontPid == activePid && !isParkedOnVirtual(activePid) {
+            if let appObj = liveApp, !inShield && (CFAbsoluteTimeGetCurrent() - startedAt) >= 1.0 && QuietLaunchGuard.shouldAllowRecallOnActivation(app: appObj) {
+                if !isPausedOnMain(activePid) || hasWindowInsideArea(activePid, area: area) {
+                    recallTargetToMain(activePid, reason: "frontmost app check")
+                }
+            } else if inShield && !QuietLaunchGuard.isGenuineUserSwitchGesture() {
+                preservedFocusOnExit?.restoreImmediately()
+                _ = moveInto(activePid, area: area)
+            }
+        } else if !isPausedOnMain(activePid) {
+            let n = moveInto(activePid, area: area)
             if first { out("first pass: \(n) window(s) moved"); first = false }
         } else {
             if first { first = false }
         }
 
-        // Pump RunLoop so NSWorkspace notifications & frontmostApplication stay 100% live
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: interval))
+        let step = inShield ? 0.025 : steadyInterval
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: step))
     }
-    clearPausedOnMain(pid)
+    if activePid > 0 { clearPausedOnMain(activePid) }
     out("target gone, watchdisp exits")
 
 default:
