@@ -9,6 +9,20 @@ Zero-intrusion, silent macOS Computer Use and invisible virtual-display GUI / br
 
 ---
 
+## Live Real-Machine Demo (macOS 15.3)
+
+Recorded live on **macOS 15.3 (Apple Silicon)** executing real `bin/quiet-mac` MCP calls against background windows on `QuietVirtualDisplay` with the real `quiet-cursor` overlay, Top Status Capsule, and Codex-style `ScreenCaptureKit` PiP — **0 focus stolen, 0 px physical mouse movement**:
+
+![Better Quiet Computer Use Real-Machine Demo](./assets/demo.gif)
+
+> **What you are seeing (real single-take recording · [Watch Full HD 1080p MP4](./assets/demo.mp4)):**
+> 1. **00:00–00:05 · Zero Focus Theft & Silent AX Write/Click**: Writes directly to a background window's `AXValue` and triggers `AXPress` while the foreground workspace remains completely untouched (`AI Focus Stolen: 0`, `AI Physical Mouse Hijack: 0 px`).
+> 2. **00:05–00:10 · Background Mouse-Wheel Scrolling**: Smooth single-channel `.pixel` wheel scrolling (`scroll(pid, direction: "down")`) turns multi-page documents cleanly without needing an `AXScrollBar` ref.
+> 3. **00:10–00:16 · Background Left-Button Press & Drag**: Smoothstep `drag()` pulls a background slider (`18% → 86%`) and drags a Kanban card across columns (`In Progress → Verified ✓`) with live dashed trajectory feedback.
+> 4. **00:16–00:20 · Codex-Style Multi-Window Live PiP (Focus → 2-Column Grid) & Silent Vision OCR**: Real `ScreenCaptureKit` PiP switches to 2-column live Grid showing both controlled windows side-by-side while the AI cursor & camera brackets stay hardware-sandwiched strictly behind the foreground workspace.
+
+---
+
 ## Why Quiet Computer Use?
 
 Traditional desktop automation steals your active window focus, hijacks your physical mouse cursor, injects global keyboard events into whatever you are typing, or drops windows onto a virtual screen whose border your mouse accidentally falls into.
