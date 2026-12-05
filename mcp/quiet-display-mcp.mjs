@@ -8,6 +8,8 @@
  *   2. 零 `swift -e` 编译开销：所有屏幕/前台查询全部走编译好的 `bin/quietwin`，耗时从 ~2s 降到 <10ms。
  *   3. 支持任意原生 GUI App 静默启动与关押：`quiet_launch_app` / `quiet_confine_app` / `quiet_release_app`。
  *   4. 无硬编码 Pi Agent Node 依赖：直接复用 `process.execPath`，且子进程 pipe 全部显式 destroy 防挂死。
+ *   5. Windows 10/11：没有 CGVirtualDisplay 时退化为物理屏外的逻辑沙盒（WindowsOffscreenSandbox），
+ *      由 `quietwin.exe` 负责启动、移动窗口与按调试端口反查浏览器 PID。
  */
 
 import { createInterface } from "node:readline";
@@ -17,13 +19,14 @@ import { promisify } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { IS_WIN, QWIN, resolveBrowserBinary, pidAlive, terminateProcess, connectWs } from "./platform.mjs";
 
 const execFileP = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = dirname(__dirname);
 const BIN_DIR = join(PLUGIN_ROOT, "bin");
 const VDISP = join(BIN_DIR, "vdisplay");
-const QWIN = join(BIN_DIR, "quietwin");
+const CHROME = resolveBrowserBinary();
 
 // 与 ~/.pi/agent/quietchrome 共享状态目录，做到无缝认领与复用同一个常驻虚拟屏/静默 Chrome，绝不多占 CGVirtualDisplay 槽位！
 const STATE_DIR = join(homedir(), ".pi", "agent", "quietchrome");
@@ -31,9 +34,7 @@ const STATE = join(STATE_DIR, "state.json");
 const APPS_STATE = join(STATE_DIR, "confined-apps.json");
 const LOGDIR = join(STATE_DIR, "logs");
 
-const CHROME =
-  process.env.PI_BROWSER_CHROME ||
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const SANDBOX_NAME = "WindowsOffscreenSandbox";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.error("[quiet-display]", ...a);
@@ -47,9 +48,15 @@ function writeJson(path, data) {
   writeFileSync(path, JSON.stringify(data, null, 2));
 }
 
+function parseJsonOutput(text) {
+  const t = String(text || "").trim();
+  if (!t) return null;
+  try { return JSON.parse(t); } catch { return null; }
+}
+
 async function sh(cmd, args, opts = {}) {
   try {
-    const r = await execFileP(cmd, args, { timeout: 15000, ...opts });
+    const r = await execFileP(cmd, args, { timeout: 15000, windowsHide: true, ...opts });
     return { ok: true, out: (r.stdout || "").trim(), err: (r.stderr || "").trim() };
   } catch (e) {
     return { ok: false, out: (e.stdout || "").trim(), err: (e.stderr || e.message || "").trim() };
@@ -58,15 +65,10 @@ async function sh(cmd, args, opts = {}) {
 
 function shSync(cmd, args) {
   try {
-    return execFileSync(cmd, args, { timeout: 6000, encoding: "utf8" }).trim();
+    return execFileSync(cmd, args, { timeout: 6000, encoding: "utf8", windowsHide: true }).trim();
   } catch {
     return "";
   }
-}
-
-function pidAlive(pid) {
-  if (!pid || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
 async function getScreens() {
@@ -90,7 +92,14 @@ function computeSafeOrigin(screens) {
     if (s.x + s.w > maxRightX) maxRightX = s.x + s.w;
     if (s.y + s.h > maxBottomY) maxBottomY = s.y + s.h;
   }
-  return { x: maxRightX + 120, y: maxBottomY + 120, maxRightX, maxBottomY };
+  if (!IS_WIN) return { x: maxRightX + 120, y: maxBottomY + 120, maxRightX, maxBottomY };
+  // Windows 允许窗口放到物理桌面包围盒之外很远的位置；留 2000px 空隙并限制在虚拟屏坐标上限内。
+  return {
+    x: Math.min(maxRightX + 2000, 28000),
+    y: Math.min(maxBottomY + 2000, 28000),
+    maxRightX,
+    maxBottomY,
+  };
 }
 
 function isDiagonalSafe(vScreen, safe) {
@@ -101,6 +110,7 @@ function isDiagonalSafe(vScreen, safe) {
 }
 
 async function findRunningVdisplayPid() {
+  if (IS_WIN) return null;
   const r = await sh("/usr/bin/pgrep", ["-f", "bin/vdisplay"]);
   if (!r.ok || !r.out) return null;
   const pids = r.out.split("\n").map((x) => Number(x.trim())).filter((n) => n > 0 && pidAlive(n));
@@ -108,11 +118,49 @@ async function findRunningVdisplayPid() {
 }
 
 /**
- * 确保虚拟屏就绪，且一定处于右下对角防鼠标误入安全坐标。
+ * 确保隔离区域就绪：
+ *   - macOS 使用 vdisplay 创建的 CGVirtualDisplay；
+ *   - Windows 复用系统里已有的虚拟显示器，没有则返回物理屏外的逻辑沙盒。
  */
 async function ensureVirtualDisplay(width = 1920, height = 1080) {
   let screens = await getScreens();
   const safe = computeSafeOrigin(screens);
+
+  if (IS_WIN) {
+    const vScreen = screens.find((s) => s.isVirtual);
+    // 外部虚拟显示器只要紧贴物理屏边缘，鼠标就会误滑进去，因此必须同时满足对角安全才复用。
+    if (vScreen && isDiagonalSafe(vScreen, safe)) {
+      return {
+        mode: "vdisplay",
+        reused: true,
+        pid: null,
+        displayID: vScreen.displayID,
+        originX: vScreen.x,
+        originY: vScreen.y,
+        width: vScreen.w,
+        height: vScreen.h,
+        name: vScreen.name,
+        diagonalSafe: true,
+        mainRightX: safe.maxRightX,
+        mainBottomY: safe.maxBottomY,
+      };
+    }
+    return {
+      mode: "offscreen-sandbox",
+      reused: true,
+      pid: null,
+      displayID: null,
+      originX: safe.x,
+      originY: safe.y,
+      width,
+      height,
+      name: SANDBOX_NAME,
+      diagonalSafe: true,
+      mainRightX: safe.maxRightX,
+      mainBottomY: safe.maxBottomY,
+    };
+  }
+
   const existingState = readJson(STATE);
 
   let vPid = (existingState?.vdisplayPid && pidAlive(existingState.vdisplayPid))
@@ -132,6 +180,7 @@ async function ensureVirtualDisplay(width = 1920, height = 1080) {
       }
     }
     return {
+      mode: "vdisplay",
       reused: true,
       pid: vPid,
       displayID: vScreen.displayID,
@@ -153,7 +202,7 @@ async function ensureVirtualDisplay(width = 1920, height = 1080) {
     const p = spawn(
       VDISP,
       ["--width", String(width), "--height", String(height), "--x", String(safe.x), "--y", String(safe.y)],
-      { stdio: ["ignore", "pipe", "pipe"], detached: true }
+      { stdio: ["ignore", "pipe", "pipe"], detached: true, windowsHide: true }
     );
     let buf = "";
     let settled = false;
@@ -201,6 +250,7 @@ async function ensureVirtualDisplay(width = 1920, height = 1080) {
   try { writeFileSync(join(LOGDIR, "vdisplay.log"), JSON.stringify(created, null, 2)); } catch {}
 
   return {
+    mode: "vdisplay",
     reused: false,
     ...created,
     diagonalSafe: true,
@@ -209,28 +259,28 @@ async function ensureVirtualDisplay(width = 1920, height = 1080) {
   };
 }
 
-function spawnGuard(pid, disp) {
+function spawnGuard(target, disp) {
   const p = spawn(
     QWIN,
     [
       "watchdisp",
-      String(pid),
+      String(target),
       String(disp.originX),
       String(disp.originY),
       String(disp.width),
       String(disp.height),
       "0.5",
     ],
-    { stdio: "ignore", detached: true }
+    { stdio: "ignore", detached: true, windowsHide: true }
   );
   p.unref();
   return p.pid;
 }
 
-async function confineToDisplay(pid, disp) {
+async function confineToDisplay(target, disp) {
   const r = await sh(QWIN, [
     "moveinto",
-    String(pid),
+    String(target),
     String(disp.originX),
     String(disp.originY),
     String(disp.width),
@@ -263,7 +313,40 @@ async function windowsOf(pid) {
     .filter((w) => w.wid > 0);
 }
 
+function readDevToolsPort(profile) {
+  try {
+    const t = readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0].trim();
+    const p = Number(t);
+    return p > 0 ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+function pidFromOutput(text) {
+  const j = parseJsonOutput(text);
+  if (j) {
+    for (const k of ["pid", "browserPid", "ownerPid", "launchedPid"]) {
+      const p = Number(j[k]);
+      if (p > 0) return p;
+    }
+    if (Array.isArray(j.ownerPids)) {
+      const p = Number(j.ownerPids[0]);
+      if (p > 0) return p;
+    }
+  }
+  const m = String(text || "").match(/\d+/);
+  return m ? Number(m[0]) : null;
+}
+
 async function chromePidByProfile(profile) {
+  if (IS_WIN) {
+    const port = readDevToolsPort(profile);
+    if (!port) return null;
+    const r = await sh(QWIN, ["pid-by-port", String(port)]);
+    if (!r.ok || !r.out) return null;
+    return pidFromOutput(r.out);
+  }
   const r = await sh("/usr/bin/pgrep", ["-f", `user-data-dir=${profile}`]);
   if (!r.ok || !r.out) return null;
   const pids = r.out.split("\n").map((x) => Number(x.trim())).filter((n) => n > 0);
@@ -275,14 +358,32 @@ async function chromePidByProfile(profile) {
   return null;
 }
 
+async function portAlive(port) {
+  if (!port) return false;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function chromePort(profile) {
-  const f = join(profile, "DevToolsActivePort");
   for (let i = 0; i < 40; i++) {
-    try {
-      const t = readFileSync(f, "utf8").split("\n")[0].trim();
-      const p = Number(t);
-      if (p > 0) return p;
-    } catch {}
+    const p = readDevToolsPort(profile);
+    if (p) return p;
+    await sleep(250);
+  }
+  return null;
+}
+
+/** 等待端口文件出现，并确认 DevTools HTTP 端点真的存活（避免认领上一个 Chrome 留下的陈旧端口）。 */
+async function waitLiveChromePort(profile) {
+  for (let i = 0; i < 40; i++) {
+    const p = readDevToolsPort(profile);
+    if (p && (await portAlive(p))) return p;
     await sleep(250);
   }
   return null;
@@ -291,12 +392,24 @@ async function chromePort(profile) {
 /**
  * 同步更新所有受控进程（Chrome + 其他隔离 App）的守护进程坐标（例如虚拟屏刚迁移到对角安全区之后）。
  */
-async function refreshGuardForPid(pid, oldGuardPid, disp) {
+async function refreshGuardForPid(target, oldGuardPid, disp) {
   if (oldGuardPid && pidAlive(oldGuardPid)) {
-    try { process.kill(oldGuardPid, "SIGTERM"); } catch {}
+    if (IS_WIN) {
+      await terminateProcess(oldGuardPid);
+    } else {
+      try { process.kill(oldGuardPid, "SIGTERM"); } catch {}
+    }
   }
-  await confineToDisplay(pid, disp);
-  return spawnGuard(pid, disp);
+  await confineToDisplay(target, disp);
+  return spawnGuard(target, disp);
+}
+
+function guardTargetFrom(info, fallback) {
+  if (info?.guardTarget) return String(info.guardTarget);
+  const hwnds = Array.isArray(info?.hwnds) ? info.hwnds : [];
+  if (hwnds.length) return hwnds.map((h) => "hwnd:" + h).join(",");
+  if (Array.isArray(info?.ownerPids) && info.ownerPids.length) return String(info.ownerPids[0]);
+  return String(fallback);
 }
 
 export async function quietStart(opts = {}) {
@@ -311,15 +424,18 @@ export async function quietStart(opts = {}) {
 
   let pid = await chromePidByProfile(profile);
   const beforeFront = await getFrontmost();
+  let port = null;
 
   if (!pid) {
-    const pos = `${disp.originX + 24},${disp.originY + 24}`;
+    // 陈旧的端口文件会让等待逻辑误认领上一个 Chrome 的端口。
+    try { rmSync(join(profile, "DevToolsActivePort"), { force: true }); } catch {}
+
     const args = [
       `--user-data-dir=${profile}`,
       "--no-first-run",
       "--no-default-browser-check",
       "--remote-debugging-port=0",
-      `--window-position=${pos}`,
+      `--window-position=${disp.originX + 24},${disp.originY + 24}`,
       `--window-size=${vw || 1280},${vh || 860}`,
       "--disable-background-timer-throttling",
       "--disable-backgrounding-occluded-windows",
@@ -328,17 +444,44 @@ export async function quietStart(opts = {}) {
       "--disable-blink-features=AutomationControlled",
       url,
     ];
-    const r = await sh("/usr/bin/open", ["-g", "-j", "-n", "-a", CHROME, "--args", ...args], { timeout: 30000 });
-    if (!r.ok) throw new Error("open Chrome failed: " + r.err);
 
-    for (let i = 0; i < 60 && !pid; i++) {
-      await sleep(250);
+    if (IS_WIN) {
+      const r = await sh(
+        QWIN,
+        [
+          "launch",
+          CHROME,
+          String(disp.originX),
+          String(disp.originY),
+          String(disp.width),
+          String(disp.height),
+          "--",
+          ...args,
+        ],
+        { timeout: 30000 }
+      );
+      const launched = parseJsonOutput(r.out);
+      if (!r.ok || launched?.ok === false) {
+        throw new Error("quietwin launch Chrome failed: " + (launched?.error || r.err || r.out));
+      }
+      port = await waitLiveChromePort(profile);
+      if (!port) throw new Error("Chrome did not expose a debugging port in time");
       pid = await chromePidByProfile(profile);
+      if (!pid) throw new Error("Chrome did not start");
+      await confineToDisplay(pid, disp);
+    } else {
+      const r = await sh("/usr/bin/open", ["-g", "-j", "-n", "-a", CHROME, "--args", ...args], { timeout: 30000 });
+      if (!r.ok) throw new Error("open Chrome failed: " + r.err);
+
+      for (let i = 0; i < 60 && !pid; i++) {
+        await sleep(250);
+        pid = await chromePidByProfile(profile);
+      }
+      if (!pid) throw new Error("Chrome did not start");
     }
-    if (!pid) throw new Error("Chrome did not start");
   }
 
-  const port = await chromePort(profile);
+  if (!port) port = IS_WIN ? await waitLiveChromePort(profile) : await chromePort(profile);
   // 若虚拟屏坐标发生了变化或原先守护已死，重启守护以锁定新坐标
   const coordsChanged =
     !prev || prev.originX !== disp.originX || prev.originY !== disp.originY;
@@ -351,12 +494,13 @@ export async function quietStart(opts = {}) {
 
   const afterFront = await getFrontmost();
   const st = {
+    mode: disp.mode,
     chromePid: pid,
     port,
     profile,
     vdisplayPid: disp.pid,
     guardPid,
-    displayID: disp.displayID ?? prev?.displayID ?? null,
+    displayID: disp.displayID ?? null,
     originX: disp.originX,
     originY: disp.originY,
     width: disp.width,
@@ -372,6 +516,7 @@ export async function quietStart(opts = {}) {
 
   return {
     ok: true,
+    mode: disp.mode,
     cdpPort: port,
     chromePid: pid,
     virtualDisplay: {
@@ -398,17 +543,28 @@ export async function quietStatus() {
     return { running: false, screens, confinedApps: [] };
   }
 
+  const sandboxMode = Boolean(st) && (st.mode === "offscreen-sandbox" || (IS_WIN && !vScreen));
+
   let chromePid = st?.chromePid;
   if (chromePid && !pidAlive(chromePid) && st?.profile) {
     chromePid = await chromePidByProfile(st.profile);
   }
   const chromeAlive = pidAlive(chromePid);
-  const vdispPid = (st?.vdisplayPid && pidAlive(st.vdisplayPid)) ? st.vdisplayPid : await findRunningVdisplayPid();
-  const vdispAlive = Boolean(vdispPid && vScreen);
+  const vdispPid = sandboxMode
+    ? null
+    : ((st?.vdisplayPid && pidAlive(st.vdisplayPid)) ? st.vdisplayPid : await findRunningVdisplayPid());
+  // Windows 复用的是系统已有的虚拟显示器，没有守护进程可查，只能靠屏幕存在且对角安全来判断存活。
+  const vdispAlive = sandboxMode
+    ? true
+    : (IS_WIN
+      ? Boolean(vScreen && isDiagonalSafe(vScreen, safe))
+      : Boolean(vdispPid && vScreen));
 
   // 如果发现还在旧版 y=0 边缘位置，顺手修复到斜对角安全区并同步守护！
-  let activeScreen = vScreen;
-  if (vdispAlive && activeScreen && !isDiagonalSafe(activeScreen, safe) && activeScreen.displayID) {
+  let activeScreen = sandboxMode
+    ? { displayID: null, name: SANDBOX_NAME, x: st.originX, y: st.originY, w: st.width, h: st.height }
+    : vScreen;
+  if (!sandboxMode && vdispAlive && activeScreen && !isDiagonalSafe(activeScreen, safe) && activeScreen.displayID) {
     await sh(QWIN, ["reposition", String(activeScreen.displayID), String(safe.x), String(safe.y)]);
     const refreshed = await getScreens();
     activeScreen = refreshed.find((s) => s.displayID === activeScreen.displayID) || activeScreen;
@@ -435,14 +591,16 @@ export async function quietStatus() {
   const liveConfined = [];
   for (const [k, info] of Object.entries(confinedApps)) {
     const p = Number(k);
-    if (pidAlive(p)) {
-      liveConfined.push({ pid: p, ...info, guardAlive: pidAlive(info.guardPid) });
+    const alive = p > 0 ? pidAlive(p) : pidAlive(info?.guardPid);
+    if (alive) {
+      liveConfined.push({ key: k, pid: p > 0 ? p : null, ...info, guardAlive: pidAlive(info?.guardPid) });
     }
   }
 
   const front = await getFrontmost();
   return {
-    running: chromeAlive && vdispAlive,
+    running: sandboxMode ? Boolean(chromeAlive && parkedWins.length > 0) : (chromeAlive && vdispAlive),
+    mode: st?.mode || (vScreen ? "vdisplay" : null),
     chromeAlive,
     chromePid: chromePid || null,
     cdpPort: st?.port || null,
@@ -474,37 +632,94 @@ export async function quietStop() {
   const st = readJson(STATE);
   const confinedApps = readJson(APPS_STATE, {});
   for (const info of Object.values(confinedApps)) {
-    if (info?.guardPid && pidAlive(info.guardPid)) {
-      try { process.kill(info.guardPid, "SIGTERM"); } catch {}
-    }
+    await terminateProcess(info?.guardPid, 0);
   }
   try { rmSync(APPS_STATE, { force: true }); } catch {}
 
   if (st) {
-    if (st.guardPid) { try { process.kill(st.guardPid, "SIGTERM"); } catch {} }
-    if (st.chromePid) {
-      try { process.kill(st.chromePid, "SIGTERM"); } catch {}
-      await sleep(1000);
-      try { process.kill(st.chromePid, "SIGKILL"); } catch {}
+    await terminateProcess(st.guardPid, 0);
+    await terminateProcess(st.chromePid, 1000);
+    if (st.mode !== "offscreen-sandbox") {
+      await terminateProcess(st.vdisplayPid, 500);
     }
-    if (st.vdisplayPid) {
-      try { process.kill(st.vdisplayPid, "SIGTERM"); } catch {}
-      await sleep(500);
-      try { process.kill(st.vdisplayPid, "SIGKILL"); } catch {}
+    // 只清端口文件：整个 profile 目录仍被子进程占用，Windows 上 rmSync 会报 EBUSY。
+    if (st.profile) {
+      try { rmSync(join(st.profile, "DevToolsActivePort"), { force: true }); } catch {}
     }
     try { rmSync(STATE, { force: true }); } catch {}
   } else {
-    const vp = await findRunningVdisplayPid();
-    if (vp) { try { process.kill(vp, "SIGTERM"); } catch {} }
+    await terminateProcess(await findRunningVdisplayPid(), 0);
   }
   return { stopped: true };
 }
 
+function matchConfinedKey(appsMap, target) {
+  const t = String(target);
+  if (appsMap[t]) return t;
+  for (const [key, info] of Object.entries(appsMap)) {
+    if (String(info?.target) === t) return key;
+    if (info?.guardTarget && String(info.guardTarget) === t) return key;
+  }
+  return null;
+}
+
+async function confineAppWindows(target, disp) {
+  const moveRes = await sh(QWIN, [
+    "moveinto",
+    String(target),
+    String(disp.originX),
+    String(disp.originY),
+    String(disp.width),
+    String(disp.height),
+  ]);
+  if (!moveRes.ok) throw new Error(moveRes.err || `Failed to confine ${target}`);
+
+  const info = parseJsonOutput(moveRes.out) || {};
+  const hwnds = Array.isArray(info.hwnds) ? info.hwnds : [];
+  const ownerPids = Array.isArray(info.ownerPids) ? info.ownerPids : [];
+  const pidMatch = moveRes.out.match(/pid (\d+):/);
+  const resolvedPid = pidMatch ? Number(pidMatch[1]) : (Number(target) || null);
+  const guardTarget = hwnds.length
+    ? hwnds.map((h) => "hwnd:" + h).join(",")
+    : String(ownerPids[0] || resolvedPid || target);
+  const windowsMoved = Number(info.windowsMoved ?? (String(moveRes.out).match(/confined (\d+)/) || [])[1] ?? 0);
+
+  const appsMap = readJson(APPS_STATE, {});
+  const existingKey = matchConfinedKey(appsMap, guardTarget) || matchConfinedKey(appsMap, target);
+  const existing = existingKey ? appsMap[existingKey] : null;
+  if (existing?.guardPid) await terminateProcess(existing.guardPid, 0);
+  if (existingKey) delete appsMap[existingKey];
+
+  const guardPid = spawnGuard(guardTarget, disp);
+  appsMap[guardTarget] = {
+    target: String(target),
+    hwnds,
+    ownerPids,
+    guardTarget,
+    guardPid,
+    confinedAt: new Date().toISOString(),
+    display: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height },
+  };
+  writeJson(APPS_STATE, appsMap);
+
+  return {
+    ok: true,
+    pid: ownerPids[0] || resolvedPid || null,
+    windowsMoved,
+    windows: hwnds,
+    guardTarget,
+    guardPid,
+    virtualDisplay: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height, diagonalSafe: disp.diagonalSafe },
+  };
+}
+
 /**
- * 将任意正在运行的 macOS GUI App 关进虚拟屏并启动守护（不抢焦点、不降频渲染）。
+ * 将任意正在运行的 GUI App 关进隔离区域并启动守护（不抢焦点、不降频渲染）。
  */
 export async function quietConfineApp(target) {
   const disp = await ensureVirtualDisplay(1920, 1080);
+  if (IS_WIN) return confineAppWindows(target, disp);
+
   // Resolve PID via quietwin windows/moveinto
   let pid = Number(target);
   if (!pid) {
@@ -547,11 +762,62 @@ export async function quietConfineApp(target) {
   };
 }
 
+async function launchAppWindows(appName, extraArgs, disp) {
+  const before = await getFrontmost();
+  const args = [
+    "launch",
+    String(appName),
+    String(disp.originX),
+    String(disp.originY),
+    String(disp.width),
+    String(disp.height),
+    ...(Array.isArray(extraArgs) && extraArgs.length ? ["--", ...extraArgs.map(String)] : []),
+  ];
+  const r = await sh(QWIN, args, { timeout: 25000 });
+  if (!r.ok) throw new Error(`quietwin launch "${appName}" failed: ${r.err || r.out}`);
+
+  const info = parseJsonOutput(r.out) || {};
+  const hwnds = Array.isArray(info.hwnds) ? info.hwnds : [];
+  const ownerPids = Array.isArray(info.ownerPids) ? info.ownerPids : [];
+  const guardTarget = hwnds.length
+    ? hwnds.map((h) => "hwnd:" + h).join(",")
+    : String(ownerPids[0] || info.launchedPid || appName);
+  const guardPid = spawnGuard(guardTarget, disp);
+
+  const appsMap = readJson(APPS_STATE, {});
+  appsMap[guardTarget] = {
+    target: String(appName),
+    hwnds,
+    ownerPids,
+    guardTarget,
+    guardPid,
+    confinedAt: new Date().toISOString(),
+    display: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height },
+  };
+  writeJson(APPS_STATE, appsMap);
+
+  const after = await getFrontmost();
+  return {
+    ok: true,
+    appName,
+    pid: info.launchedPid || ownerPids[0] || null,
+    windows: hwnds,
+    windowsMoved: Number(info.windowsMoved ?? 0),
+    guardTarget,
+    guardPid,
+    virtualDisplay: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height, diagonalSafe: disp.diagonalSafe },
+    frontmostUnchanged: before.pid === after.pid,
+    frontmost: after.name,
+  };
+}
+
 /**
- * 在后台静默启动任意 macOS App（`open -g -j`，绝不抢焦点）并立即把它的窗口压到虚拟屏上。
+ * 在后台静默启动任意 App（macOS 用 `open -g -j`，Windows 用 `quietwin.exe launch`）并立即把它的窗口压到隔离区域。
  */
 export async function quietLaunchApp(appName, extraArgs = []) {
   const disp = await ensureVirtualDisplay(1920, 1080);
+  if (IS_WIN) return launchAppWindows(appName, extraArgs, disp);
+
   const before = await getFrontmost();
   const openArgs = ["-g", "-j", "-a", String(appName)];
   if (Array.isArray(extraArgs) && extraArgs.length > 0) {
@@ -572,61 +838,104 @@ export async function quietLaunchApp(appName, extraArgs = []) {
 }
 
 /**
- * 解除对某个 App 的虚拟屏关押，把它的窗口搬回主屏可见区域（依然不强制抢焦点）。
+ * 解除对某个 App 的隔离关押，把它的窗口搬回主屏可见区域（依然不强制抢焦点）。
  */
 export async function quietReleaseApp(target) {
   const appsMap = readJson(APPS_STATE, {});
-  const showRes = await sh(QWIN, ["show", String(target)]);
+  const key = matchConfinedKey(appsMap, target);
+  const info = key ? appsMap[key] : null;
+
+  if (info?.guardPid) await terminateProcess(info.guardPid, 0);
+
+  const showRes = await sh(QWIN, ["show", guardTargetFrom(info, target)]);
   if (!showRes.ok) throw new Error(showRes.err || `Failed to release ${target}`);
   const pidMatch = showRes.out.match(/pid (\d+):/);
   const resolvedPid = pidMatch ? Number(pidMatch[1]) : Number(target);
-  if (resolvedPid && appsMap[resolvedPid]) {
-    if (appsMap[resolvedPid].guardPid && pidAlive(appsMap[resolvedPid].guardPid)) {
-      try { process.kill(appsMap[resolvedPid].guardPid, "SIGTERM"); } catch {}
-    }
-    delete appsMap[resolvedPid];
+
+  const mapKey = key || (Number.isFinite(resolvedPid) && appsMap[resolvedPid] ? resolvedPid : null);
+  if (mapKey) {
+    delete appsMap[mapKey];
     writeJson(APPS_STATE, appsMap);
   }
-  return { ok: true, pid: resolvedPid, message: showRes.out };
+  return { ok: true, pid: resolvedPid || null, message: showRes.out };
 }
 
 async function cdpEval(port, expression, timeoutMs = 8000) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ error: "timeout" }), timeoutMs);
-    (async () => {
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
-          signal: AbortSignal.timeout(3000),
-        });
-        const list = await res.json();
-        const tab = list.find(
-          (t) => t.type === "page" && !t.url.startsWith("chrome") && !t.url.startsWith("devtools")
-        );
-        if (!tab) { clearTimeout(timer); return resolve({ error: "no page tab" }); }
-        const ws = new WebSocket(tab.webSocketDebuggerUrl);
-        let id = 1;
-        const pend = new Map();
-        const sendCmd = (m, p = {}) =>
-          new Promise((r) => { const i = id++; pend.set(i, r); ws.send(JSON.stringify({ id: i, method: m, params: p })); });
-        ws.onmessage = (e) => {
-          const m = JSON.parse(e.data);
-          if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); }
-        };
-        await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; setTimeout(j, 4000); });
-        // 带硬超时的 rAF 测量，遵循 NO-HANG 铁律
-        const r = await sendCmd("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-        ws.close();
-        clearTimeout(timer);
-        resolve({ value: r.result?.result?.value });
-      } catch (e) {
-        clearTimeout(timer);
-        resolve({ error: String(e?.message || e) });
-      }
-    })();
-  });
+  let ws = null;
+  let evalTimer = null;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      signal: AbortSignal.timeout(3000),
+    });
+    const list = await res.json();
+    const tab = list.find(
+      (t) => t.type === "page" && !t.url.startsWith("chrome") && !t.url.startsWith("devtools")
+    );
+    if (!tab) return { error: "no page tab" };
+
+    ws = connectWs(tab.webSocketDebuggerUrl, { timeoutMs: 4000 });
+    let id = 1;
+    const pend = new Map();
+    ws.on("message", (data) => {
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      if (msg.id && pend.has(msg.id)) { const done = pend.get(msg.id); pend.delete(msg.id); done(msg); }
+    });
+    // 握手超时由 connectWs 自身的 timeoutMs 负责，不会无限等待。
+    await ws.ready;
+    const sendCmd = (m, p = {}) =>
+      new Promise((r) => { const i = id++; pend.set(i, r); ws.send(JSON.stringify({ id: i, method: m, params: p })); });
+    // 带硬超时的 rAF 测量，遵循 NO-HANG 铁律
+    const r = await Promise.race([
+      sendCmd("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }),
+      new Promise((resolve) => { evalTimer = setTimeout(() => resolve(null), timeoutMs); }),
+    ]);
+    if (!r) return { error: "timeout" };
+    return { value: r.result?.result?.value };
+  } catch (e) {
+    return { error: String(e?.message || e) };
+  } finally {
+    if (evalTimer) clearTimeout(evalTimer);
+    try { ws?.close(); } catch {}
+  }
+}
+
+/**
+ * 物理显示器分辨率/拓扑变化后，逻辑沙盒可能落进桌面可见范围；把它挪回安全原点并迁移所有守护进程。
+ */
+async function migrateSandboxIfNeeded() {
+  const st = readJson(STATE);
+  if (!st) return;
+  const isSandbox = st.mode === "offscreen-sandbox" || (IS_WIN && !st.displayID && st.mode !== "vdisplay");
+  if (!isSandbox) return;
+
+  const safe = computeSafeOrigin(await getScreens());
+  if (st.originX >= safe.maxRightX && st.originY >= safe.maxBottomY) return;
+
+  st.originX = safe.x;
+  st.originY = safe.y;
+  st.mainRightX = safe.maxRightX;
+  st.mainBottomY = safe.maxBottomY;
+  const disp = { originX: st.originX, originY: st.originY, width: st.width, height: st.height };
+
+  const chromeTarget = pidAlive(st.chromePid) ? st.chromePid : null;
+  if (chromeTarget) st.guardPid = await refreshGuardForPid(chromeTarget, st.guardPid, disp);
+
+  const appsMap = readJson(APPS_STATE, {});
+  for (const [key, info] of Object.entries(appsMap)) {
+    const target = guardTargetFrom(info, key);
+    info.guardPid = await refreshGuardForPid(target, info.guardPid, disp);
+    info.display = { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height };
+  }
+  writeJson(APPS_STATE, appsMap);
+
+  st.updatedAt = new Date().toISOString();
+  writeJson(STATE, st);
+  log(`sandbox migrated to (${st.originX},${st.originY})`);
 }
 
 export async function quietCheck() {
+  await migrateSandboxIfNeeded();
   const st = await quietStatus();
   if (!st.cdpPort || !st.chromeAlive) {
     return { ...st, pageCheck: "Chrome not running on CDP port" };
@@ -638,7 +947,7 @@ export async function quietCheck() {
   return {
     ...st,
     page: raf.value ? JSON.parse(raf.value) : raf,
-    chromeIsFrontmost: /Chrome/i.test(st.frontmost || ""),
+    chromeIsFrontmost: /Chrome|msedge|Edge/i.test(st.frontmost || ""),
   };
 }
 
@@ -648,13 +957,13 @@ const TOOLS = [
   {
     name: "quiet_status",
     description:
-      "Inspect the virtual display, diagonal mouse-safety coordinates, silent Chrome status, confined native apps, frontmost app, and Accessibility permission.",
+      "Inspect the isolation area (virtual display or Windows offscreen sandbox), diagonal mouse-safety coordinates, silent Chrome status, confined native apps, frontmost app, and Accessibility permission.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "quiet_start",
     description:
-      "Start or reuse the invisible headful Chrome on the diagonal virtual display (60fps, visibilityState=visible, zero pixels on physical screen, never steals focus).",
+      "Start or reuse the invisible headful Chrome in the isolation area (60fps, visibilityState=visible, zero pixels on physical screen, never steals focus).",
     inputSchema: {
       type: "object",
       properties: {
@@ -667,18 +976,18 @@ const TOOLS = [
   {
     name: "quiet_check",
     description:
-      "End-to-end silent health check: verifies virtual display diagonal mouse-safety, ~60fps rAF rate, visibilityState='visible', and confirms user's frontmost app was not disturbed.",
+      "End-to-end silent health check: verifies isolation-area mouse-safety, ~60fps rAF rate, visibilityState='visible', and confirms user's frontmost app was not disturbed.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "quiet_launch_app",
     description:
-      "Launch ANY macOS GUI app silently in the background (`open -g -j`, never steals focus) and immediately confine all its windows onto the invisible virtual display with a background guard.",
+      "Launch ANY GUI app silently in the background (never steals focus) and immediately confine all its windows to the isolation area with a background guard.",
     inputSchema: {
       type: "object",
       properties: {
-        app: { type: "string", description: "App name or path, e.g. 'Notes', 'Safari', '/Applications/Calculator.app'" },
-        args: { type: "array", items: { type: "string" }, description: "Optional --args passed to the app" },
+        app: { type: "string", description: "App name or path, e.g. 'Notes', 'Safari', '/Applications/Calculator.app' on macOS; 'notepad', 'calc', 'C:\\\\Windows\\\\System32\\\\mspaint.exe' on Windows" },
+        args: { type: "array", items: { type: "string" }, description: "Optional arguments passed to the app" },
       },
       required: ["app"],
     },
@@ -686,7 +995,7 @@ const TOOLS = [
   {
     name: "quiet_confine_app",
     description:
-      "Move an already-running macOS app's windows off the user's physical screen onto the invisible virtual display and start a guard so popups stay hidden while rendering normally.",
+      "Move an already-running app's windows off the user's physical screen into the isolation area and start a guard so popups stay hidden while rendering normally.",
     inputSchema: {
       type: "object",
       properties: {
@@ -698,7 +1007,7 @@ const TOOLS = [
   {
     name: "quiet_release_app",
     description:
-      "Stop confining an app to the virtual display and move its windows back onto the main physical screen (without forcing focus).",
+      "Stop confining an app to the isolation area and move its windows back onto the main physical screen (without forcing focus).",
     inputSchema: {
       type: "object",
       properties: {
@@ -709,7 +1018,7 @@ const TOOLS = [
   },
   {
     name: "quiet_stop",
-    description: "Stop the silent Chrome, stop all virtual-display window guards, and destroy the virtual display.",
+    description: "Stop the silent Chrome, stop all isolation-area window guards, and destroy the virtual display.",
     inputSchema: { type: "object", properties: {} },
   },
 ];
@@ -778,9 +1087,9 @@ if (cliCmd && ["start", "status", "stop", "check", "confine", "release", "launch
           result: {
             protocolVersion: pv,
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "quiet-display", version: "2.0.0" },
+            serverInfo: { name: "quiet-display", version: "2.1.0" },
             instructions:
-              "Manages the diagonal mouse-safe CGVirtualDisplay, invisible headful Chrome, and background confinement for any macOS GUI app.",
+              "Manages the mouse-safe isolation area (macOS CGVirtualDisplay or Windows offscreen sandbox), invisible headful Chrome, and background confinement for any GUI app.",
           },
         });
       } else if (method === "ping") {

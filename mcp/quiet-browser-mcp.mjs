@@ -4,8 +4,8 @@
  * over the Chrome DevTools Protocol.
  *
  * No `npm install`, no downloaded browser bundle, no network. It launches (or
- * reuses) the Chrome already installed at
- *   /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+ * reuses) a locally installed Chrome — `/Applications/Google Chrome.app/...` on
+ * macOS, Chrome or Edge under Program Files / LOCALAPPDATA on Windows.
  *
  * Why not @playwright/mcp or browser-use: this server is tuned for a small,
  * fast, text-only model. It exposes 11 short tools, never uses screenshots or
@@ -19,17 +19,14 @@
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { request as httpRequest } from "node:http";
-import net from "node:net";
-import crypto from "node:crypto";
 import { existsSync, readFileSync, mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveBrowserBinary, terminateProcess, connectWs } from "./platform.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const CHROME =
-  process.env.PI_BROWSER_CHROME ||
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const CHROME = resolveBrowserBinary();
 const PROFILE =
   process.env.PI_BROWSER_PROFILE_DIR || join(homedir(), ".pi", "agent", "chrome-profile");
 const HEADLESS = process.env.PI_BROWSER_HEADLESS !== "0";
@@ -83,261 +80,6 @@ function httpJson(url, timeoutMs = 2000) {
     req.on("error", reject);
     req.end();
   });
-}
-
-/* ------------------------------------------------------- websocket client --- */
-
-/**
- * Prefers the WebSocket built into Node (>=22): it is battle-tested, so the
- * hand-written client below is only a fallback for older runtimes.
- */
-function connectWs(url) {
-  if (typeof globalThis.WebSocket === "function") {
-    let raw;
-    try {
-      raw = new globalThis.WebSocket(url);
-    } catch (e) {
-      log("native WebSocket rejected the url, falling back", e.message);
-      return new MiniWebSocket(url, { timeoutMs: 15000 });
-    }
-    const handlers = { message: [], close: [] };
-    const fire = (ev, arg) => {
-      for (const h of handlers[ev] || []) {
-        try {
-          h(arg);
-        } catch {}
-      }
-    };
-    raw.addEventListener("message", (e) =>
-      fire("message", typeof e.data === "string" ? e.data : String(e.data)),
-    );
-    raw.addEventListener("close", () => fire("close"));
-    return {
-      kind: "native",
-      ready: new Promise((resolve, reject) => {
-        raw.addEventListener("open", () => resolve());
-        raw.addEventListener("error", () => reject(new Error("websocket connection failed")));
-      }),
-      on(ev, fn) {
-        (handlers[ev] || (handlers[ev] = [])).push(fn);
-        return this;
-      },
-      send(t) {
-        try {
-          raw.send(t);
-        } catch {}
-      },
-      close() {
-        try {
-          raw.close();
-        } catch {}
-      },
-    };
-  }
-  return new MiniWebSocket(url, { timeoutMs: 15000 });
-}
-
-class MiniWebSocket {
-  constructor(url, { timeoutMs = 10000 } = {}) {
-    this.url = url;
-    this.buf = Buffer.alloc(0);
-    this.open = false;
-    this.closed = false;
-    this.handlers = { message: [], close: [] };
-
-    const m = /^ws:\/\/([^/:]+)(?::(\d+))?(\/.*)?$/.exec(url);
-    if (!m) throw new Error(`unsupported ws url: ${url}`);
-    this.host = m[1];
-    this.port = Number(m[2] || 80);
-    this.path = m[3] || "/";
-
-    this.ready = new Promise((resolve, reject) => {
-      this._resolveReady = resolve;
-      this._rejectReady = reject;
-    });
-
-    this.sock = net.connect({ host: this.host, port: this.port });
-    this.sock.setNoDelay(true);
-    this.sock.setTimeout(timeoutMs, () => this._fail(new Error("websocket connect timeout")));
-
-    this.key = crypto.randomBytes(16).toString("base64");
-    let handshaken = false;
-
-    this.sock.on("connect", () => {
-      this.sock.setTimeout(0);
-      this.sock.write(
-        `GET ${this.path} HTTP/1.1\r\n` +
-          `Host: ${this.host}:${this.port}\r\n` +
-          `Upgrade: websocket\r\n` +
-          `Connection: Upgrade\r\n` +
-          `Sec-WebSocket-Key: ${this.key}\r\n` +
-          `Sec-WebSocket-Version: 13\r\n\r\n`,
-      );
-    });
-
-    this.sock.on("data", (chunk) => {
-      this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
-
-      if (!handshaken) {
-        const idx = this.buf.indexOf("\r\n\r\n");
-        if (idx < 0) return;
-        const head = this.buf.subarray(0, idx).toString("latin1");
-        this.buf = this.buf.subarray(idx + 4);
-        if (!/^HTTP\/1\.1 101/.test(head)) {
-          return this._fail(new Error(`websocket handshake failed: ${head.split("\r\n")[0]}`));
-        }
-        handshaken = true;
-        this.open = true;
-        this._resolveReady(this);
-      }
-      this._drain();
-    });
-
-    this.sock.on("error", (e) => this._fail(e));
-    this.sock.on("close", () => {
-      if (this.closed) return;
-      this.closed = true;
-      this.open = false;
-      for (const h of this.handlers.close) {
-        try {
-          h();
-        } catch {}
-      }
-    });
-  }
-
-  _fail(err) {
-    if (!this.open) this._rejectReady(err);
-    try {
-      this.sock.destroy();
-    } catch {}
-  }
-
-  on(event, fn) {
-    (this.handlers[event] || (this.handlers[event] = [])).push(fn);
-    return this;
-  }
-
-  _drain() {
-    for (;;) {
-      if (this.buf.length < 2) return;
-      const b0 = this.buf[0];
-      const b1 = this.buf[1];
-      const fin = (b0 & 0x80) !== 0;
-      const opcode = b0 & 0x0f;
-      const masked = (b1 & 0x80) !== 0;
-      let len = b1 & 0x7f;
-      let offset = 2;
-
-      if (len === 126) {
-        if (this.buf.length < offset + 2) return;
-        len = this.buf.readUInt16BE(offset);
-        offset += 2;
-      } else if (len === 127) {
-        if (this.buf.length < offset + 8) return;
-        const big = this.buf.readBigUInt64BE(offset);
-        if (big > BigInt(Number.MAX_SAFE_INTEGER)) return this._fail(new Error("frame too large"));
-        len = Number(big);
-        offset += 8;
-      }
-
-      let maskKey = null;
-      if (masked) {
-        if (this.buf.length < offset + 4) return;
-        maskKey = this.buf.subarray(offset, offset + 4);
-        offset += 4;
-      }
-
-      if (this.buf.length < offset + len) return;
-      let payload = this.buf.subarray(offset, offset + len);
-      this.buf = this.buf.subarray(offset + len);
-
-      if (masked) {
-        const copy = Buffer.allocUnsafe(len);
-        for (let i = 0; i < len; i++) copy[i] = payload[i] ^ maskKey[i & 3];
-        payload = copy;
-      }
-
-      if (opcode === 0x8) {
-        this.close();
-        return;
-      }
-      if (opcode === 0x9) {
-        this._frame(0xa, payload);
-        continue;
-      }
-      if (opcode === 0xa) continue;
-
-      // text/binary/continuation — CDP always sends a single final text frame,
-      // but accumulate fragments defensively.
-      if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
-        this._frag = this._frag ? Buffer.concat([this._frag, payload]) : payload;
-        if (fin) {
-          const data = this._frag.toString("utf8");
-          this._frag = null;
-          for (const h of this.handlers.message) {
-            try {
-              h(data);
-            } catch {}
-          }
-        }
-        continue;
-      }
-    }
-  }
-
-  _frame(opcode, payload) {
-    if (!this.open || this.closed) return;
-    const len = payload.length;
-    let header;
-    let off;
-    if (len < 126) {
-      header = Buffer.allocUnsafe(6);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | len;
-      off = 2;
-    } else if (len < 65536) {
-      header = Buffer.allocUnsafe(8);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | 126;
-      header.writeUInt16BE(len, 2);
-      off = 4;
-    } else {
-      header = Buffer.allocUnsafe(14);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | 127;
-      header.writeBigUInt64BE(BigInt(len), 2);
-      off = 10;
-    }
-    const mask = crypto.randomBytes(4);
-    mask.copy(header, off);
-    const body = Buffer.allocUnsafe(len);
-    for (let i = 0; i < len; i++) body[i] = payload[i] ^ mask[i & 3];
-    try {
-      this.sock.write(Buffer.concat([header, body]));
-    } catch (e) {
-      this._fail(e);
-    }
-  }
-
-  send(text) {
-    this._frame(0x1, Buffer.from(text, "utf8"));
-  }
-
-  close() {
-    if (this.closed) return;
-    try {
-      this._frame(0x8, Buffer.alloc(0));
-    } catch {}
-    this.closed = true;
-    this.open = false;
-    try {
-      this.sock.end();
-    } catch {}
-    try {
-      this.sock.destroy();
-    } catch {}
-  }
 }
 
 /* ------------------------------------------------------------------ CDP ---- */
@@ -518,9 +260,22 @@ async function ensureBrowser() {
         await new Promise((resolve) => {
           const ch = spawn(process.execPath, [join(HOME_MCP, "quiet-display-mcp.mjs"), "start"], {
             stdio: "ignore",
+            windowsHide: true,
           });
-          ch.on("exit", resolve);
-          ch.on("error", resolve);
+          let settled = false;
+          let timer = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolve();
+          };
+          // 静默启动最多等 25 秒，超时就终止子进程并继续走降级路径，避免整个会话挂死。
+          timer = setTimeout(() => {
+            terminateProcess(ch.pid, 0).finally(finish);
+          }, 25000);
+          ch.on("exit", finish);
+          ch.on("error", finish);
         });
         qp = quietChromePort();
       }
@@ -581,7 +336,7 @@ async function ensureBrowser() {
           "about:blank",
         ];
 
-        state.proc = spawn(CHROME, args, { stdio: "ignore" });
+        state.proc = spawn(CHROME, args, { stdio: "ignore", windowsHide: true });
         state.proc.on("error", (e) => log("chrome spawn error", e.message));
         state.proc.on("exit", (code) => {
           log("chrome exited", code);
@@ -599,9 +354,7 @@ async function ensureBrowser() {
 
         log("launch mode failed:", mode.join(" ") || "(headful)");
         if (state.proc) {
-          try {
-            state.proc.kill("SIGKILL");
-          } catch {}
+          await terminateProcess(state.proc.pid, 0);
           state.proc = null;
         }
       }
@@ -1415,9 +1168,7 @@ async function shutdown() {
   try {
     state.cdp && state.cdp.ws.close();
   } catch {}
-  try {
-    state.proc && state.proc.kill("SIGTERM");
-  } catch {}
+  if (state.proc) await terminateProcess(state.proc.pid);
   process.exit(0);
 }
 
