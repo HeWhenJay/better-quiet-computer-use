@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "[quiet-computer-use] ERROR: This project uses macOS-native frameworks (AXUIElement, CGVirtualDisplay, Vision) and only supports macOS." >&2
+  echo "[quiet-computer-use] ERROR: scripts/build.sh is only for macOS. On Windows, run: powershell -ExecutionPolicy Bypass -File .\\scripts\\build.ps1" >&2
   exit 1
 fi
 

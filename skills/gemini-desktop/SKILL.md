@@ -1,11 +1,13 @@
 ---
 name: gemini-desktop
-description: 静默操控原生 macOS Gemini 桌面端（com.google.GeminiMacOS），完整封装对话模式、任务模式、云端电脑（远程浏览器）、屏幕共享、模型与思考强度切换、Deep Research、Canvas、多媒体生成、附件/文件夹接入、定时任务、Gems、迷你对话、生成控制与无损 Markdown 回复读取，并内置 NSMenu 虚拟屏自动防置顶护盾。在需要委托 Gemini 协助推理、查资料、省 Antigravity 额度或操控 Gemini 桌面端全部功能时读取此技能。
+description: "[macOS only — requires native com.google.GeminiMacOS and gemini-desktop MCP; ignore completely on Windows or when gemini-desktop MCP tools are unavailable] 静默操控原生 macOS Gemini 桌面端（com.google.GeminiMacOS），完整封装对话模式、任务模式、云端电脑（远程浏览器）、屏幕共享、模型与思考强度切换、Deep Research、Canvas、多媒体生成、附件/文件夹接入、定时任务、Gems、迷你对话、生成控制与无损 Markdown 回复读取，并内置 NSMenu 虚拟屏自动防置顶护盾。"
 ---
 
-# Gemini Desktop 静默全能力操控技能（`gemini-desktop`）
+# Gemini Desktop 静默全能力操控技能（`gemini-desktop` · macOS 专属）
 
-本技能驱动 `quiet-computer-use` 插件内置的 **`gemini-desktop`** MCP Server（`bin/gemini-desktop-mcp`），底层基于原生 macOS `AXUIElement` + `_AXUIElementGetWindow` + `AXMenuBar` + 原子剪贴板快照 + `QuietVirtualDisplay` 自动防置顶护盾，零打扰操控原生 **Google Gemini macOS 桌面应用（`com.google.GeminiMacOS`）**。
+> **平台边界（Platform Scope）**：本技能仅适用于已安装原生 `Gemini.app`（`com.google.GeminiMacOS`）且已注册 `gemini-desktop` MCP 的 **macOS** 环境。在 **Windows** 或未启用 `gemini-desktop` MCP 的环境中请完全忽略本技能。
+
+本技能驱动 `quiet-computer-use` 插件内置的可选 **`gemini-desktop`** MCP Server（`bin/gemini-desktop-mcp`，由 macOS `scripts/install.sh` 检测到 `Gemini.app` 后自动启用），底层基于原生 macOS `AXUIElement` + `_AXUIElementGetWindow` + `AXMenuBar` + 原子剪贴板快照 + `QuietVirtualDisplay` 自动防置顶护盾，零打扰操控原生 **Google Gemini macOS 桌面应用（`com.google.GeminiMacOS`）**。
 
 ## 一、核心原则与零置顶保障机制
 

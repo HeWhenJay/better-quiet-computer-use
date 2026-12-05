@@ -860,10 +860,37 @@ func doSetModelAndThinking(_ ctx: GeminiContext, modelRaw: String, thinkingRaw: 
         return (true, ["ok": true, "model": curParsed.model, "thinking": curParsed.thinking, "changed": false, "label": pickerBtn0.label])
     }
 
+    func cycleViaMenuFallback() -> (ok: Bool, details: [String: Any])? {
+        let wantModel = targetModel?.canonical ?? curParsed.model
+        let wantThink = targetThink?.canonical
+        for step in 1...14 {
+            let mRes = invokeGeminiMenu(ctx, candidatePaths: [["编辑", "下一个模型"], ["Edit", "Next Model"]])
+            if !mRes.ok { return nil }
+            usleep(140_000)
+            guard let pNow = findPicker() else { continue }
+            let nowMode = detectModeNow()
+            let nowParsed = parseModelLabel(pNow.label, mode: nowMode)
+            let modelOk = nowParsed.model == wantModel
+            let thinkOk = (wantThink == nil) || (wantModel == "auto") || (nowMode == "task") || (nowParsed.thinking == wantThink)
+            if modelOk && thinkOk {
+                return (true, [
+                    "ok": true,
+                    "model": nowParsed.model,
+                    "thinking": nowParsed.thinking,
+                    "changed": true,
+                    "label": pNow.label,
+                    "notes": ["menu_cycle_fallback(\(step))"],
+                ])
+            }
+        }
+        return nil
+    }
+
     // 1. Select Model if requested
     if let tm = targetModel, needModelChange {
         guard let opened = openPickerPopover(label: "打开模型选择") else {
-            return (false, ["error": "failed to open model picker popover"])
+            if let cycled = cycleViaMenuFallback() { return cycled }
+            return (false, ["error": "failed to open model picker popover (and menu-cycle fallback did not match target)"])
         }
         if let mBtn = findNode(opened.items, roles: ["AXButton"], queries: tm.queries, winFrame: nil, visibleOnly: false) {
             _ = silentPress(mBtn.el, ctx: ctx, label: "选择模型 · \(tm.canonical)")
@@ -913,6 +940,10 @@ func doSetModelAndThinking(_ ctx: GeminiContext, modelRaw: String, thinkingRaw: 
                     }
                     notes.append("thinking_level_not_available_in_current_mode_or_model")
                 }
+            } else if let cycled = cycleViaMenuFallback() {
+                return cycled
+            } else {
+                return (false, ["error": "failed to open model picker popover for thinking level '\(tt.canonical)'"])
             }
         }
     }
@@ -1510,12 +1541,26 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         var curCtx = ctx
         if flag("new_chat", false) {
             let temp = flag("temporary", false)
-            _ = invokeGeminiMenu(curCtx, candidatePaths: temp ? [["文件", "发起新的临时对话"]] : [["文件", "发起新对话"]])
-            usleep(350_000)
+            let menuPaths = temp
+                ? [["文件", "发起新的临时对话"], ["File", "New Temporary Chat"]]
+                : [["文件", "发起新对话"], ["File", "New Chat"]]
+            let ncRes = invokeGeminiMenu(curCtx, candidatePaths: menuPaths)
+            if !ncRes.ok {
+                return jsonResult(["ok": false, "error": "new_chat failed (refusing to send into existing chat): \(ncRes.error ?? "unknown")"], isError: true)
+            }
+            usleep(450_000)
         }
-        if !str("mode").isEmpty { _ = doSetMode(curCtx, mode: str("mode")) }
+        if !str("mode").isEmpty {
+            let modeRes = doSetMode(curCtx, mode: str("mode"))
+            if !modeRes.ok {
+                return jsonResult(["ok": false, "error": "set_mode failed: \(modeRes.message)"], isError: true)
+            }
+        }
         if !str("model").isEmpty || !str("thinking").isEmpty {
-            _ = doSetModelAndThinking(curCtx, modelRaw: str("model"), thinkingRaw: str("thinking"))
+            let mtRes = doSetModelAndThinking(curCtx, modelRaw: str("model"), thinkingRaw: str("thinking"))
+            if !mtRes.ok {
+                return jsonResult(["ok": false, "error": "set_model failed (refusing to send with wrong model): \(mtRes.details["error"] ?? "unknown")"], isError: true)
+            }
         }
         if !str("tool").isEmpty {
             let tRes = doSetTool(curCtx, toolRaw: str("tool"), allowMainPopup: flag("allow_main_screen_popup", false))

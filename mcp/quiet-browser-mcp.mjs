@@ -4,13 +4,12 @@
  * over the Chrome DevTools Protocol.
  *
  * No `npm install`, no downloaded browser bundle, no network. It launches (or
- * reuses) the Chrome already installed at
- *   /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+ * reuses) a locally installed Chrome — `/Applications/Google Chrome.app/...` on
+ * macOS, Chrome or Edge under Program Files / LOCALAPPDATA on Windows.
  *
- * Why not @playwright/mcp or browser-use: this server is tuned for a small,
- * fast, text-only model. It exposes 11 short tools, never uses screenshots or
- * pixel coordinates, and returns compact text snapshots with stable @refs, so
- * the model spends tokens on content instead of markup.
+ * Why not @playwright/mcp or browser-use: this server returns compact text
+ * snapshots with stable @refs by default, plus trusted CDP mouse/wheel/drag,
+ * batch execution, and optional direct CDP `screenshot` capture.
  *
  * Transport is a hand-written RFC 6455 WebSocket client over node:net, so it
  * runs on any Node >= 18 regardless of whether the global WebSocket exists.
@@ -19,96 +18,84 @@
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { request as httpRequest } from "node:http";
-import net from "node:net";
-import crypto from "node:crypto";
-import { existsSync, readFileSync, mkdirSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  IS_WIN,
+  PLUGIN_ROOT,
+  resolveBrowserInfo,
+  terminateProcess,
+  connectWs,
+  readAbortSentinel,
+  sendCursorIpc,
+  isInternalModalDialogUrl,
+  dismissBuiltinBrowserDialogs as dismissPortDialogs,
+} from "./platform.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const CHROME =
-  process.env.PI_BROWSER_CHROME ||
-  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const PROFILE =
   process.env.PI_BROWSER_PROFILE_DIR || join(homedir(), ".pi", "agent", "chrome-profile");
 const HEADLESS = process.env.PI_BROWSER_HEADLESS !== "0";
 // quietchrome: 让"非无头"也不打扰用户。设 PI_BROWSER_QUIET=1 时，
-// 启动流程改为向本插件的 quiet-display-mcp 要一个对角安全虚拟屏上的 Chrome，并把它的 CDP 端口拿来用。
+// 启动流程改为向本插件的 quiet-display-mcp 要一个对角安全虚拟屏上的 Chrome/Edge，并把它的 CDP 端口拿来用。
 const QUIET = process.env.PI_BROWSER_QUIET === "1";
 const QUIET_STATE = join(homedir(), ".pi", "agent", "quietchrome", "state.json");
+const QUIET_DISPLAY_STATE = join(homedir(), ".pi", "agent", "quiet-display.json");
 const HOME_MCP = __dirname;
 const VIEWPORT = { width: 1440, height: 900 };
 const PROXY = process.env.PI_BROWSER_PROXY || "";
 const TOOL_TIMEOUT_MS = Number(process.env.PI_BROWSER_TIMEOUT_MS || 60000);
 const CURSOR_ENABLED = !["0", "false", "off", "no"].includes(
-  String(process.env.PI_BROWSER_CURSOR || "1").trim().toLowerCase(),
+  String(process.env.PI_BROWSER_CURSOR || "1").trim().toLowerCase()
 );
 const CURSOR_COLOR = process.env.PI_BROWSER_CURSOR_COLOR || "#339CFF";
-const ABORT_FILE =
-  process.env.QUIET_ABORT_FILE || `/tmp/quiet-computer-use-abort-${typeof process.getuid === "function" ? process.getuid() : 0}`;
-const CURSOR_SOCKET =
-  process.env.QUIET_CURSOR_SOCKET || `/tmp/quiet-cursor-${typeof process.getuid === "function" ? process.getuid() : 0}.sock`;
-const CURSOR_BIN = join(dirname(__dirname), "bin", "quiet-cursor");
 const PIP_ENABLED = !["0", "false", "off", "no"].includes(
-  String(process.env.QUIET_PIP || "auto").trim().toLowerCase(),
+  String(process.env.QUIET_PIP || "auto").trim().toLowerCase()
 );
-let lastCursorSpawnAt = 0;
 
-function getBrowserPid() {
-  if (state.proc && state.proc.pid) return state.proc.pid;
-  try {
-    if (existsSync(QUIET_STATE)) {
-      const s = JSON.parse(readFileSync(QUIET_STATE, "utf8"));
-      if (s && Number(s.chromePid) > 0) return Number(s.chromePid);
-    }
-  } catch {}
-  return 0;
+const log = (...a) => console.error("[pi-browser]", ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function readQuietState() {
+  for (const statePath of [QUIET_STATE, QUIET_DISPLAY_STATE]) {
+    try {
+      if (existsSync(statePath)) {
+        return JSON.parse(readFileSync(statePath, "utf8"));
+      }
+    } catch {}
+  }
+  return null;
 }
 
-function sendCursorSocket(payloadObj, timeoutMs = 120) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok) => {
-      if (!settled) {
-        settled = true;
-        resolve(ok);
-      }
-    };
-    try {
-      const sock = net.createConnection(CURSOR_SOCKET);
-      sock.setTimeout(timeoutMs);
-      sock.on("connect", () => {
-        try {
-          sock.end(JSON.stringify(payloadObj) + "\n");
-        } catch {}
-      });
-      sock.on("data", () => finish(true));
-      sock.on("end", () => finish(true));
-      sock.on("timeout", () => {
-        sock.destroy();
-        finish(false);
-      });
-      sock.on("error", () => {
-        sock.destroy();
-        finish(false);
-      });
-    } catch {
-      finish(false);
-    }
-  });
+function getBrowserMeta() {
+  const st = readQuietState();
+  const pid = state.proc?.pid || (st && Number(st.chromePid) > 0 ? Number(st.chromePid) : 0);
+  const kind =
+    st?.browserKind ||
+    (st?.profile && /edge-profile/i.test(String(st.profile)) ? "edge" : resolveBrowserInfo().kind);
+  const app =
+    kind === "edge"
+      ? QUIET
+        ? "Microsoft Edge"
+        : "Edge"
+      : QUIET
+        ? "Google Chrome"
+        : "Chrome";
+  return { pid, kind, app, state: st };
 }
 
 async function emitPiPBrowserEvent(kind, label, opts = {}) {
   if (!PIP_ENABLED && !CURSOR_ENABLED) return;
-  const pid = getBrowserPid();
-  if (!pid) return;
+  const meta = getBrowserMeta();
+  if (!meta.pid) return;
   const isPassive = kind === "inspect" || kind === "status";
   const payload = {
     cmd: "event",
     kind: kind || "click",
-    pid,
-    app: QUIET ? "Google Chrome" : "Chrome",
+    pid: meta.pid,
+    app: meta.app,
     title: String(opts.title || "").slice(0, 60),
     label: String(label || "").slice(0, 42),
     virtualDisplay: Boolean(QUIET),
@@ -131,40 +118,16 @@ async function emitPiPBrowserEvent(kind, label, opts = {}) {
   if (Number(opts.duration) > 0) {
     payload.duration = Number(opts.duration);
   }
-  const sent = await sendCursorSocket(payload, 90);
-  if (sent) return;
-  // Auto-launch quiet-cursor once if not running yet (non-blocking best-effort)
-  const now = Date.now();
-  if (now - lastCursorSpawnAt < 5000 || !existsSync(CURSOR_BIN)) return;
-  lastCursorSpawnAt = now;
-  try {
-    const child = spawn(
-      CURSOR_BIN,
-      ["--socket", CURSOR_SOCKET, "--abort-file", ABORT_FILE, "--idle-exit", "600"],
-      { detached: true, stdio: "ignore" },
-    );
-    child.unref();
-    for (let i = 0; i < 12; i++) {
-      await sleep(60);
-      if (await sendCursorSocket(payload, 90)) return;
-    }
-  } catch {}
+  await sendCursorIpc(payload, { timeoutMs: 120, autoLaunch: true, rootDir: PLUGIN_ROOT });
 }
 
 function checkEmergencyStop(toolName) {
-  if (!existsSync(ABORT_FILE)) return;
-  let reason = "emergency stop sentinel active";
-  try {
-    const parsed = JSON.parse(readFileSync(ABORT_FILE, "utf8"));
-    if (parsed && parsed.reason) reason = String(parsed.reason);
-  } catch {}
+  const status = readAbortSentinel();
+  if (!status.active) return;
   throw new Error(
-    `EMERGENCY_STOP active (${reason}) while running '${toolName}'. Clear via quiet-mac control(action:'resume') or quiet-cursor --resume.`,
+    `EMERGENCY_STOP active (${status.reason || "emergency stop sentinel active"}) while running '${toolName}'. Clear via control(action:'resume') or status capsule.`
   );
 }
-
-const log = (...a) => console.error("[pi-browser]", ...a);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Key specs for `press`. `text` is what makes the event behave like a real
 // keypress (\r is what actually submits a form on Enter).
@@ -204,261 +167,6 @@ function httpJson(url, timeoutMs = 2000) {
     req.on("error", reject);
     req.end();
   });
-}
-
-/* ------------------------------------------------------- websocket client --- */
-
-/**
- * Prefers the WebSocket built into Node (>=22): it is battle-tested, so the
- * hand-written client below is only a fallback for older runtimes.
- */
-function connectWs(url) {
-  if (typeof globalThis.WebSocket === "function") {
-    let raw;
-    try {
-      raw = new globalThis.WebSocket(url);
-    } catch (e) {
-      log("native WebSocket rejected the url, falling back", e.message);
-      return new MiniWebSocket(url, { timeoutMs: 15000 });
-    }
-    const handlers = { message: [], close: [] };
-    const fire = (ev, arg) => {
-      for (const h of handlers[ev] || []) {
-        try {
-          h(arg);
-        } catch {}
-      }
-    };
-    raw.addEventListener("message", (e) =>
-      fire("message", typeof e.data === "string" ? e.data : String(e.data)),
-    );
-    raw.addEventListener("close", () => fire("close"));
-    return {
-      kind: "native",
-      ready: new Promise((resolve, reject) => {
-        raw.addEventListener("open", () => resolve());
-        raw.addEventListener("error", () => reject(new Error("websocket connection failed")));
-      }),
-      on(ev, fn) {
-        (handlers[ev] || (handlers[ev] = [])).push(fn);
-        return this;
-      },
-      send(t) {
-        try {
-          raw.send(t);
-        } catch {}
-      },
-      close() {
-        try {
-          raw.close();
-        } catch {}
-      },
-    };
-  }
-  return new MiniWebSocket(url, { timeoutMs: 15000 });
-}
-
-class MiniWebSocket {
-  constructor(url, { timeoutMs = 10000 } = {}) {
-    this.url = url;
-    this.buf = Buffer.alloc(0);
-    this.open = false;
-    this.closed = false;
-    this.handlers = { message: [], close: [] };
-
-    const m = /^ws:\/\/([^/:]+)(?::(\d+))?(\/.*)?$/.exec(url);
-    if (!m) throw new Error(`unsupported ws url: ${url}`);
-    this.host = m[1];
-    this.port = Number(m[2] || 80);
-    this.path = m[3] || "/";
-
-    this.ready = new Promise((resolve, reject) => {
-      this._resolveReady = resolve;
-      this._rejectReady = reject;
-    });
-
-    this.sock = net.connect({ host: this.host, port: this.port });
-    this.sock.setNoDelay(true);
-    this.sock.setTimeout(timeoutMs, () => this._fail(new Error("websocket connect timeout")));
-
-    this.key = crypto.randomBytes(16).toString("base64");
-    let handshaken = false;
-
-    this.sock.on("connect", () => {
-      this.sock.setTimeout(0);
-      this.sock.write(
-        `GET ${this.path} HTTP/1.1\r\n` +
-          `Host: ${this.host}:${this.port}\r\n` +
-          `Upgrade: websocket\r\n` +
-          `Connection: Upgrade\r\n` +
-          `Sec-WebSocket-Key: ${this.key}\r\n` +
-          `Sec-WebSocket-Version: 13\r\n\r\n`,
-      );
-    });
-
-    this.sock.on("data", (chunk) => {
-      this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
-
-      if (!handshaken) {
-        const idx = this.buf.indexOf("\r\n\r\n");
-        if (idx < 0) return;
-        const head = this.buf.subarray(0, idx).toString("latin1");
-        this.buf = this.buf.subarray(idx + 4);
-        if (!/^HTTP\/1\.1 101/.test(head)) {
-          return this._fail(new Error(`websocket handshake failed: ${head.split("\r\n")[0]}`));
-        }
-        handshaken = true;
-        this.open = true;
-        this._resolveReady(this);
-      }
-      this._drain();
-    });
-
-    this.sock.on("error", (e) => this._fail(e));
-    this.sock.on("close", () => {
-      if (this.closed) return;
-      this.closed = true;
-      this.open = false;
-      for (const h of this.handlers.close) {
-        try {
-          h();
-        } catch {}
-      }
-    });
-  }
-
-  _fail(err) {
-    if (!this.open) this._rejectReady(err);
-    try {
-      this.sock.destroy();
-    } catch {}
-  }
-
-  on(event, fn) {
-    (this.handlers[event] || (this.handlers[event] = [])).push(fn);
-    return this;
-  }
-
-  _drain() {
-    for (;;) {
-      if (this.buf.length < 2) return;
-      const b0 = this.buf[0];
-      const b1 = this.buf[1];
-      const fin = (b0 & 0x80) !== 0;
-      const opcode = b0 & 0x0f;
-      const masked = (b1 & 0x80) !== 0;
-      let len = b1 & 0x7f;
-      let offset = 2;
-
-      if (len === 126) {
-        if (this.buf.length < offset + 2) return;
-        len = this.buf.readUInt16BE(offset);
-        offset += 2;
-      } else if (len === 127) {
-        if (this.buf.length < offset + 8) return;
-        const big = this.buf.readBigUInt64BE(offset);
-        if (big > BigInt(Number.MAX_SAFE_INTEGER)) return this._fail(new Error("frame too large"));
-        len = Number(big);
-        offset += 8;
-      }
-
-      let maskKey = null;
-      if (masked) {
-        if (this.buf.length < offset + 4) return;
-        maskKey = this.buf.subarray(offset, offset + 4);
-        offset += 4;
-      }
-
-      if (this.buf.length < offset + len) return;
-      let payload = this.buf.subarray(offset, offset + len);
-      this.buf = this.buf.subarray(offset + len);
-
-      if (masked) {
-        const copy = Buffer.allocUnsafe(len);
-        for (let i = 0; i < len; i++) copy[i] = payload[i] ^ maskKey[i & 3];
-        payload = copy;
-      }
-
-      if (opcode === 0x8) {
-        this.close();
-        return;
-      }
-      if (opcode === 0x9) {
-        this._frame(0xa, payload);
-        continue;
-      }
-      if (opcode === 0xa) continue;
-
-      // text/binary/continuation — CDP always sends a single final text frame,
-      // but accumulate fragments defensively.
-      if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
-        this._frag = this._frag ? Buffer.concat([this._frag, payload]) : payload;
-        if (fin) {
-          const data = this._frag.toString("utf8");
-          this._frag = null;
-          for (const h of this.handlers.message) {
-            try {
-              h(data);
-            } catch {}
-          }
-        }
-        continue;
-      }
-    }
-  }
-
-  _frame(opcode, payload) {
-    if (!this.open || this.closed) return;
-    const len = payload.length;
-    let header;
-    let off;
-    if (len < 126) {
-      header = Buffer.allocUnsafe(6);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | len;
-      off = 2;
-    } else if (len < 65536) {
-      header = Buffer.allocUnsafe(8);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | 126;
-      header.writeUInt16BE(len, 2);
-      off = 4;
-    } else {
-      header = Buffer.allocUnsafe(14);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | 127;
-      header.writeBigUInt64BE(BigInt(len), 2);
-      off = 10;
-    }
-    const mask = crypto.randomBytes(4);
-    mask.copy(header, off);
-    const body = Buffer.allocUnsafe(len);
-    for (let i = 0; i < len; i++) body[i] = payload[i] ^ mask[i & 3];
-    try {
-      this.sock.write(Buffer.concat([header, body]));
-    } catch (e) {
-      this._fail(e);
-    }
-  }
-
-  send(text) {
-    this._frame(0x1, Buffer.from(text, "utf8"));
-  }
-
-  close() {
-    if (this.closed) return;
-    try {
-      this._frame(0x8, Buffer.alloc(0));
-    } catch {}
-    this.closed = true;
-    this.open = false;
-    try {
-      this.sock.end();
-    } catch {}
-    try {
-      this.sock.destroy();
-    } catch {}
-  }
 }
 
 /* ------------------------------------------------------------------ CDP ---- */
@@ -534,6 +242,7 @@ class CDP {
 const state = {
   proc: null,
   cdp: null,
+  port: null,
   starting: null,
   active: null,
   sessions: new Map(),
@@ -558,14 +267,36 @@ async function portAlive(port) {
   }
 }
 
-/** 读 quietchrome 的 state，拿到它那块虚拟屏上的 Chrome 的 CDP 端口。 */
+/** 读 quiet-display 的 state，拿到当前活动浏览器（Chrome 或 Edge）的 CDP 端口。 */
 function quietChromePort() {
-  try {
-    const st = JSON.parse(readFileSync(QUIET_STATE, "utf8"));
-    return st && st.port ? Number(st.port) : null;
-  } catch {
-    return null;
+  const st = readQuietState();
+  if (!st) return null;
+  if (st.port && Number(st.port) > 0) return Number(st.port);
+  if (st.profile) {
+    try {
+      const portFile = join(String(st.profile), "DevToolsActivePort");
+      if (existsSync(portFile)) {
+        const first = (readFileSync(portFile, "utf8").split("\n")[0] || "").trim();
+        const parsed = Number(first);
+        if (Number.isInteger(parsed) && parsed > 0) return parsed;
+      }
+    } catch {}
   }
+  return null;
+}
+
+function isUsablePageTarget(t) {
+  return Boolean(
+    t &&
+      t.type === "page" &&
+      !String(t.url).startsWith("devtools://") &&
+      !isInternalModalDialogUrl(t.url)
+  );
+}
+
+async function dismissBuiltinBrowserDialogs(port = state.port || (QUIET ? quietChromePort() : null)) {
+  if (!port) return;
+  await dismissPortDialogs(port);
 }
 
 /** 公共收尾：接好事件、发现 target。静默模式与普通模式都走这里。 */
@@ -578,13 +309,20 @@ async function finishAttach(ws) {
     cdp.on(async (msg) => {
       if (msg.method === "__closed") {
         state.cdp = null;
+        state.port = null;
         state.sessions.clear();
         state.active = null;
         return;
       }
       if (msg.method === "Target.targetCreated" || msg.method === "Target.targetInfoChanged") {
         const t = msg.params && msg.params.targetInfo;
-        if (t && t.type === "page" && !String(t.url).startsWith("devtools://")) {
+        if (t && isInternalModalDialogUrl(t.url)) {
+          state.sessions.delete(t.targetId);
+          if (state.active === t.targetId) state.active = null;
+          dismissBuiltinBrowserDialogs().catch(() => {});
+          return;
+        }
+        if (isUsablePageTarget(t)) {
           await attach(t.targetId, msg.method === "Target.targetCreated");
         }
         return;
@@ -607,9 +345,8 @@ async function finishAttach(ws) {
     await cdp.send("Target.setDiscoverTargets", { discover: true });
 
     const { targetInfos } = await cdp.send("Target.getTargets");
-    const pages = (targetInfos || []).filter(
-      (t) => t.type === "page" && !String(t.url).startsWith("devtools://"),
-    );
+    dismissBuiltinBrowserDialogs().catch(() => {});
+    const pages = (targetInfos || []).filter(isUsablePageTarget);
     for (const t of pages) await attach(t.targetId, false);
     if (pages[0]) state.active = pages[0].targetId;
 
@@ -639,9 +376,22 @@ async function ensureBrowser() {
         await new Promise((resolve) => {
           const ch = spawn(process.execPath, [join(HOME_MCP, "quiet-display-mcp.mjs"), "start"], {
             stdio: "ignore",
+            windowsHide: true,
           });
-          ch.on("exit", resolve);
-          ch.on("error", resolve);
+          let settled = false;
+          let timer = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolve();
+          };
+          // 静默启动最多等 25 秒，超时就终止子进程并继续走降级路径，避免整个会话挂死。
+          timer = setTimeout(() => {
+            terminateProcess(ch.pid, 0).finally(finish);
+          }, 25000);
+          ch.on("exit", finish);
+          ch.on("error", finish);
         });
         qp = quietChromePort();
       }
@@ -674,7 +424,8 @@ async function ensureBrowser() {
     }
 
     if (!port) {
-      if (!existsSync(CHROME)) throw new Error(`Chrome not found at ${CHROME}`);
+      const browserBin = resolveBrowserInfo().bin;
+      if (!existsSync(browserBin)) throw new Error(`Browser not found at ${browserBin}`);
 
       // Headless flag naming changed across Chrome versions; try the modern
       // forms first and fall back. The last attempt is headful, which always
@@ -695,14 +446,16 @@ async function ensureBrowser() {
           "--disable-background-timer-throttling",
           "--disable-backgrounding-occluded-windows",
           "--disable-renderer-backgrounding",
-          "--disable-features=Translate,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion",
+          "--disable-features=Translate,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion,msImplicitSignIn,msEdgeSync,msFre,EdgeFre,SyncPromoAfterSigninIntercept",
+          "--disable-sync",
+          "--no-service-autorun",
           "--disable-blink-features=AutomationControlled",
           `--window-size=${VIEWPORT.width},${VIEWPORT.height}`,
           ...(PROXY ? [`--proxy-server=${PROXY}`] : []),
           "about:blank",
         ];
 
-        state.proc = spawn(CHROME, args, { stdio: "ignore" });
+        state.proc = spawn(browserBin, args, { stdio: "ignore", windowsHide: true });
         state.proc.on("error", (e) => log("chrome spawn error", e.message));
         state.proc.on("exit", (code) => {
           log("chrome exited", code);
@@ -720,9 +473,7 @@ async function ensureBrowser() {
 
         log("launch mode failed:", mode.join(" ") || "(headful)");
         if (state.proc) {
-          try {
-            state.proc.kill("SIGKILL");
-          } catch {}
+          await terminateProcess(state.proc.pid, 0);
           state.proc = null;
         }
       }
@@ -739,60 +490,10 @@ async function ensureBrowser() {
     }
     if (!wsUrl) throw new Error("Could not reach the Chrome DevTools endpoint");
 
+    state.port = port;
     const ws = connectWs(wsUrl);
     await ws.ready;
-
-    const cdp = new CDP(ws);
-    state.cdp = cdp;
-    state.sessions.clear();
-    state.active = null;
-
-    cdp.on(async (msg) => {
-      if (msg.method === "__closed") {
-        state.cdp = null;
-        state.sessions.clear();
-        state.active = null;
-        return;
-      }
-      if (msg.method === "Target.targetCreated" || msg.method === "Target.targetInfoChanged") {
-        const t = msg.params && msg.params.targetInfo;
-        if (t && t.type === "page" && !String(t.url).startsWith("devtools://")) {
-          await attach(t.targetId, msg.method === "Target.targetCreated");
-        }
-        return;
-      }
-      if (msg.method === "Target.targetDestroyed") {
-        const id = msg.params && msg.params.targetId;
-        if (id) {
-          state.sessions.delete(id);
-          if (state.active === id) state.active = null;
-        }
-        return;
-      }
-      if (msg.method === "Page.javascriptDialogOpening" && msg.sessionId) {
-        try {
-          await cdp.send("Page.handleJavaScriptDialog", { accept: true }, msg.sessionId);
-        } catch {}
-      }
-    });
-
-    await cdp.send("Target.setDiscoverTargets", { discover: true });
-
-    const { targetInfos } = await cdp.send("Target.getTargets");
-    const pages = (targetInfos || []).filter(
-      (t) => t.type === "page" && !String(t.url).startsWith("devtools://"),
-    );
-    for (const t of pages) await attach(t.targetId, false);
-    if (pages[0]) state.active = pages[0].targetId;
-
-    if (!state.active) {
-      const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
-      await attach(targetId, false);
-      state.active = targetId;
-    }
-
-    log("attached");
-    return cdp;
+    return finishAttach(ws);
   })();
 
   try {
@@ -849,9 +550,10 @@ async function activeSession() {
   // looking at is never silently swapped for about:blank.
   try {
     const { targetInfos } = await cdp.send("Target.getTargets");
-    const live = (targetInfos || []).filter(
-      (t) => t.type === "page" && !String(t.url).startsWith("devtools://"),
-    );
+    if ((targetInfos || []).some((t) => isInternalModalDialogUrl(t?.url))) {
+      dismissBuiltinBrowserDialogs().catch(() => {});
+    }
+    const live = (targetInfos || []).filter(isUsablePageTarget);
     const liveIds = new Set(live.map((t) => t.targetId));
     for (const [targetId] of state.sessions) {
       if (!liveIds.has(targetId)) state.sessions.delete(targetId);
@@ -1549,7 +1251,7 @@ function pageCursorFx(ref, kind, label, accentColor) {
     const leftOff = Math.max(0, Math.round((outerW - vw) / 2));
     const topOff = Math.max(0, Math.round(outerH - vh - leftOff));
 
-    // Hide in-page Shadow-DOM cursor when Chrome is on a physical screen (native QuietCursor renders cleanly without double-cursor ghosting!)
+    // Hide in-page Shadow-DOM cursor when browser is on a physical screen
     const onVirtual = (window.screenX >= (window.screen.availWidth - 40)) || (window.screenY >= (window.screen.availHeight - 40));
     if (!onVirtual) {
       layer.style.opacity = "0";
@@ -1617,14 +1319,14 @@ const TOOLS = [
   {
     name: "click",
     description:
-      "Silently click an element (@ref or CSS selector) or viewport coordinates (x, y) using real trusted CDP mouse events (`mouseMoved` -> `mousePressed` -> `mouseReleased`) with 5-point occlusion avoidance and JS fallback. Supports double-click (`click_count: 2`) and right-click (`button: 'right'`).",
+      "Silently click an element (@ref or CSS selector) or viewport coordinates (x, y) using real trusted CDP mouse events (`mouseMoved` -> `mousePressed` -> `mouseReleased`) with 5-point occlusion avoidance and JS fallback. Supports left/middle/right button and double/triple click (`click_count: 1..3`).",
     inputSchema: {
       type: "object",
       properties: {
         ref: { type: "string", description: "@e12, e12, or a CSS selector like #login (optional when x and y are provided)" },
         x: { type: "number", description: "Optional viewport X coordinate for direct canvas/coordinate click" },
         y: { type: "number", description: "Optional viewport Y coordinate for direct canvas/coordinate click" },
-        button: { type: "string", enum: ["left", "right"], description: "Mouse button, default left" },
+        button: { type: "string", enum: ["left", "middle", "right"], description: "Mouse button, default left" },
         click_count: { type: "number", description: "1 (default single click), 2 (double-click), or 3 (triple-click)" },
       },
     },
@@ -1655,7 +1357,7 @@ const TOOLS = [
   {
     name: "scroll",
     description:
-      "Silently send real trusted CDP mouse-wheel scrolling (works on SPA nested scroll containers, PDF viewers, Gemini/Notion/Feishu panels, and regular pages). Supports `direction` (down|up|left|right|top|bottom), `pages` (default 0.85), `pixels`, and optional `ref` or `(x,y)` to scroll a specific pane.",
+      "Silently send real trusted CDP mouse-wheel scrolling (works on SPA nested scroll containers, PDF viewers, and regular pages). Supports `direction` (down|up|left|right|top|bottom), `pages` (default 0.85), `pixels`, and optional `ref` or `(x,y)` to scroll a specific pane.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1733,13 +1435,13 @@ const TOOLS = [
   {
     name: "batch",
     description:
-      "Execute multiple browser steps (`navigate`, `click`, `type`, `press`, `scroll`, `drag`, `wait`, `snapshot`, `back`) in a single MCP round-trip. Checks emergency stop before every step.",
+      "Execute up to 50 browser steps (`navigate`, `click`, `type`, `press`, `scroll`, `drag`, `wait`, `snapshot`, `screenshot`, `back`, `eval`) in a single MCP round-trip. Supports optional `save_as` / `$var` binding across steps and checks emergency stop before every step.",
     inputSchema: {
       type: "object",
       properties: {
         steps: {
           type: "array",
-          description: "Ordered array of step objects, each with `op` and tool-specific fields.",
+          description: "Ordered array of step objects (max 50), each with `op`, optional `save_as`, and tool-specific fields.",
           items: { type: "object" },
         },
         stop_on_error: { type: "boolean", description: "Stop on first error (default true)" },
@@ -1748,8 +1450,31 @@ const TOOLS = [
     },
   },
   {
+    name: "screenshot",
+    description:
+      "Capture a PNG or JPEG screenshot of the current page via CDP Page.captureScreenshot and save it to a file.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Optional output file path (defaults to a temporary PNG path)",
+        },
+        full_page: {
+          type: "boolean",
+          description: "Capture full scrollable page height (capped at 16384px, default false)",
+        },
+        format: {
+          type: "string",
+          enum: ["png", "jpeg"],
+          description: "Image format (default png)",
+        },
+      },
+    },
+  },
+  {
     name: "quit",
-    description: "Close Chrome entirely (stops the browser this server launched).",
+    description: "Close Chrome/Edge entirely (stops the browser this server launched).",
     inputSchema: { type: "object", properties: {} },
   },
 ];
@@ -1775,10 +1500,471 @@ function formatSnapshot(s, wantText) {
 }
 
 async function listTabs() {
+  dismissBuiltinBrowserDialogs().catch(() => {});
   const { targetInfos } = await state.cdp.send("Target.getTargets");
-  return (targetInfos || []).filter(
-    (t) => t.type === "page" && !String(t.url).startsWith("devtools://"),
+  return (targetInfos || []).filter(isUsablePageTarget);
+}
+
+function normalizeMouseButton(raw) {
+  const lower = String(raw || "left").trim().toLowerCase();
+  if (lower.startsWith("r")) return { button: "right", mask: 2 };
+  if (lower.startsWith("m")) return { button: "middle", mask: 4 };
+  return { button: "left", mask: 1 };
+}
+
+async function executeClick(args) {
+  const cleanRef = String(args.ref || "").replace(/^@/, "");
+  const hasXY = args.x != null && args.y != null;
+  if (!cleanRef && !hasXY) throw new Error("click requires `ref` or (`x`, `y`)");
+
+  const { button: btn, mask: btnMask } = normalizeMouseButton(args.button);
+  const rawCount = args.click_count != null ? args.click_count : args.clickCount;
+  const clicks = Math.max(1, Math.min(3, Number(rawCount || 1)));
+
+  const info = await run(
+    pageResolveTarget,
+    cleanRef,
+    hasXY ? Number(args.x) : null,
+    hasXY ? Number(args.y) : null
   );
+  if (!info || !info.ok) {
+    if (info && info.reason === "zero_rect" && cleanRef) {
+      const fallback = await run(pageClick, cleanRef);
+      await sleep(300);
+      return json(fallback);
+    }
+    return json({ ok: false, error: (info && info.error) || `click target unavailable: ${info && info.reason}` });
+  }
+
+  if (CURSOR_ENABLED && cleanRef) {
+    try { await run(pageCursorFx, cleanRef, "click", `点击 ${cleanRef}`, CURSOR_COLOR); } catch {}
+  }
+  const targetLabel = cleanRef || info.label;
+  const lbl =
+    btn === "right"
+      ? `右键 ${targetLabel}`
+      : btn === "middle"
+        ? `中键 ${targetLabel}`
+        : clicks >= 2
+          ? `${clicks}连击 ${targetLabel}`
+          : `点击 ${targetLabel}`;
+  emitPiPBrowserEvent("press", lbl, {
+    title: info.title || "",
+    relRect: info.relRect,
+    chromeOffset: info.chromeOffset,
+  }).catch(() => {});
+
+  const sid = await activeSession();
+  if (info.occluded && cleanRef && btn === "left" && clicks === 1) {
+    const fallback = await run(pageClick, cleanRef);
+    await sleep(350);
+    return json({ ...fallback, occluded: true });
+  }
+
+  if (sid) {
+    try {
+      await state.cdp.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseMoved", x: info.x, y: info.y, button: "none", buttons: 0 },
+        sid
+      );
+      await sleep(16);
+      for (let clickIndex = 1; clickIndex <= clicks; clickIndex++) {
+        await state.cdp.send(
+          "Input.dispatchMouseEvent",
+          { type: "mousePressed", x: info.x, y: info.y, button: btn, buttons: btnMask, clickCount: clickIndex },
+          sid
+        );
+        await sleep(26);
+        await state.cdp.send(
+          "Input.dispatchMouseEvent",
+          { type: "mouseReleased", x: info.x, y: info.y, button: btn, buttons: 0, clickCount: clickIndex },
+          sid
+        );
+        if (clickIndex < clicks) await sleep(36);
+      }
+      await sleep(350);
+      return json({
+        ok: true,
+        method: "cdp_trusted",
+        button: btn,
+        clickCount: clicks,
+        x: Math.round(info.x),
+        y: Math.round(info.y),
+        tag: info.tag,
+        label: info.label,
+      });
+    } catch {}
+  }
+
+  const fallback = cleanRef ? await run(pageClick, cleanRef) : { ok: false, error: "CDP mouse click failed" };
+  await sleep(350);
+  return json(fallback);
+}
+
+async function executeScroll(args) {
+  const dir = String(args.direction || "down").toLowerCase();
+  let targetX = args.x != null ? Number(args.x) : null;
+  let targetY = args.y != null ? Number(args.y) : null;
+  if (args.ref) {
+    const cleanRef = String(args.ref).replace(/^@/, "");
+    const resolved = await run(pageResolveTarget, cleanRef, null, null);
+    if (resolved && resolved.ok) {
+      targetX = resolved.x;
+      targetY = resolved.y;
+    }
+  }
+  const before = await run(pageScrollProbe, targetX, targetY);
+  const isHoriz = dir === "left" || dir === "right";
+  const pages = args.pages != null ? Math.max(0.1, Math.min(10, Number(args.pages))) : 0.85;
+  const dist =
+    args.pixels != null
+      ? Math.max(20, Math.min(10000, Math.abs(Number(args.pixels))))
+      : Math.round(pages * (isHoriz ? before.vw : before.vh) * 0.82);
+  const deltaX = dir === "right" ? dist : dir === "left" ? -dist : 0;
+  const deltaY = dir === "down" ? dist : dir === "up" ? -dist : 0;
+
+  emitPiPBrowserEvent("scroll", `滚轮 ${dir} ${dist}px`, {
+    title: before.title || "",
+    relRect: before.relRect,
+    chromeOffset: before.chromeOffset,
+    direction: dir,
+  }).catch(() => {});
+
+  if (dir === "top" || dir === "bottom") {
+    const res = await run(pageScroll, dir, 0, 0, before.x, before.y);
+    return json({ ...res, method: "dom_jump" });
+  }
+
+  const sid = await activeSession();
+  if (sid) {
+    try {
+      await state.cdp.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseMoved", x: before.x, y: before.y, button: "none", buttons: 0 },
+        sid
+      );
+      const steps = Math.max(2, Math.min(8, Math.round(dist / 160)));
+      const stepX = deltaX / steps;
+      const stepY = deltaY / steps;
+      for (let i = 0; i < steps; i++) {
+        await state.cdp.send(
+          "Input.dispatchMouseEvent",
+          { type: "mouseWheel", x: before.x, y: before.y, deltaX: stepX, deltaY: stepY },
+          sid
+        );
+        await sleep(22);
+      }
+      await sleep(60);
+      const after = await run(pageScrollProbe, before.x, before.y);
+      const moved =
+        Math.abs(after.scrollTop - before.scrollTop) + Math.abs(after.scrollLeft - before.scrollLeft);
+      if (moved >= 2) {
+        return json({
+          ok: true,
+          method: "cdp_wheel",
+          direction: dir,
+          deltaX,
+          deltaY,
+          nested: after.nested,
+          scrollTop: after.scrollTop,
+          scrollLeft: after.scrollLeft,
+        });
+      }
+    } catch {}
+  }
+
+  // 仅当 CDP mouseWheel 未产生实际滚动位移时才走容器感知 DOM 兜底
+  const fallback = await run(pageScroll, dir, deltaX, deltaY, before.x, before.y);
+  return json({ ...fallback, method: "dom_container_fallback", direction: dir });
+}
+
+async function executeDrag(args) {
+  const fromRef = String(args.from_ref || "").replace(/^@/, "");
+  const toRef = String(args.to_ref || "").replace(/^@/, "");
+  const startInfo = await run(
+    pageResolveTarget,
+    fromRef,
+    args.from_x != null ? Number(args.from_x) : null,
+    args.from_y != null ? Number(args.from_y) : null
+  );
+  if (!startInfo || !startInfo.ok) {
+    return json({
+      ok: false,
+      error: (startInfo && startInfo.error) || "drag start not found (pass from_ref or from_x/from_y)",
+    });
+  }
+
+  let toX;
+  let toY;
+  if (toRef || (args.to_x != null && args.to_y != null)) {
+    const endInfo = await run(
+      pageResolveTarget,
+      toRef,
+      args.to_x != null ? Number(args.to_x) : null,
+      args.to_y != null ? Number(args.to_y) : null
+    );
+    if (!endInfo || !endInfo.ok) {
+      return json({ ok: false, error: (endInfo && endInfo.error) || "drag target not found" });
+    }
+    toX = endInfo.x;
+    toY = endInfo.y;
+  } else if (args.dx != null || args.dy != null) {
+    toX = startInfo.x + Number(args.dx || 0);
+    toY = startInfo.y + Number(args.dy || 0);
+  } else {
+    throw new Error("drag requires to_ref, (to_x, to_y), or (dx, dy)");
+  }
+
+  const dist = Math.hypot(toX - startInfo.x, toY - startInfo.y);
+  if (dist < 3) {
+    return json({ ok: false, error: `drag distance < 3px (${dist.toFixed(1)}px) - use click instead` });
+  }
+  const { button: btn, mask: btnMask } = normalizeMouseButton(args.button);
+  const holdMs = Math.max(15, Math.min(1500, Number(args.hold_ms || 40)));
+  const durationMs = Math.max(60, Math.min(4000, Number(args.duration_ms || 260)));
+  const steps = Math.max(6, Math.min(60, Number(args.steps || 16)));
+  const stepDelay = Math.max(8, Math.floor(durationMs / steps));
+
+  const co = startInfo.chromeOffset || {};
+  const winW = Math.max(1, (co.viewportW || 1280) + (co.left || 0) * 2);
+  const winH = Math.max(1, (co.viewportH || 800) + (co.top || 0) + (co.left || 0));
+  const relFrom = [
+    Math.max(0, Math.min(1, ((co.left || 0) + startInfo.x) / winW)),
+    Math.max(0, Math.min(1, ((co.top || 0) + startInfo.y) / winH)),
+  ];
+  const relEndRect = [
+    Math.max(0, Math.min(0.98, ((co.left || 0) + toX - 12) / winW)),
+    Math.max(0, Math.min(0.98, ((co.top || 0) + toY - 12) / winH)),
+    0.025,
+    0.025,
+  ];
+  emitPiPBrowserEvent("drag", `拖拽 ${Math.round(dist)}px`, {
+    title: startInfo.title || "",
+    relRect: relEndRect,
+    relFrom,
+    duration: durationMs / 1000,
+    chromeOffset: {
+      ...co,
+      rectX: toX - 12,
+      rectY: toY - 12,
+      rectW: 24,
+      rectH: 24,
+      fromX: startInfo.x,
+      fromY: startInfo.y,
+    },
+  }).catch(() => {});
+
+  const sid = await activeSession();
+  if (!sid) throw new Error("no active CDP session for drag");
+  await state.cdp.send(
+    "Input.dispatchMouseEvent",
+    { type: "mouseMoved", x: startInfo.x, y: startInfo.y, button: "none", buttons: 0 },
+    sid
+  );
+  await sleep(16);
+  await state.cdp.send(
+    "Input.dispatchMouseEvent",
+    { type: "mousePressed", x: startInfo.x, y: startInfo.y, button: btn, buttons: btnMask, clickCount: 1 },
+    sid
+  );
+  await sleep(holdMs);
+
+  let lastX = startInfo.x;
+  let lastY = startInfo.y;
+  let abortedErr = null;
+  for (let i = 1; i <= steps; i++) {
+    try {
+      checkEmergencyStop("drag");
+    } catch (err) {
+      abortedErr = err;
+      break;
+    }
+    const progress = i / steps;
+    const ease = progress * progress * (3 - 2 * progress);
+    const curX = startInfo.x + (toX - startInfo.x) * ease;
+    const curY = startInfo.y + (toY - startInfo.y) * ease;
+    await state.cdp.send(
+      "Input.dispatchMouseEvent",
+      { type: "mouseMoved", x: curX, y: curY, button: btn, buttons: btnMask },
+      sid
+    );
+    lastX = curX;
+    lastY = curY;
+    await sleep(stepDelay);
+  }
+  await sleep(20);
+  await state.cdp.send(
+    "Input.dispatchMouseEvent",
+    {
+      type: "mouseReleased",
+      x: abortedErr ? lastX : toX,
+      y: abortedErr ? lastY : toY,
+      button: btn,
+      buttons: 0,
+      clickCount: 1,
+    },
+    sid
+  );
+  if (abortedErr) throw abortedErr;
+  await sleep(120);
+  return json({
+    ok: true,
+    method: "cdp_drag",
+    from: [Math.round(startInfo.x), Math.round(startInfo.y)],
+    to: [Math.round(toX), Math.round(toY)],
+    distancePx: Math.round(dist),
+    durationMs,
+    steps,
+  });
+}
+
+function lookupBatchVar(vars, name, prop) {
+  if (!vars.has(name)) return { found: false };
+  const val = vars.get(name);
+  if (!prop) return { found: true, value: val };
+  if (val && typeof val === "object" && Object.prototype.hasOwnProperty.call(val, prop)) {
+    return { found: true, value: val[prop] };
+  }
+  return { found: false };
+}
+
+function resolveBatchValue(value, vars) {
+  if (typeof value === "string") {
+    const exact = value.match(/^\$([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z0-9_]+))?$/);
+    if (exact) {
+      const hit = lookupBatchVar(vars, exact[1], exact[2]);
+      return hit.found ? hit.value : value;
+    }
+    return value.replace(/\$([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z0-9_]+))?/g, (full, name, prop) => {
+      const hit = lookupBatchVar(vars, name, prop);
+      if (!hit.found || hit.value === undefined || hit.value === null) return full;
+      return typeof hit.value === "string" ? hit.value : JSON.stringify(hit.value);
+    });
+  }
+  if (Array.isArray(value)) return value.map((item) => resolveBatchValue(item, vars));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "op" || key === "save_as") continue;
+      out[key] = resolveBatchValue(item, vars);
+    }
+    return out;
+  }
+  return value;
+}
+
+function parseBatchOutput(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return "";
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+
+async function executeBatch(args) {
+  const steps = Array.isArray(args.steps) ? args.steps : [];
+  if (!steps.length) throw new Error("steps array is empty");
+  if (steps.length > 50) throw new Error(`max 50 steps per batch (got ${steps.length})`);
+
+  const stopOnError = args.stop_on_error !== false;
+  const startedAt = Date.now();
+  const results = [];
+  const vars = new Map();
+  let okCount = 0;
+  let failCount = 0;
+  const allowed = new Set([
+    "navigate",
+    "click",
+    "type",
+    "press",
+    "scroll",
+    "drag",
+    "wait",
+    "snapshot",
+    "screenshot",
+    "back",
+    "eval",
+  ]);
+
+  try {
+    for (let idx = 0; idx < steps.length; idx++) {
+      checkEmergencyStop(`batch[${idx + 1}]`);
+      const step = steps[idx] || {};
+      const op = String(step.op || "").trim().toLowerCase();
+      if (!allowed.has(op)) {
+        failCount++;
+        results.push(`[${idx + 1}/${steps.length}] ${op || "?"}: ERROR unknown/disallowed batch op`);
+        if (stopOnError) break;
+        continue;
+      }
+      try {
+        const resolvedArgs = resolveBatchValue(step, vars);
+        const stepResult = await callTool(op, resolvedArgs);
+        const summary = (stepResult && stepResult.content && stepResult.content[0] && stepResult.content[0].text) || "ok";
+        if (step.save_as) {
+          const varName = String(step.save_as).trim().replace(/^\$/, "");
+          if (varName) vars.set(varName, parseBatchOutput(summary));
+        }
+        okCount++;
+        results.push(`[${idx + 1}/${steps.length}] ${op}: ${String(summary).replace(/\s+/g, " ").slice(0, 160)}`);
+      } catch (err) {
+        failCount++;
+        results.push(`[${idx + 1}/${steps.length}] ${op}: ERROR ${(err && err.message) || err}`);
+        if (stopOnError) break;
+      }
+    }
+  } finally {
+    vars.clear();
+  }
+
+  const header = `batch complete: ok=${okCount} failed=${failCount} total=${steps.length} elapsed=${Date.now() - startedAt}ms`;
+  if (failCount > 0 && stopOnError) {
+    throw new Error(`${header}\n${results.join("\n")}`);
+  }
+  return text(`${header}\n${results.join("\n")}`);
+}
+
+async function executeScreenshot(args = {}) {
+  const format = String(args.format || "png").trim().toLowerCase();
+  if (format !== "png" && format !== "jpeg") {
+    throw new Error(`unsupported screenshot format: ${args.format}`);
+  }
+  const fullPage = Boolean(args.full_page);
+  const ext = format === "jpeg" ? "jpg" : "png";
+  const rawPath = String(args.path || "").trim();
+  const resolvedPath = resolve(rawPath || join(tmpdir(), `quiet-browser-shot-${Date.now()}.${ext}`));
+
+  const sid = await activeSession();
+  const captureParams = { format };
+  if (fullPage) {
+    const metrics = await state.cdp.send("Page.getLayoutMetrics", {}, sid);
+    const contentSize = metrics?.cssContentSize || metrics?.contentSize;
+    const width = Math.max(1, Math.ceil(Number(contentSize?.width || VIEWPORT.width)));
+    const height = Math.min(16384, Math.max(1, Math.ceil(Number(contentSize?.height || VIEWPORT.height))));
+    captureParams.clip = { x: 0, y: 0, width, height, scale: 1 };
+    captureParams.captureBeyondViewport = true;
+  }
+
+  const res = await state.cdp.send("Page.captureScreenshot", captureParams, sid);
+  if (!res || !res.data) throw new Error("Page.captureScreenshot returned empty data");
+  const buf = Buffer.from(res.data, "base64");
+  mkdirSync(dirname(resolvedPath), { recursive: true });
+  writeFileSync(resolvedPath, buf);
+
+  const info = await run(pageInfo).catch(() => ({ url: "", title: "" }));
+  emitPiPBrowserEvent("inspect", "网页截图", { title: info?.title || "" }).catch(() => {});
+
+  return json({
+    ok: true,
+    path: resolvedPath,
+    bytes: buf.length,
+    fullPage,
+    url: info?.url || "",
+    title: info?.title || "",
+  });
 }
 
 async function callTool(name, args = {}) {
@@ -1811,69 +1997,8 @@ async function callTool(name, args = {}) {
       emitPiPBrowserEvent("inspect", "读取页面快照", { title: s?.title || "" }).catch(() => {});
       return text(formatSnapshot(s, args.text));
     }
-    case "click": {
-      const cleanRef = String(args.ref || "").replace(/^@/, "");
-      const hasXY = args.x != null && args.y != null;
-      if (!cleanRef && !hasXY) throw new Error("click requires `ref` or (`x`, `y`)");
-      const btn = String(args.button || "left").toLowerCase().startsWith("r") ? "right" : "left";
-      const btnMask = btn === "right" ? 2 : 1;
-      const clicks = Math.max(1, Math.min(3, Number(args.click_count || 1)));
-
-      const info = await run(pageResolveTarget, cleanRef, hasXY ? Number(args.x) : null, hasXY ? Number(args.y) : null);
-      if (!info || !info.ok) {
-        if (info && info.reason === "zero_rect" && cleanRef) {
-          const r = await run(pageClick, cleanRef);
-          await sleep(300);
-          return json(r);
-        }
-        return json({ ok: false, error: (info && info.error) || `click target unavailable: ${info && info.reason}` });
-      }
-
-      if (CURSOR_ENABLED && cleanRef) {
-        try { await run(pageCursorFx, cleanRef, "click", `点击 ${cleanRef}`, CURSOR_COLOR); } catch {}
-      }
-      const lbl = btn === "right" ? `右键 ${cleanRef || info.label}` : (clicks >= 2 ? `${clicks}连击 ${cleanRef || info.label}` : `点击 ${cleanRef || info.label}`);
-      emitPiPBrowserEvent("press", lbl, {
-        title: info.title || "",
-        relRect: info.relRect,
-        chromeOffset: info.chromeOffset,
-      }).catch(() => {});
-
-      const sid = await activeSession();
-      if (info.occluded && cleanRef && btn === "left" && clicks === 1) {
-        const r = await run(pageClick, cleanRef);
-        await sleep(350);
-        return json({ ...r, occluded: true });
-      }
-
-      if (sid) {
-        try {
-          await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: info.x, y: info.y, button: "none", buttons: 0 }, sid);
-          await sleep(16);
-          for (let c = 1; c <= clicks; c++) {
-            await state.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: info.x, y: info.y, button: btn, buttons: btnMask, clickCount: c }, sid);
-            await sleep(26);
-            await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: info.x, y: info.y, button: btn, buttons: 0, clickCount: c }, sid);
-            if (c < clicks) await sleep(36);
-          }
-          await sleep(350);
-          return json({
-            ok: true,
-            method: "cdp_trusted",
-            button: btn,
-            clickCount: clicks,
-            x: Math.round(info.x),
-            y: Math.round(info.y),
-            tag: info.tag,
-            label: info.label,
-          });
-        } catch {}
-      }
-
-      const r = cleanRef ? await run(pageClick, cleanRef) : { ok: false, error: "CDP mouse click failed" };
-      await sleep(350);
-      return json(r);
-    }
+    case "click":
+      return executeClick(args);
     case "type": {
       const cleanRef = String(args.ref || "").replace(/^@/, "");
       const txt = String(args.text == null ? "" : args.text);
@@ -1925,161 +2050,10 @@ async function callTool(name, args = {}) {
       await sleep(300);
       return json(r);
     }
-    case "scroll": {
-      const dir = String(args.direction || "down").toLowerCase();
-      let targetX = args.x != null ? Number(args.x) : null;
-      let targetY = args.y != null ? Number(args.y) : null;
-      if (args.ref) {
-        const cleanRef = String(args.ref).replace(/^@/, "");
-        const resolved = await run(pageResolveTarget, cleanRef, null, null);
-        if (resolved && resolved.ok) {
-          targetX = resolved.x;
-          targetY = resolved.y;
-        }
-      }
-      const before = await run(pageScrollProbe, targetX, targetY);
-      const isHoriz = dir === "left" || dir === "right";
-      const pages = args.pages != null ? Math.max(0.1, Math.min(10, Number(args.pages))) : 0.85;
-      const dist = args.pixels != null
-        ? Math.max(20, Math.min(10000, Math.abs(Number(args.pixels))))
-        : Math.round(pages * (isHoriz ? before.vw : before.vh) * 0.82);
-      const deltaX = dir === "right" ? dist : dir === "left" ? -dist : 0;
-      const deltaY = dir === "down" ? dist : dir === "up" ? -dist : 0;
-
-      emitPiPBrowserEvent("scroll", `滚轮 ${dir} ${dist}px`, {
-        title: before.title || "",
-        relRect: before.relRect,
-        chromeOffset: before.chromeOffset,
-        direction: dir,
-      }).catch(() => {});
-
-      if (dir === "top" || dir === "bottom") {
-        const res = await run(pageScroll, dir, 0, 0, before.x, before.y);
-        return json({ ...res, method: "dom_jump" });
-      }
-
-      const sid = await activeSession();
-      if (sid) {
-        try {
-          await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y, button: "none", buttons: 0 }, sid);
-          const steps = Math.max(2, Math.min(8, Math.round(dist / 160)));
-          const sx = deltaX / steps;
-          const sy = deltaY / steps;
-          for (let i = 0; i < steps; i++) {
-            await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: before.x, y: before.y, deltaX: sx, deltaY: sy }, sid);
-            await sleep(22);
-          }
-          await sleep(60);
-          const after = await run(pageScrollProbe, before.x, before.y);
-          const moved = Math.abs(after.scrollTop - before.scrollTop) + Math.abs(after.scrollLeft - before.scrollLeft);
-          if (moved >= 2) {
-            return json({
-              ok: true,
-              method: "cdp_wheel",
-              direction: dir,
-              deltaX,
-              deltaY,
-              nested: after.nested,
-              scrollTop: after.scrollTop,
-              scrollLeft: after.scrollLeft,
-            });
-          }
-        } catch {}
-      }
-
-      // Fallback ONLY when CDP mouseWheel produced zero scroll delta (e.g. custom wheel interceptor)
-      const fb = await run(pageScroll, dir, deltaX, deltaY, before.x, before.y);
-      return json({ ...fb, method: "dom_container_fallback", direction: dir });
-    }
-    case "drag": {
-      const fromRef = String(args.from_ref || "").replace(/^@/, "");
-      const toRef = String(args.to_ref || "").replace(/^@/, "");
-      const startInfo = await run(pageResolveTarget, fromRef, args.from_x != null ? Number(args.from_x) : null, args.from_y != null ? Number(args.from_y) : null);
-      if (!startInfo || !startInfo.ok) {
-        return json({ ok: false, error: (startInfo && startInfo.error) || "drag start not found (pass from_ref or from_x/from_y)" });
-      }
-      let toX, toY, endInfo = null;
-      if (toRef || (args.to_x != null && args.to_y != null)) {
-        endInfo = await run(pageResolveTarget, toRef, args.to_x != null ? Number(args.to_x) : null, args.to_y != null ? Number(args.to_y) : null);
-        if (!endInfo || !endInfo.ok) {
-          return json({ ok: false, error: (endInfo && endInfo.error) || "drag target not found" });
-        }
-        toX = endInfo.x;
-        toY = endInfo.y;
-      } else if (args.dx != null || args.dy != null) {
-        toX = startInfo.x + Number(args.dx || 0);
-        toY = startInfo.y + Number(args.dy || 0);
-      } else {
-        throw new Error("drag requires to_ref, (to_x, to_y), or (dx, dy)");
-      }
-
-      const dist = Math.hypot(toX - startInfo.x, toY - startInfo.y);
-      if (dist < 3) {
-        return json({ ok: false, error: `drag distance < 3px (${dist.toFixed(1)}px) - use click instead` });
-      }
-      const btn = String(args.button || "left").toLowerCase().startsWith("r") ? "right" : "left";
-      const btnMask = btn === "right" ? 2 : 1;
-      const holdMs = Math.max(15, Math.min(1500, Number(args.hold_ms || 40)));
-      const durationMs = Math.max(60, Math.min(4000, Number(args.duration_ms || 260)));
-      const steps = Math.max(6, Math.min(60, Number(args.steps || 16)));
-      const stepDelay = Math.max(8, Math.floor(durationMs / steps));
-
-      const co = startInfo.chromeOffset || {};
-      const winW = Math.max(1, (co.viewportW || 1280) + (co.left || 0) * 2);
-      const winH = Math.max(1, (co.viewportH || 800) + (co.top || 0) + (co.left || 0));
-      const relFrom = [
-        Math.max(0, Math.min(1, ((co.left || 0) + startInfo.x) / winW)),
-        Math.max(0, Math.min(1, ((co.top || 0) + startInfo.y) / winH)),
-      ];
-      const relEndRect = [
-        Math.max(0, Math.min(0.98, ((co.left || 0) + toX - 12) / winW)),
-        Math.max(0, Math.min(0.98, ((co.top || 0) + toY - 12) / winH)),
-        0.025,
-        0.025,
-      ];
-      emitPiPBrowserEvent("drag", `拖拽 ${Math.round(dist)}px`, {
-        title: startInfo.title || "",
-        relRect: relEndRect,
-        relFrom,
-        duration: durationMs / 1000,
-        chromeOffset: { ...co, rectX: toX - 12, rectY: toY - 12, rectW: 24, rectH: 24, fromX: startInfo.x, fromY: startInfo.y },
-      }).catch(() => {});
-
-      const sid = await activeSession();
-      if (!sid) throw new Error("no active CDP session for drag");
-      await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: startInfo.x, y: startInfo.y, button: "none", buttons: 0 }, sid);
-      await sleep(16);
-      await state.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: startInfo.x, y: startInfo.y, button: btn, buttons: btnMask, clickCount: 1 }, sid);
-      await sleep(holdMs);
-
-      let lastX = startInfo.x;
-      let lastY = startInfo.y;
-      let abortedErr = null;
-      for (let i = 1; i <= steps; i++) {
-        try { checkEmergencyStop("drag"); } catch (e) { abortedErr = e; break; }
-        const t = i / steps;
-        const ease = t * t * (3 - 2 * t);
-        const cx = startInfo.x + (toX - startInfo.x) * ease;
-        const cy = startInfo.y + (toY - startInfo.y) * ease;
-        await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: btn, buttons: btnMask }, sid);
-        lastX = cx;
-        lastY = cy;
-        await sleep(stepDelay);
-      }
-      await sleep(20);
-      await state.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: abortedErr ? lastX : toX, y: abortedErr ? lastY : toY, button: btn, buttons: 0, clickCount: 1 }, sid);
-      if (abortedErr) throw abortedErr;
-      await sleep(120);
-      return json({
-        ok: true,
-        method: "cdp_drag",
-        from: [Math.round(startInfo.x), Math.round(startInfo.y)],
-        to: [Math.round(toX), Math.round(toY)],
-        distancePx: Math.round(dist),
-        durationMs,
-        steps,
-      });
-    }
+    case "scroll":
+      return executeScroll(args);
+    case "drag":
+      return executeDrag(args);
     case "wait": {
       const seconds = Math.min(120, Math.max(0.2, Number(args.seconds || 10)));
       if (!args.selector) {
@@ -2140,43 +2114,10 @@ async function callTool(name, args = {}) {
       }
       throw new Error(`unknown action: ${action}`);
     }
-    case "batch": {
-      const steps = Array.isArray(args.steps) ? args.steps : [];
-      if (!steps.length) throw new Error("steps array is empty");
-      if (steps.length > 30) throw new Error(`max 30 steps per batch (got ${steps.length})`);
-      const stopOnError = args.stop_on_error !== false;
-      const t0 = Date.now();
-      const results = [];
-      let okCount = 0;
-      let failCount = 0;
-      const allowed = new Set(["navigate", "click", "type", "press", "scroll", "drag", "wait", "snapshot", "back"]);
-      for (let i = 0; i < steps.length; i++) {
-        checkEmergencyStop(`batch[${i + 1}]`);
-        const step = steps[i] || {};
-        const op = String(step.op || "").trim().toLowerCase();
-        if (!allowed.has(op)) {
-          failCount++;
-          results.push(`[${i + 1}/${steps.length}] ${op || "?"}: ERROR unknown/disallowed batch op`);
-          if (stopOnError) break;
-          continue;
-        }
-        try {
-          const r = await callTool(op, step);
-          const summary = (r && r.content && r.content[0] && r.content[0].text) || "ok";
-          okCount++;
-          results.push(`[${i + 1}/${steps.length}] ${op}: ${String(summary).replace(/\s+/g, " ").slice(0, 160)}`);
-        } catch (err) {
-          failCount++;
-          results.push(`[${i + 1}/${steps.length}] ${op}: ERROR ${(err && err.message) || err}`);
-          if (stopOnError) break;
-        }
-      }
-      const header = `batch complete: ok=${okCount} failed=${failCount} total=${steps.length} elapsed=${Date.now() - t0}ms`;
-      if (failCount > 0 && stopOnError) {
-        throw new Error(`${header}\n${results.join("\n")}`);
-      }
-      return text(`${header}\n${results.join("\n")}`);
-    }
+    case "batch":
+      return executeBatch(args);
+    case "screenshot":
+      return executeScreenshot(args);
     case "quit": {
       try {
         if (state.cdp) await state.cdp.send("Browser.close").catch(() => {});
@@ -2185,13 +2126,14 @@ async function callTool(name, args = {}) {
       try {
         state.cdp && state.cdp.ws.close();
       } catch {}
-      try {
-        state.proc && state.proc.kill("SIGTERM");
-      } catch {}
+      if (state.proc) {
+        await terminateProcess(state.proc.pid, 0);
+      }
       try {
         rmSync(join(PROFILE, "DevToolsActivePort"), { force: true });
       } catch {}
       state.cdp = null;
+      state.port = null;
       state.proc = null;
       state.sessions.clear();
       state.active = null;
@@ -2235,7 +2177,7 @@ rl.on("line", async (line) => {
           result: {
             protocolVersion,
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "pi-browser", version: "1.0.0" },
+            serverInfo: { name: "quiet-browser", version: "2.1.0" },
             instructions:
               "Drives a real Chrome. Loop: navigate -> snapshot -> click/type on @refs -> snapshot again. Refs expire after each snapshot.",
           },
@@ -2294,9 +2236,7 @@ async function shutdown() {
   try {
     state.cdp && state.cdp.ws.close();
   } catch {}
-  try {
-    state.proc && state.proc.kill("SIGTERM");
-  } catch {}
+  if (state.proc) await terminateProcess(state.proc.pid);
   process.exit(0);
 }
 
