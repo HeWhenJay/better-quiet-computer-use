@@ -1064,7 +1064,12 @@ async function launchAppWindows(appName, extraArgs, disp) {
   };
   writeJson(APPS_STATE, appsMap);
 
-  const primaryPid = info.launchedPid || ownerPids[0] || null;
+  const primaryPid =
+    ownerPids.find((p) => pidAlive(p)) ||
+    (pidAlive(info.launchedPid) ? info.launchedPid : null) ||
+    ownerPids[0] ||
+    info.launchedPid ||
+    null;
   const primaryWid = hwnds[0] || 0;
   clearPausedMarkers(appName, primaryPid, hwnds);
   if (primaryPid || primaryWid) {
@@ -1220,11 +1225,18 @@ async function resolveWindowsRestartInfo(target, appsMap) {
     }
   }
 
+  const isWindowsApps = /\\WindowsApps\\/i.test(execPath);
+  const nonNumericTarget = !/^\d+$/.test(targetStr) ? targetStr : "";
+  const storedTarget = info?.target && !/^\d+$/.test(String(info.target)) ? String(info.target) : "";
+  const finalExecPath = isWindowsApps && (nonNumericTarget || storedTarget)
+    ? (nonNumericTarget || storedTarget)
+    : (execPath || storedTarget || nonNumericTarget);
+
   return {
     key,
     info,
     pids: [...pids].filter((p) => p > 0),
-    execPath: execPath || (info?.target && !/^\d+$/.test(String(info.target)) ? String(info.target) : "") || (!/^\d+$/.test(targetStr) ? targetStr : ""),
+    execPath: finalExecPath,
   };
 }
 

@@ -24,8 +24,12 @@ namespace QuietComputerUse.Common
         public const uint SWP_ASYNCWINDOWPOS = 0x4000;
 
         public static readonly IntPtr HWND_TOP = IntPtr.Zero;
+        public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+
+        public const uint LSFW_LOCK = 1;
+        public const uint LSFW_UNLOCK = 2;
 
         public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
@@ -337,6 +341,9 @@ namespace QuietComputerUse.Common
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool LockSetForegroundWindow(uint uLockCode);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);

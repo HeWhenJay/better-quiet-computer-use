@@ -44,8 +44,8 @@ namespace QuietComputerUse.WindowSandbox
     public static class ProcessLauncher
     {
         private const int MaxWaitMs = 5000;
-        private const int PollIntervalMs = 100;
-        private const int PostFirstWindowObserveMs = 400;
+        private const int PollIntervalMs = 25;
+        private const int PostFirstWindowObserveMs = 500;
 
         public static LaunchResult Launch(string app, SandboxBounds bounds, string[] args)
         {
@@ -79,40 +79,52 @@ namespace QuietComputerUse.WindowSandbox
             startupInfo.dwXSize = Math.Min(1280, Math.Max(200, bounds.Width - 48));
             startupInfo.dwYSize = Math.Min(860, Math.Max(200, bounds.Height - 48));
 
-            Win32Native.PROCESS_INFORMATION procInfo;
-            bool created = Win32Native.CreateProcessW(
-                resolvedPath,
-                commandLine,
-                IntPtr.Zero,
-                IntPtr.Zero,
-                false,
-                0,
-                IntPtr.Zero,
-                null,
-                ref startupInfo,
-                out procInfo);
-
-            if (!created)
+            // Prevent newly spawned GUI apps (e.g. Edge/Chrome/Win11 UWP Notepad) from stealing foreground focus.
+            bool fgLocked = Win32Native.LockSetForegroundWindow(Win32Native.LSFW_LOCK);
+            try
             {
-                int winErr = Marshal.GetLastWin32Error();
-                result.Ok = false;
-                result.Error = string.Format("CreateProcessW failed with Win32 error {0}", winErr);
+                Win32Native.PROCESS_INFORMATION procInfo;
+                bool created = Win32Native.CreateProcessW(
+                    resolvedPath,
+                    commandLine,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    false,
+                    0,
+                    IntPtr.Zero,
+                    null,
+                    ref startupInfo,
+                    out procInfo);
+
+                if (!created)
+                {
+                    int winErr = Marshal.GetLastWin32Error();
+                    result.Ok = false;
+                    result.Error = string.Format("CreateProcessW failed with Win32 error {0}", winErr);
+                    return result;
+                }
+
+                result.LaunchedPid = (int)procInfo.dwProcessId;
+                if (procInfo.hThread != IntPtr.Zero)
+                {
+                    Win32Native.CloseHandle(procInfo.hThread);
+                }
+                if (procInfo.hProcess != IntPtr.Zero)
+                {
+                    Win32Native.CloseHandle(procInfo.hProcess);
+                }
+
+                CollectAndConfineNewWindows(beforeSnapshot, bounds, result);
+                result.Ok = true;
                 return result;
             }
-
-            result.LaunchedPid = (int)procInfo.dwProcessId;
-            if (procInfo.hThread != IntPtr.Zero)
+            finally
             {
-                Win32Native.CloseHandle(procInfo.hThread);
+                if (fgLocked)
+                {
+                    Win32Native.LockSetForegroundWindow(Win32Native.LSFW_UNLOCK);
+                }
             }
-            if (procInfo.hProcess != IntPtr.Zero)
-            {
-                Win32Native.CloseHandle(procInfo.hProcess);
-            }
-
-            CollectAndConfineNewWindows(beforeSnapshot, bounds, result);
-            result.Ok = true;
-            return result;
         }
 
         private static void CollectAndConfineNewWindows(
@@ -152,6 +164,18 @@ namespace QuietComputerUse.WindowSandbox
                     {
                         movedIds.Add(id);
                     }
+                    Win32Native.SetWindowPos(
+                        hWnd,
+                        Win32Native.HWND_BOTTOM,
+                        0,
+                        0,
+                        0,
+                        0,
+                        Win32Native.SWP_NOMOVE
+                            | Win32Native.SWP_NOSIZE
+                            | Win32Native.SWP_NOACTIVATE
+                            | Win32Native.SWP_NOOWNERZORDER
+                            | Win32Native.SWP_ASYNCWINDOWPOS);
                 }
 
                 long elapsed = stopwatch.ElapsedMilliseconds;
