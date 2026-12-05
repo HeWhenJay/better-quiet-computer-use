@@ -45,13 +45,14 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 
 ## Architecture & MCP Servers
 
-This bundle ships three cooperating MCP servers:
+This bundle ships four cooperating MCP servers (on the `feat/gemini-desktop` branch):
 
 | MCP Server | Implementation | Purpose |
 | :--- | :--- | :--- |
-| **`quiet-mac`** | `src/QuietMac.swift` -> `bin/quiet-mac` | Silent native macOS Accessibility tree inspection, in-place `AXPress` / `AXValue` / `AXMenuBar` / `AXScrollBar` control, silent window screenshots & Apple Vision OCR. |
-| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/vdisplay.m` + `src/quietwin.swift` | Manages the diagonal mouse-safe `CGVirtualDisplay`, silent background Chrome lifecycle, and background confinement (`open -g -j` + `watchdisp`) for any macOS GUI app. |
-| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` | Zero-dependency Chrome DevTools Protocol (CDP) MCP server attached to the virtual-display headful Chrome (`navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `wait`, `eval`, `back`, `tabs`, `quit`). |
+| **`quiet-mac`** | `src/QuietMac.swift` -> `bin/quiet-mac` | Silent native macOS Accessibility tree inspection, in-place `AXPress` / `AXValue` / `AXMenuBar` / `AXScrollBar` control, background mouse wheel (`scroll`), smooth press-and-drag (`drag`), silent window screenshots & Apple Vision OCR. |
+| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/vdisplay.m` + `src/quietwin.swift` | Manages the diagonal mouse-safe `CGVirtualDisplay`, silent background Chrome lifecycle, and zero-top-intrusion launch/restart/confinement (`quiet_launch_app`, `quiet_restart_app`, `watchdisp --bundle`) for any macOS GUI app. |
+| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` | Zero-dependency Chrome DevTools Protocol (CDP) MCP server attached to the virtual-display headful Chrome (`navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `drag`, `wait`, `eval`, `back`, `tabs`, `batch`, `quit`). |
+| **`gemini-desktop`** | `src/GeminiDesktopMCP.swift` -> `bin/gemini-desktop-mcp` | Zero-intrusion native Google Gemini Desktop (`com.google.GeminiMacOS`) controller with 15 tools: Chat/Task modes, Auto/Hydrogen/Neon/Carbon + Low/Medium/High thinking, Remote Browser (Cloud Computer), Deep Research, Canvas, Media generation, Screen Share, Attachments, Generation control, lossless Markdown reply reading (atomic clipboard snapshot/restore), and automatic `QuietVirtualDisplay` shielding before AppKit `NSMenu` / modal triggers (0 frames of main-screen top-layer intrusion). |
 
 ### Repository Layout
 
@@ -60,12 +61,15 @@ quiet-computer-use/
 ├── plugin.json                 # Antigravity plugin manifest
 ├── mcp_config.example.json     # Example MCP server configuration
 ├── rules/AGENTS.md             # Zero-intrusion operational rules for agents
-├── skills/quiet-computer-use/  # Agent skill guide (SKILL.md)
+├── skills/
+│   ├── quiet-computer-use/     # Quiet Computer Use skill guide (SKILL.md)
+│   └── gemini-desktop/         # Native Gemini Desktop control skill guide (SKILL.md)
 ├── src/
 │   ├── QuietMac.swift          # Native Accessibility + Vision OCR MCP server
 │   ├── QuietCursor.swift       # Zero-intrusion dedicated AI cursor, status capsule & IPC daemon
 │   ├── QuietPiP.swift          # Codex-style multi-window Picture-in-Picture (ScreenCaptureKit) module
-│   ├── quietwin.swift          # Fast window/display inspection & confinement CLI
+│   ├── quietwin.swift          # Fast window/display inspection, silent launch/restart & confinement CLI
+│   ├── GeminiDesktopMCP.swift  # Native Gemini.app full-feature silent MCP server (15 tools + NSMenu shield)
 │   └── vdisplay.m              # Diagonal mouse-safe CGVirtualDisplay daemon
 ├── mcp/
 │   ├── quiet-display-mcp.mjs   # Virtual display & app confinement MCP server

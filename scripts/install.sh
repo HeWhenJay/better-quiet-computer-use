@@ -33,6 +33,9 @@ cat > "$ROOT_DIR/mcp_config.json" <<EOF
         "PI_BROWSER_HEADLESS": "0",
         "PI_BROWSER_QUIET": "1"
       }
+    },
+    "gemini-desktop": {
+      "command": "${ROOT_DIR}/bin/gemini-desktop-mcp"
     }
   }
 }

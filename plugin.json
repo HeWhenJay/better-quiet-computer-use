@@ -1,12 +1,12 @@
 {
   "name": "quiet-computer-use",
   "displayName": "Quiet Computer Use",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "repository": "https://github.com/HeWhenJay/better-quiet-computer-use",
-  "description": "Zero-intrusion silent macOS Computer Use & invisible virtual-display browser/app automation. Never steals keyboard/mouse input, never raises windows, and isolates headful GUI windows onto a diagonal mouse-safe CGVirtualDisplay.",
+  "description": "Zero-intrusion silent macOS Computer Use, diagonal virtual-display browser/app automation, and full native Google Gemini Desktop control (com.google.GeminiMacOS). Never steals keyboard/mouse input, never raises windows, and auto-shields NSMenu popups onto the invisible CGVirtualDisplay.",
   "suggestedPrompts": [
     "Run quiet_check to verify the silent virtual display and background Chrome status",
-    "List running macOS apps and inspect a background window's Accessibility tree without raising it",
-    "Silently launch an app onto the virtual display and capture its window with Vision OCR"
+    "Silently switch native Gemini Desktop to Carbon (High thinking) or Task + Remote Browser on the virtual display",
+    "Silently launch or restart an app onto the virtual display and capture its window with Vision OCR"
   ]
 }

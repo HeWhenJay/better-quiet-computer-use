@@ -43,15 +43,16 @@
 
 ---
 
-## 架构与三大 MCP 服务
+## 架构与四大 MCP 服务
 
-插件内置三个协同工作的 MCP 服务：
+本插件在 `feat/gemini-desktop` 专属分支中内置四个协同工作的 MCP 服务：
 
 | MCP 服务 | 实现源码 | 核心职责 |
 | :--- | :--- | :--- |
-| **`quiet-mac`** | `src/QuietMac.swift` → `bin/quiet-mac` | 基于 macOS 无障碍树的后台原生 App 操控：窗口枚举、紧凑 `@aN` 控件树、`AXPress` 点击、`AXValue` 写入校验、后台顶部菜单触发、无滚轮滚动、静音截屏与本地 Vision OCR。 |
-| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/vdisplay.m` + `src/quietwin.swift` | 创建并维护斜对角防误入 `CGVirtualDisplay`，管理虚拟屏常驻静默 Chrome 以及任意 macOS GUI 应用的无焦点启动、关押守护与释放。 |
-| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` | 零依赖 Chrome DevTools Protocol (CDP) MCP 服务，自动挂载虚拟屏上的常驻 headful Chrome，提供紧凑网页 DOM 快照与 `@eN` 交互操作。 |
+| **`quiet-mac`** | `src/QuietMac.swift` → `bin/quiet-mac` | 基于 macOS 无障碍树的后台原生 App 操控：窗口枚举、紧凑 `@aN` 控件树、`AXPress` 点击与窗口级静默点击兜底、`AXValue` 写入校验、后台顶部菜单触发、后台鼠标滚轮（`scroll`）与平滑左键按住拖拽（`drag`）、静音截屏与本地 Vision OCR。 |
+| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/vdisplay.m` + `src/quietwin.swift` | 创建并维护斜对角防误入 `CGVirtualDisplay`，管理虚拟屏常驻静默 Chrome 以及任意 macOS GUI 应用的零置顶静默启动/原子重启（`quiet_launch_app`、`quiet_restart_app`）、跨 PID 续盯与释放。 |
+| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` | 零依赖 Chrome DevTools Protocol (CDP) MCP 服务，自动挂载虚拟屏上的常驻 headful Chrome，提供紧凑网页 DOM 快照、可信 CDP 点击/容器滚动/平滑拖拽与 `@eN` 交互操作。 |
+| **`gemini-desktop`** | `src/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp` | 原生 Google Gemini macOS 客户端（`com.google.GeminiMacOS`）全能力静默控制器（15 工具）：对话/任务模式、模型与思考强度（自动/Hydrogen/Neon/Carbon × 低/中/高）、云端电脑（远程浏览器）、Deep Research、Canvas、生图/生视频/音乐、屏幕共享、附件与文件夹接入、生成控制、带原子剪贴板快照还原的无损 Markdown 读取，以及内置 **`NSMenu` / 模态弹窗虚拟屏自动防置顶护盾**（主屏 0 帧置顶侵入）。 |
 
 ### 目录结构
 
@@ -59,13 +60,16 @@
 quiet-computer-use/
 ├── plugin.json                 # Antigravity 插件清单
 ├── mcp_config.example.json     # MCP 服务配置示例
-├── rules/AGENTS.md             # Agent 静默操控铁律
-├── skills/quiet-computer-use/  # Agent 技能使用指南 (SKILL.md)
+├── rules/AGENTS.md             # Agent 静默操控与 Gemini 协作铁律
+├── skills/
+│   ├── quiet-computer-use/     # Quiet Computer Use 技能使用指南 (SKILL.md)
+│   └── gemini-desktop/         # 原生 Gemini 桌面端全能力技能指南 (SKILL.md)
 ├── src/
 │   ├── QuietMac.swift          # 原生无障碍 + Vision OCR MCP 服务源码
 │   ├── QuietCursor.swift       # 零打扰专属 AI 光标、顶部状态胶囊与 IPC 守护进程源码
 │   ├── QuietPiP.swift          # Codex 风格多窗口画中画（ScreenCaptureKit）实时预览模块源码
-│   ├── quietwin.swift          # 毫秒级窗口/屏幕探测与隔离守护 CLI 源码
+│   ├── quietwin.swift          # 毫秒级窗口/屏幕探测、零置顶启动/重启与隔离守护 CLI 源码
+│   ├── GeminiDesktopMCP.swift  # 原生 Gemini 桌面端全功能静默 MCP 服务源码（15 工具 + 防置顶护盾）
 │   └── vdisplay.m              # 斜对角防误入 CGVirtualDisplay 守护进程源码
 ├── mcp/
 │   ├── quiet-display-mcp.mjs   # 虚拟屏与 App 静默隔离 MCP 服务

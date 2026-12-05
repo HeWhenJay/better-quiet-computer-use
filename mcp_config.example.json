@@ -20,6 +20,9 @@
         "PI_BROWSER_HEADLESS": "0",
         "PI_BROWSER_QUIET": "1"
       }
+    },
+    "gemini-desktop": {
+      "command": "/ABSOLUTE/PATH/TO/quiet-computer-use/bin/gemini-desktop-mcp"
     }
   }
 }
