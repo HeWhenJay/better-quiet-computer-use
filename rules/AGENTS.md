@@ -9,7 +9,7 @@
 
 ## 2. 标准静默操控通道
 - **操作已有原生 macOS 应用**：优先使用 `quiet-mac` MCP（`apps` -> `windows` -> `find`/`tree` -> `press` / `set` / `menu` / `scroll` / `drag` / `shot`）。所有输入走 `AXValue` 原地写入并校验，菜单调用走后台 `AXMenuBar`；WPS Office/PDF 视觉翻页直接用 `scroll(pid, direction: "down", pages: 1)`（或 `mode: "page_key"`），拖动滑块/画布/框选直接用 `drag`，全程不动焦点与物理光标。
-- **启动新 GUI 应用或需要完全隐藏界面且保活渲染（60fps）**：使用 `quiet-display` MCP 的 `quiet_launch_app` 或 `quiet_confine_app`，将窗口关进右下斜对角防鼠标误滑入的 `CGVirtualDisplay` 虚拟显示器（`open -g -j` + `watchdisp` 0.5s 守护）。
+- **启动/重启 GUI 应用或需要完全隐藏界面且保活渲染（60fps）**：使用 `quiet-display` MCP 的 `quiet_launch_app`、`quiet_restart_app` 或 `quiet_confine_app`（内置预挂载 15ms 启动拦截护盾 + 跨 PID `watchdisp --bundle` 续盯 + 三端防误召回租约），严禁手工 `kill` + `open -a` 重启导致窗口跳到最顶层！
 - **后台静默网页操控**：需要完全隐形且真实 60fps 渲染时，使用 `quiet-browser` MCP（连接对角虚拟屏上的常驻静默 Chrome）。
 
 ## 3. 反卡死（NO-HANG）纪律

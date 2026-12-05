@@ -143,7 +143,8 @@ You can verify permissions anytime via `quiet-mac`'s `info` tool (passing `promp
 ### `quiet-display`
 - `quiet_status()` / `quiet_check()` — Inspect virtual display diagonal safety, Chrome 60fps rAF health, confined apps, and frontmost app integrity.
 - `quiet_start(url?, size?, profile?)` / `quiet_stop()` — Start or stop the persistent silent headful Chrome on the virtual display.
-- `quiet_launch_app(app, args?)` — Launch any macOS GUI app in the background (`open -g -j`) and immediately confine it to the virtual display.
+- `quiet_launch_app(app, args?, confine?)` — Launch any macOS GUI app with zero main-screen topmost pop-up using pre-armed `NSWorkspace.OpenConfiguration` + `AXObserver` launch-guard, framework frame-0 args, and cross-PID `watchdisp --bundle` confinement (or behind the active foreground window when `confine: false`).
+- `quiet_restart_app(target, confine?, args?)` — Atomically restart any macOS GUI app without stealing focus or popping to the top: pre-arms a cross-daemon anti-recall lease, cleanly exits the old PID, relaunches under a 15ms `AXObserver` + KVO launch shield, and maintains cross-PID bundle supervision (`quietwin audit` verifies 0 top-intrusion frames at 200Hz).
 - `quiet_confine_app(target)` / `quiet_release_app(target)` — Confine an already-running app to the virtual display or return its windows to the main screen.
 
 ### `quiet-browser`

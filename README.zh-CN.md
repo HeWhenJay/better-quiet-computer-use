@@ -145,7 +145,8 @@ cd ~/.gemini/config/plugins/quiet-computer-use
 ### `quiet-display`
 - `quiet_status()` / `quiet_check()`：检查虚拟屏斜对角安全坐标、静默 Chrome 60fps 渲染健康度、受控原生 App 列表及前台应用是否被干扰。
 - `quiet_start(url?, size?, profile?)` / `quiet_stop()`：启动或关闭虚拟屏上的常驻静默 headful Chrome 与虚拟显示器。
-- `quiet_launch_app(app, args?)`：通过 `open -g -j` 无焦点启动任意 macOS 应用并立即关入虚拟屏守护。
+- `quiet_launch_app(app, args?, confine?)`：基于预挂载 `NSWorkspace.OpenConfiguration` + `AXObserver` 启动护盾、框架首帧坐标参数与跨 PID `watchdisp --bundle` 守护，零置顶静默启动任意 macOS 应用至虚拟屏（传 `confine: false` 时静默启动在用户当前前台窗口之后）。
+- `quiet_restart_app(target, confine?, args?)`：原子零置顶静默重启任意 macOS 应用——先跨三端（`quietwin`/`QuietCursor`/`vdisplay`）预写防误召回租约、优雅退出旧 PID、在 15ms 高频护盾下静默重建新进程并维持跨 PID 续盯（支持 200Hz `quietwin audit` 实机验收主屏 0 置顶入侵）。
 - `quiet_confine_app(target)` / `quiet_release_app(target)`：将已运行应用搬入虚拟屏守护，或解除守护移回主屏。
 
 ### `quiet-browser`

@@ -31,7 +31,8 @@ description: Zero-intrusion silent macOS Computer Use and virtual-display GUI/br
 ### 2. `quiet-display`（右下对角防误入虚拟显示器 + 任意 App 静默沙盒）
 通过 `CGVirtualDisplay` 创建一块物理屏幕不显示的 1920x1080 虚拟屏，并自动放置在所有物理屏幕**右下对角偏移 `(maxRightX + 120, maxBottomY + 120)`**（与物理屏无共享边，用户甩鼠标绝不会滑进虚拟屏！）：
 - `quiet_status()` / `quiet_check()`：检查虚拟屏对角安全坐标、静默 Chrome 60fps 渲染健康度、受控原生 App 列表及最前窗口状态。
-- `quiet_launch_app(app, args?)`：用 `open -g -j` 不抢焦点启动任意 macOS 应用（如 `"Notes"`、`"Safari"`），立即将其窗口压入虚拟屏并启动 0.5 秒守护进程 `quietwin watchdisp`。
+- `quiet_launch_app(app, args?, confine?)`：通过预挂载 `NSWorkspace.OpenConfiguration` + `AXObserver` 15ms 启动护盾零置顶启动任意 macOS 应用并压入虚拟屏（传 `confine: false` 可静默启动在当前前台窗之后），同时启动跨 PID `watchdisp --bundle` 守护。
+- `quiet_restart_app(target, confine?, args?)`：原子零置顶静默重启任意应用（支持名称/PID/BundleID），预写三端防误召回租约、优雅退出旧 PID 并在护盾下静默重建，彻底杜绝重启跳到最上层抢焦点。
 - `quiet_confine_app(target)`：将已运行的 App（传 `pid` 或名称）搬离用户主屏、关进虚拟屏并持续守护新弹窗。
 - `quiet_release_app(target)`：解除守护并将窗口移回主屏。
 - `quiet_start()` / `quiet_stop()`：启动或关闭虚拟屏上的常驻静默 headful Chrome。
