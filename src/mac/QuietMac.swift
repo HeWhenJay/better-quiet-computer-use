@@ -1174,7 +1174,8 @@ let TOOLS: [[String: Any]] = [
         "inputSchema": [
             "type": "object",
             "properties": [
-                "ref": ["type": "string", "description": "Ref such as a12 or @a12 (optional when `pid`, `x`, `y` are given)"],
+                "ref": ["type": "string", "description": "Ref such as a12 / @a12 (from `tree`/`find`) or @v5 (from `perceive`), optional when `pid`, `x`, `y` are given"],
+                "capture_id": ["type": "string", "description": "Optional freshness capture_id from `perceive` to reject stale visual clicks"],
                 "pid": ["type": "number", "description": "Process id for direct coordinate click (when omitting `ref`)"],
                 "window": ["type": "number", "description": "Window index (0-based, default 0) for direct coordinate click"],
                 "x": ["type": "number", "description": "Target X coordinate (window-local by default, or screen Quartz when coord_space='screen')"],
@@ -1898,6 +1899,21 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
                 bounds: (step["bounds"] as? Bool) ?? true,
                 path: step["path"] as? String
             )
+        case "perceive", "parse_visual_regions":
+            let pid = stepPid(step)
+            let win = stepWin(step)
+            res = toolPerceive(
+                pid: pid,
+                windowIdx: win,
+                scope: (step["scope"] as? String) ?? "window",
+                includeIcons: (step["include_icons"] as? Bool) ?? true,
+                includeAX: (step["include_ax"] as? Bool) ?? true,
+                annotate: (step["annotate"] as? Bool) ?? true,
+                maxRegions: (step["max_regions"] as? NSNumber)?.intValue ?? 60,
+                backend: (step["backend"] as? String) ?? "native",
+                endpointOverride: (step["endpoint"] as? String) ?? "",
+                outputPath: step["path"] as? String
+            )
         default:
             res = "ERROR: unknown batch op '\(op)'"
         }
@@ -1969,7 +1985,8 @@ func toolPress(
     coordSpace: String = "window",
     button: String = "left",
     clickCount: Int = 1,
-    fallbackClick: Bool = true
+    fallbackClick: Bool = true,
+    captureId: String = ""
 ) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     let reqAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1994,6 +2011,14 @@ func toolPress(
         CursorBridge.shared.emit(kind: "press", rect: clickBox, point: globalPt, label: "\(btnLabel) @\(Int(globalPt.x)),\(Int(globalPt.y))", app: appName(pid), pid: pid, wid: winInfo.wid, winRect: wf)
         QuietBackgroundDispatcher.shared.postSilentClick(pid: pid, windowId: winInfo.wid, windowOrigin: wf.origin, globalPoint: globalPt, button: cgBtn, clickCount: clicks)
         return "ok: silent background \(cgBtn == .right ? "right-" : "")click(\(clicks)x) at (\(Int(globalPt.x)),\(Int(globalPt.y))) on \(appName(pid)) wid=\(winInfo.wid)"
+    }
+
+    // Path A2: Visual @vN region click from `perceive`
+    if trimmedRef.hasPrefix("@v") || (trimmedRef.hasPrefix("v") && Int(trimmedRef.dropFirst()) != nil) {
+        if let visRes = pressVisualRegion(trimmedRef, captureId: captureId, button: cgBtn, clickCount: clicks, forceCoord: reqAction.lowercased() == "click") {
+            return visRes
+        }
+        return "ERROR: unknown visual ref \(trimmedRef) — call `perceive` first"
     }
 
     if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
@@ -2974,7 +2999,8 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
             coordSpace: str("coord_space").isEmpty ? "window" : str("coord_space"),
             button: str("button").isEmpty ? "left" : str("button"),
             clickCount: num("click_count", 1),
-            fallbackClick: fallbackClick
+            fallbackClick: fallbackClick,
+            captureId: str("capture_id")
         )
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "set":
@@ -3044,6 +3070,9 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         if let extra = dispatchInputObserveTool(name, a) {
             return extra
         }
+        if let extra = dispatchPerceptionTool(name, a) {
+            return extra
+        }
         return textResult("ERROR: unknown tool \(name)", isError: true)
     }
 }
@@ -3063,12 +3092,12 @@ func handle(_ line: String) {
             "protocolVersion": protocolVersion,
             "capabilities": ["tools": ["listChanged": false]],
             "serverInfo": ["name": "quiet-mac", "version": "2.3.0"],
-            "instructions": "Zero-intrusion macOS Accessibility MCP. Loop: apps -> windows -> observe/tree -> press/set/key/hover/menu/scroll/clipboard/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
+            "instructions": "Zero-intrusion macOS Accessibility MCP. Loop: apps -> windows -> observe/perceive/tree -> press/set/key/hover/menu/scroll/clipboard/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
         ]])
     case "ping":
         send(["jsonrpc": "2.0", "id": id, "result": [:] as [String: Any]])
     case "tools/list":
-        send(["jsonrpc": "2.0", "id": id, "result": ["tools": TOOLS + INPUT_OBSERVE_TOOLS]])
+        send(["jsonrpc": "2.0", "id": id, "result": ["tools": TOOLS + INPUT_OBSERVE_TOOLS + PERCEPTION_TOOLS]])
     case "tools/call":
         let name = params["name"] as? String ?? ""
         let args = params["arguments"] as? [String: Any] ?? [:]
