@@ -84,11 +84,11 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 
 | Component | macOS Implementation | Windows Implementation | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`quiet-mac` / `quiet-win`** | `src/QuietMac.swift` → `bin/quiet-mac` (16 tools) | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe` (16 tools) | Symmetric native desktop Accessibility / UIA MCP server. |
-| **`quiet-cursor`** | `src/QuietCursor.swift` + `src/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | Click-through AI cursor overlay, status capsule, double-`ESC` abort, and multi-window live PiP. |
-| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/vdisplay.m` + `src/quietwin.swift` (8 tools) | `mcp/quiet-display-mcp.mjs` + `src/win/WindowSandbox/*.cs` (`bin/quietwin.exe`, 8 tools) | Diagonal `CGVirtualDisplay` / off-screen sandbox, Chrome/Edge switching, zero-intrusion app launch/restart & confinement. |
+| **`quiet-mac` / `quiet-win`** | `src/mac/QuietMac.swift` → `bin/quiet-mac` (16 tools) | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe` (16 tools) | Symmetric native desktop Accessibility / UIA MCP server. |
+| **`quiet-cursor`** | `src/mac/QuietCursor.swift` + `src/mac/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | Click-through AI cursor overlay, status capsule, double-`ESC` abort, and multi-window live PiP. |
+| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/mac/vdisplay.m` + `src/mac/quietwin.swift` (8 tools) | `mcp/quiet-display-mcp.mjs` + `src/win/WindowSandbox/*.cs` (`bin/quietwin.exe`, 8 tools) | Diagonal `CGVirtualDisplay` / off-screen sandbox, Chrome/Edge switching, zero-intrusion app launch/restart & confinement. |
 | **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` (14 tools) | `mcp/quiet-browser-mcp.mjs` (14 tools) | Zero-dependency CDP MCP server with trusted `click`, container `scroll`, smooth `drag`, `screenshot`, and 50-step `batch`. |
-| **`gemini-desktop`** *(macOS optional)* | `src/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp` (15 tools) | *Skipped automatically on Windows* | Native macOS `com.google.GeminiMacOS` silent controller with `NSMenu` virtual-display anti-top-intrusion shield. |
+| **`gemini-desktop`** *(macOS optional)* | `src/mac/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp` (15 tools) | *Skipped automatically on Windows* | Native macOS `com.google.GeminiMacOS` silent controller with `NSMenu` virtual-display anti-top-intrusion shield. |
 
 ```text
 better-quiet-computer-use/
@@ -99,12 +99,13 @@ better-quiet-computer-use/
 │   ├── quiet-computer-use/SKILL.md    # Cross-platform macOS & Windows guide
 │   └── gemini-desktop/SKILL.md        # [macOS only] Gemini Desktop MCP guide
 ├── src/
-│   ├── QuietMac.swift                 # [macOS] Native AX desktop MCP (16 tools)
-│   ├── QuietCursor.swift              # [macOS] Click-through cursor & status capsule
-│   ├── QuietPiP.swift                 # [macOS] ScreenCaptureKit multi-window PiP
-│   ├── quietwin.swift                 # [macOS] Zero-top launch/restart shield & confinement
-│   ├── vdisplay.m                     # [macOS] Diagonal CGVirtualDisplay daemon
-│   ├── GeminiDesktopMCP.swift         # [macOS optional] Gemini.app 15-tool MCP
+│   ├── mac/                           # [macOS] Zero-dependency Swift/ObjC native modules
+│   │   ├── QuietMac.swift             # Native AX desktop MCP (16 tools)
+│   │   ├── QuietCursor.swift          # Click-through cursor & status capsule
+│   │   ├── QuietPiP.swift             # ScreenCaptureKit multi-window PiP
+│   │   ├── quietwin.swift             # Zero-top launch/restart shield & confinement
+│   │   ├── vdisplay.m                 # Diagonal CGVirtualDisplay daemon
+│   │   └── GeminiDesktopMCP.swift     # [macOS optional] Gemini.app 15-tool MCP
 │   └── win/                           # [Windows] Zero-dependency C# native modules (csc.exe)
 │       ├── Common/                    # PerMonitorV2 manifest, Win32 P/Invoke, Named Pipe IPC
 │       ├── WindowSandbox/             # -> bin/quietwin.exe (off-screen sandbox & recall)

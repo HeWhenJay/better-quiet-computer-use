@@ -80,11 +80,11 @@
 
 | 组件 | macOS 实现 | Windows 实现 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| **`quiet-mac` / `quiet-win`** | `src/QuietMac.swift` → `bin/quiet-mac`（16 工具） | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe`（16 工具） | 双端对称原生桌面无障碍 / UIA MCP 服务。 |
-| **`quiet-cursor`** | `src/QuietCursor.swift` + `src/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | 穿透 AI 光标覆层、状态胶囊、被动双击 ESC 急停与多窗实况画中画。 |
-| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/vdisplay.m` + `src/quietwin.swift`（8 工具） | `mcp/quiet-display-mcp.mjs` + `src/win/WindowSandbox/*.cs`（`bin/quietwin.exe`，8 工具） | 斜对角虚拟屏 / 离屏沙盒、Chrome/Edge 切换、零置顶启动/原子重启与自动召回。 |
+| **`quiet-mac` / `quiet-win`** | `src/mac/QuietMac.swift` → `bin/quiet-mac`（16 工具） | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe`（16 工具） | 双端对称原生桌面无障碍 / UIA MCP 服务。 |
+| **`quiet-cursor`** | `src/mac/QuietCursor.swift` + `src/mac/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | 穿透 AI 光标覆层、状态胶囊、被动双击 ESC 急停与多窗实况画中画。 |
+| **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/mac/vdisplay.m` + `src/mac/quietwin.swift`（8 工具） | `mcp/quiet-display-mcp.mjs` + `src/win/WindowSandbox/*.cs`（`bin/quietwin.exe`，8 工具） | 斜对角虚拟屏 / 离屏沙盒、Chrome/Edge 切换、零置顶启动/原子重启与自动召回。 |
 | **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs`（14 工具） | `mcp/quiet-browser-mcp.mjs`（14 工具） | 零依赖可信 CDP 浏览器 MCP（`click`、`scroll`、`drag`、`screenshot`、`batch`、页内光标与画中画同步）。 |
-| **`gemini-desktop`** *(macOS 可选)* | `src/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp`（15 工具） | *Windows 自动跳过，零报错零干扰* | 原生 macOS `Gemini.app` 全能力静默 MCP + `NSMenu` 虚拟屏自动防置顶护盾。 |
+| **`gemini-desktop`** *(macOS 可选)* | `src/mac/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp`（15 工具） | *Windows 自动跳过，零报错零干扰* | 原生 macOS `Gemini.app` 全能力静默 MCP + `NSMenu` 虚拟屏自动防置顶护盾。 |
 
 ```text
 better-quiet-computer-use/
@@ -95,12 +95,13 @@ better-quiet-computer-use/
 │   ├── quiet-computer-use/SKILL.md    # macOS & Windows 跨平台技能指南
 │   └── gemini-desktop/SKILL.md        # [仅 macOS] Gemini Desktop 操控指南
 ├── src/
-│   ├── QuietMac.swift                 # [macOS] 原生 AX 桌面 MCP（16 工具）
-│   ├── QuietCursor.swift              # [macOS] 穿透光标、状态胶囊与双击 ESC 急停
-│   ├── QuietPiP.swift                 # [macOS] ScreenCaptureKit 多窗实况画中画
-│   ├── quietwin.swift                 # [macOS] 四层零置顶启动/重启护盾与虚拟屏守护
-│   ├── vdisplay.m                     # [macOS] 斜对角 CGVirtualDisplay 守护进程
-│   ├── GeminiDesktopMCP.swift         # [macOS 可选] 原生 Gemini.app 15 工具 MCP
+│   ├── mac/                           # [macOS] 零依赖 Swift/ObjC 原生模块
+│   │   ├── QuietMac.swift             # 原生 AX 桌面 MCP（16 工具）
+│   │   ├── QuietCursor.swift          # 穿透光标、状态胶囊与双击 ESC 急停
+│   │   ├── QuietPiP.swift             # ScreenCaptureKit 多窗实况画中画
+│   │   ├── quietwin.swift             # 四层零置顶启动/重启护盾与虚拟屏守护
+│   │   ├── vdisplay.m                 # 斜对角 CGVirtualDisplay 守护进程
+│   │   └── GeminiDesktopMCP.swift     # [macOS 可选] 原生 Gemini.app 15 工具 MCP
 │   └── win/                           # [Windows] 零依赖 C# 原生模块（内置 csc.exe 编译）
 │       ├── Common/                    # PerMonitorV2 清单、Win32 P/Invoke、命名管道客户端
 │       ├── WindowSandbox/             # -> bin/quietwin.exe（屏外沙盒启动、双边沿任务栏召回）

@@ -17,7 +17,7 @@ swiftc -O \
   -framework AppKit \
   -framework CoreGraphics \
   -framework Vision \
-  "$ROOT_DIR/src/QuietMac.swift" \
+  "$ROOT_DIR/src/mac/QuietMac.swift" \
   -o "$OUT_DIR/quiet-mac"
 
 echo "[build] Compiling quiet-cursor + PiP (Swift -> $OUT_DIR/quiet-cursor)..."
@@ -28,8 +28,8 @@ swiftc -O -parse-as-library \
   -framework CoreGraphics \
   -framework QuartzCore \
   -framework ScreenCaptureKit \
-  "$ROOT_DIR/src/QuietCursor.swift" \
-  "$ROOT_DIR/src/QuietPiP.swift" \
+  "$ROOT_DIR/src/mac/QuietCursor.swift" \
+  "$ROOT_DIR/src/mac/QuietPiP.swift" \
   -o "$OUT_DIR/quiet-cursor"
 
 echo "[build] Compiling quietwin (Swift -> $OUT_DIR/quietwin)..."
@@ -38,7 +38,7 @@ swiftc -O \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
-  "$ROOT_DIR/src/quietwin.swift" \
+  "$ROOT_DIR/src/mac/quietwin.swift" \
   -o "$OUT_DIR/quietwin"
 
 echo "[build] Compiling gemini-desktop-mcp (Swift -> $OUT_DIR/gemini-desktop-mcp)..."
@@ -48,7 +48,7 @@ swiftc -O \
   -framework AppKit \
   -framework CoreGraphics \
   -framework Vision \
-  "$ROOT_DIR/src/GeminiDesktopMCP.swift" \
+  "$ROOT_DIR/src/mac/GeminiDesktopMCP.swift" \
   -o "$OUT_DIR/gemini-desktop-mcp"
 
 echo "[build] Compiling vdisplay (Objective-C -> $OUT_DIR/vdisplay)..."
@@ -57,7 +57,7 @@ clang -O2 -fobjc-arc \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
-  "$ROOT_DIR/src/vdisplay.m" \
+  "$ROOT_DIR/src/mac/vdisplay.m" \
   -o "$OUT_DIR/vdisplay"
 
 chmod +x "$OUT_DIR/quiet-mac" "$OUT_DIR/quiet-cursor" "$OUT_DIR/quietwin" "$OUT_DIR/gemini-desktop-mcp" "$OUT_DIR/vdisplay" "$ROOT_DIR/mcp/run-node.sh"
