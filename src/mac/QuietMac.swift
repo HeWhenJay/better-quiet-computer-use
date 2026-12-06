@@ -1296,13 +1296,16 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "control",
-        "description": "Manage safety controls: check status, trigger/clear cross-process emergency stop (`abort` / `resume`), or manage sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`).",
+        "description": "Manage safety controls: check status, trigger/clear cross-process emergency stop (`abort` / `resume`), manage sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`), or manage the high-risk VM isolation gate (`risk_status` / `confirm_risk` / `clear_risk_grants` / `risk_guard_on` / `risk_guard_off`).",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "action": ["type": "string", "description": "status (default) | abort | resume | allow_app | block_app | guard_on | guard_off"],
-                "reason": ["type": "string", "description": "Optional reason when action=abort"],
+                "action": ["type": "string", "description": "status (default) | abort | resume | allow_app | block_app | guard_on | guard_off | risk_status | confirm_risk | clear_risk_grants | risk_guard_on | risk_guard_off"],
+                "reason": ["type": "string", "description": "Optional reason when action=abort or confirm_risk"],
                 "target": ["type": "string", "description": "Bundle ID or app name when action=allow_app or block_app"],
+                "decision": ["type": "string", "description": "User decision when action=confirm_risk: host | vm"],
+                "scope": ["type": "string", "description": "Risk scope when action=confirm_risk: installer | system_settings | terminal_exec | all"],
+                "ttl_minutes": ["type": "number", "description": "Grant validity in minutes for action=confirm_risk (default 60)"],
             ],
         ],
     ],
@@ -1942,6 +1945,7 @@ func toolPress(
     if let cx = x, let cy = y, trimmedRef.isEmpty {
         guard pid > 0 else { return "ERROR: pid is required for coordinate press (pass `pid` + `x` + `y`, or pass `ref`)" }
         if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
+        if let err = RiskIsolationGuard.shared.checkMutatingAction(pid: pid, action: "press") { return err }
         let winInfo = resolveWindowIdAndFrame(pid, windowIdx: window)
         guard winInfo.wid > 0, let wf = winInfo.frame else {
             return "ERROR: could not resolve target window for pid \(pid) window \(window)"
@@ -1955,6 +1959,8 @@ func toolPress(
     }
 
     if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
+    if let rp = refPids[ref.replacingOccurrences(of: "@", with: "")], rp > 0,
+       let err = RiskIsolationGuard.shared.checkMutatingAction(pid: rp, action: "press") { return err }
     guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first (or pass `pid`, `x`, `y`)" }
 
     let cleanRef = ref.replacingOccurrences(of: "@", with: "")
@@ -2088,6 +2094,8 @@ func axValuesEquivalent(_ got: String, _ expected: String) -> Bool {
 func toolSet(_ ref: String, text: String, autoFallback: Bool = true, expect: String = "", strictVerify: Bool = false) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     if let err = SafetyControl.shared.sensitiveBlockError(ref: ref) { return err }
+    if let rp = refPids[ref.replacingOccurrences(of: "@", with: "")], rp > 0,
+       let err = RiskIsolationGuard.shared.checkMutatingAction(pid: rp, action: "set", textPayload: text) { return err }
     guard let el = resolve(ref) else { return "ERROR: unknown ref \(ref) - call `tree` or `find` first" }
 
     let cleanRef = ref.replacingOccurrences(of: "@", with: "")
@@ -2200,6 +2208,7 @@ func toolMenu(_ pid: pid_t, clickPath: String) -> String {
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
     let trimmedCheck = clickPath.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmedCheck.isEmpty, let err = SafetyControl.shared.abortErrorIfActive() { return err }
+    if !trimmedCheck.isEmpty, let err = RiskIsolationGuard.shared.checkMutatingAction(pid: pid, action: "menu:\(trimmedCheck)") { return err }
     if !AXIsProcessTrusted() {
         return "ERROR: Accessibility permission NOT granted."
     }
@@ -2860,6 +2869,9 @@ func toolControl(_ a: [String: Any]) -> String {
         safety.guardEnabled = false
         return "ok: sensitive-app guard disabled"
     default:
+        if let riskRes = RiskIsolationGuard.shared.handleControlAction(action, args: a) {
+            return riskRes
+        }
         return safety.statusSummary()
     }
 }
@@ -3027,17 +3039,22 @@ func handle(_ line: String) {
     }
 }
 
-signal(SIGPIPE, SIG_IGN)
+@main
+enum QuietMacEntry {
+    static func main() {
+        signal(SIGPIPE, SIG_IGN)
 
-if CommandLine.arguments.contains("--selftest") {
-    print(toolInfo(prompt: false))
-    print("---")
-    print(toolApps())
-    exit(0)
-}
+        if CommandLine.arguments.contains("--selftest") {
+            print(toolInfo(prompt: false))
+            print("---")
+            print(toolApps())
+            exit(0)
+        }
 
-logErr("ready (accessibility=\(AXIsProcessTrusted()))")
-while let line = readLine(strippingNewline: true) {
-    let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !t.isEmpty { handle(t) }
+        logErr("ready (accessibility=\(AXIsProcessTrusted()))")
+        while let line = readLine(strippingNewline: true) {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { handle(t) }
+        }
+    }
 }
