@@ -20,6 +20,7 @@ swiftc -O -parse-as-library \
   "$ROOT_DIR/src/mac/QuietMac.swift" \
   "$ROOT_DIR/src/mac/QuietMacInputObserve.swift" \
   "$ROOT_DIR/src/mac/QuietPerception.swift" \
+  "$ROOT_DIR/src/mac/QuietRecorder.swift" \
   -o "$OUT_DIR/quiet-mac"
 
 echo "[build] Compiling quiet-cursor + PiP (Swift -> $OUT_DIR/quiet-cursor)..."
