@@ -2871,7 +2871,7 @@ var protocolVersion = "2024-11-05"
 
 func send(_ obj: [String: Any]) { writeLine(obj) }
 
-func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
+func executeCoreTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
     func num(_ k: String, _ d: Int) -> Int { (a[k] as? NSNumber).map { $0.intValue } ?? d }
     func dbl(_ k: String) -> Double? { (a[k] as? NSNumber)?.doubleValue }
     func str(_ k: String) -> String { (a[k] as? String) ?? "" }
@@ -2993,8 +2993,23 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         let r = toolPiP(a)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     default:
+        if let extra = dispatchRecorderTool(name, a) {
+            return extra
+        }
         return textResult("ERROR: unknown tool \(name)", isError: true)
     }
+}
+
+func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let res = executeCoreTool(name, a)
+    if TrajectoryRecorder.shared.isRecording {
+        let elapsed = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        let isErr = (res["isError"] as? Bool) ?? false
+        let txt = ((res["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+        TrajectoryRecorder.shared.recordToolExecution(tool: name, args: a, resultText: txt, isError: isErr, elapsedMs: elapsed)
+    }
+    return res
 }
 
 func handle(_ line: String) {
@@ -3011,13 +3026,13 @@ func handle(_ line: String) {
         send(["jsonrpc": "2.0", "id": id, "result": [
             "protocolVersion": protocolVersion,
             "capabilities": ["tools": ["listChanged": false]],
-            "serverInfo": ["name": "quiet-mac", "version": "2.0.0"],
-            "instructions": "Zero-intrusion macOS Accessibility MCP. Loop: apps -> windows -> tree -> press/set/menu/scroll/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
+            "serverInfo": ["name": "quiet-mac", "version": "2.3.0"],
+            "instructions": "Zero-intrusion macOS Accessibility MCP. Loop: apps -> windows -> tree -> press/set/menu/scroll/shot/record/replay. Never raises windows, steals focus, or touches physical mouse/keyboard.",
         ]])
     case "ping":
         send(["jsonrpc": "2.0", "id": id, "result": [:] as [String: Any]])
     case "tools/list":
-        send(["jsonrpc": "2.0", "id": id, "result": ["tools": TOOLS]])
+        send(["jsonrpc": "2.0", "id": id, "result": ["tools": TOOLS + RECORDER_TOOLS]])
     case "tools/call":
         let name = params["name"] as? String ?? ""
         let args = params["arguments"] as? [String: Any] ?? [:]
@@ -3027,17 +3042,23 @@ func handle(_ line: String) {
     }
 }
 
-signal(SIGPIPE, SIG_IGN)
+@main
+enum QuietMacEntry {
+    static func main() {
+        signal(SIGPIPE, SIG_IGN)
 
-if CommandLine.arguments.contains("--selftest") {
-    print(toolInfo(prompt: false))
-    print("---")
-    print(toolApps())
-    exit(0)
-}
+        if CommandLine.arguments.contains("--selftest") {
+            print(toolInfo(prompt: false))
+            print("---")
+            print(toolApps())
+            exit(0)
+        }
 
-logErr("ready (accessibility=\(AXIsProcessTrusted()))")
-while let line = readLine(strippingNewline: true) {
-    let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !t.isEmpty { handle(t) }
+        _ = TrajectoryRecorder.shared
+        logErr("ready (accessibility=\(AXIsProcessTrusted()))")
+        while let line = readLine(strippingNewline: true) {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { handle(t) }
+        }
+    }
 }
