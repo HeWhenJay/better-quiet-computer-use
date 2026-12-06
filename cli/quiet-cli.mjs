@@ -1,0 +1,318 @@
+#!/usr/bin/env node
+/**
+ * quiet-cli.mjs
+ * Branch: feat/cli-and-sdk
+ *
+ * Unified zero-dependency CLI for `quiet-computer-use`.
+ * Provides Cua-style `call` & convenience subcommands across all local MCP
+ * servers (mac/win, display, browser, vm, gemini) plus one-command MCP config
+ * export for Antigravity, Claude Code, Cursor, and Codex.
+ */
+
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = dirname(__dirname);
+const IS_MAC = process.platform === "darwin";
+const IS_WIN = process.platform === "win32";
+
+export function resolveServerSpec(serverName, rootDir = PLUGIN_ROOT) {
+  const key = String(serverName || "mac").trim().toLowerCase();
+  const runNode = join(rootDir, "mcp", "run-node.sh");
+  const nodeExec = IS_WIN ? process.execPath : "/bin/sh";
+
+  const map = {
+    mac: {
+      name: "quiet-mac",
+      command: join(rootDir, "bin", IS_WIN ? "quiet-win.exe" : "quiet-mac"),
+      args: [],
+    },
+    desktop: {
+      name: IS_WIN ? "quiet-win" : "quiet-mac",
+      command: join(rootDir, "bin", IS_WIN ? "quiet-win.exe" : "quiet-mac"),
+      args: [],
+    },
+    win: {
+      name: "quiet-win",
+      command: join(rootDir, "bin", "quiet-win.exe"),
+      args: [],
+    },
+    display: {
+      name: "quiet-display",
+      command: nodeExec,
+      args: IS_WIN ? [join(rootDir, "mcp", "quiet-display-mcp.mjs")] : [runNode, join(rootDir, "mcp", "quiet-display-mcp.mjs")],
+    },
+    browser: {
+      name: "quiet-browser",
+      command: nodeExec,
+      args: IS_WIN ? [join(rootDir, "mcp", "quiet-browser-mcp.mjs")] : [runNode, join(rootDir, "mcp", "quiet-browser-mcp.mjs")],
+      env: { PI_BROWSER_HEADLESS: "0", PI_BROWSER_QUIET: "1" },
+    },
+    vm: {
+      name: "quiet-vm",
+      command: nodeExec,
+      args: IS_WIN ? [join(rootDir, "mcp", "quiet-vm-mcp.mjs")] : [runNode, join(rootDir, "mcp", "quiet-vm-mcp.mjs")],
+    },
+    gemini: {
+      name: "gemini-desktop",
+      command: join(rootDir, "bin", "gemini-desktop-mcp"),
+      args: [],
+    },
+  };
+  const spec = map[key];
+  if (!spec) throw new Error(`Unknown server '${serverName}' (use desktop|mac|display|browser|vm|gemini)`);
+  return spec;
+}
+
+export async function invokeMcpOnce(serverName, method, params = {}, { timeoutMs = 25000, rootDir = PLUGIN_ROOT } = {}) {
+  const spec = resolveServerSpec(serverName, rootDir);
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(spec.command, spec.args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, ...(spec.env || {}) },
+    });
+    const rl = createInterface({ input: child.stdout });
+    const pending = new Map();
+    let stderrBuf = "";
+    child.stderr.on("data", (d) => {
+      stderrBuf += d.toString();
+    });
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+      reject(new Error(`MCP call timed out after ${timeoutMs}ms (${spec.name} ${method})`));
+    }, timeoutMs);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      rl.close();
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    };
+
+    rl.on("line", (line) => {
+      const s = line.trim();
+      if (!s) return;
+      let msg;
+      try {
+        msg = JSON.parse(s);
+      } catch {
+        return;
+      }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const cb = pending.get(msg.id);
+        pending.delete(msg.id);
+        cb(msg);
+      }
+    });
+
+    child.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+
+    const sendReq = (id, m, p) =>
+      new Promise((res) => {
+        pending.set(id, res);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: m, params: p }) + "\n");
+      });
+
+    (async () => {
+      try {
+        await sendReq(1, "initialize", { protocolVersion: "2025-11-25" });
+        const resp = await sendReq(2, method, params);
+        cleanup();
+        if (resp.error) {
+          reject(new Error(resp.error.message || JSON.stringify(resp.error)));
+        } else {
+          resolvePromise(resp.result);
+        }
+      } catch (e) {
+        cleanup();
+        reject(new Error(`${e.message}${stderrBuf ? `\nstderr: ${stderrBuf.trim()}` : ""}`));
+      }
+    })();
+  });
+}
+
+function buildExportConfig(target, { withGemini = false, withVm = true } = {}) {
+  const desktopKey = IS_WIN ? "quiet-win" : "quiet-mac";
+  const servers = {};
+  servers[desktopKey] = {
+    command: join(PLUGIN_ROOT, "bin", IS_WIN ? "quiet-win.exe" : "quiet-mac"),
+  };
+  const makeNodeEntry = (scriptName, extraEnv = null) => {
+    const scriptPath = join(PLUGIN_ROOT, "mcp", scriptName);
+    const entry = IS_WIN
+      ? { command: "node", args: [scriptPath] }
+      : { command: "/bin/sh", args: [join(PLUGIN_ROOT, "mcp", "run-node.sh"), scriptPath] };
+    if (extraEnv) entry.env = extraEnv;
+    return entry;
+  };
+  servers["quiet-display"] = makeNodeEntry("quiet-display-mcp.mjs");
+  servers["quiet-browser"] = makeNodeEntry("quiet-browser-mcp.mjs", {
+    PI_BROWSER_HEADLESS: "0",
+    PI_BROWSER_QUIET: "1",
+  });
+  if (withVm && IS_MAC) {
+    servers["quiet-vm"] = makeNodeEntry("quiet-vm-mcp.mjs");
+  }
+  if (withGemini && IS_MAC) {
+    servers["gemini-desktop"] = {
+      command: join(PLUGIN_ROOT, "bin", "gemini-desktop-mcp"),
+    };
+  }
+
+  const t = String(target || "claude-code").toLowerCase();
+  if (t === "codex") {
+    const lines = ["# Paste into ~/.codex/config.toml"];
+    for (const [k, v] of Object.entries(servers)) {
+      lines.push(`\n[mcp_servers."${k}"]`);
+      lines.push(`command = ${JSON.stringify(v.command)}`);
+      if (v.args && v.args.length) lines.push(`args = ${JSON.stringify(v.args)}`);
+      if (v.env) {
+        lines.push(`[mcp_servers."${k}".env]`);
+        for (const [ek, ev] of Object.entries(v.env)) {
+          lines.push(`${ek} = ${JSON.stringify(ev)}`);
+        }
+      }
+    }
+    return lines.join("\n");
+  }
+  return JSON.stringify({ mcpServers: servers }, null, 2);
+}
+
+function printResult(res) {
+  if (res && Array.isArray(res.content)) {
+    for (const item of res.content) {
+      if (item.type === "text") console.log(item.text);
+    }
+    if (res.isError) process.exitCode = 1;
+    return;
+  }
+  console.log(JSON.stringify(res, null, 2));
+}
+
+function usage() {
+  console.log(`quiet-cli — Unified CLI for quiet-computer-use
+
+Usage:
+  quiet-cli tools [desktop|display|browser|vm|gemini]
+  quiet-cli call <server> <tool> ['{"arg":"value"}']
+  quiet-cli apps
+  quiet-cli windows <pid>
+  quiet-cli observe <pid> [windowIdx]
+  quiet-cli perceive <pid> [windowIdx]
+  quiet-cli key <pid> <hotkey-or-key>
+  quiet-cli clipboard [read|types|snapshot|restore]
+  quiet-cli host-tabs [all|chrome|safari]
+  quiet-cli vm-status
+  quiet-cli vm-risk "<task description>"
+  quiet-cli export-config --target <claude-code|cursor|codex|antigravity> [--with-gemini] [--no-vm]
+`);
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const cmd = argv[0];
+  if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
+    usage();
+    return;
+  }
+
+  if (cmd === "export-config") {
+    const tIdx = argv.indexOf("--target");
+    const target = tIdx >= 0 && argv[tIdx + 1] ? argv[tIdx + 1] : "claude-code";
+    const withGemini = argv.includes("--with-gemini") || existsSync("/Applications/Gemini.app");
+    const withVm = !argv.includes("--no-vm");
+    console.log(buildExportConfig(target, { withGemini, withVm }));
+    return;
+  }
+
+  if (cmd === "tools") {
+    const srv = argv[1] || "desktop";
+    const res = await invokeMcpOnce(srv, "tools/list", {});
+    const names = (res.tools || []).map((t) => `${t.name} — ${String(t.description || "").slice(0, 90)}`);
+    console.log(`${srv} (${names.length} tools):\n` + names.map((x) => "  " + x).join("\n"));
+    return;
+  }
+
+  if (cmd === "call") {
+    const srv = argv[1];
+    const tool = argv[2];
+    const rawArgs = argv[3] || "{}";
+    if (!srv || !tool) throw new Error("Usage: quiet-cli call <server> <tool> ['{\"k\":\"v\"}']");
+    const parsedArgs = JSON.parse(rawArgs);
+    const res = await invokeMcpOnce(srv, "tools/call", { name: tool, arguments: parsedArgs });
+    printResult(res);
+    return;
+  }
+
+  if (cmd === "apps") {
+    printResult(await invokeMcpOnce("desktop", "tools/call", { name: "apps", arguments: {} }));
+    return;
+  }
+  if (cmd === "windows") {
+    const pid = Number(argv[1]);
+    if (!pid) throw new Error("Usage: quiet-cli windows <pid>");
+    printResult(await invokeMcpOnce("desktop", "tools/call", { name: "windows", arguments: { pid } }));
+    return;
+  }
+  if (cmd === "observe") {
+    const pid = Number(argv[1]);
+    if (!pid) throw new Error("Usage: quiet-cli observe <pid> [window]");
+    const win = Number(argv[2] || 0);
+    printResult(await invokeMcpOnce("desktop", "tools/call", { name: "observe", arguments: { pid, window: win } }));
+    return;
+  }
+  if (cmd === "perceive") {
+    const pid = Number(argv[1]);
+    if (!pid) throw new Error("Usage: quiet-cli perceive <pid> [window]");
+    const win = Number(argv[2] || 0);
+    printResult(await invokeMcpOnce("desktop", "tools/call", { name: "perceive", arguments: { pid, window: win } }));
+    return;
+  }
+  if (cmd === "key") {
+    const pid = Number(argv[1]);
+    const chord = argv[2] || "";
+    if (!pid || !chord) throw new Error("Usage: quiet-cli key <pid> <key-or-hotkey>");
+    printResult(await invokeMcpOnce("desktop", "tools/call", { name: "key", arguments: { pid, hotkey: chord } }));
+    return;
+  }
+  if (cmd === "clipboard") {
+    const action = argv[1] || "read";
+    printResult(await invokeMcpOnce("desktop", "tools/call", { name: "clipboard", arguments: { action } }));
+    return;
+  }
+  if (cmd === "host-tabs") {
+    const browser = argv[1] || "all";
+    printResult(await invokeMcpOnce("browser", "tools/call", { name: "host_tabs", arguments: { browser } }));
+    return;
+  }
+  if (cmd === "vm-status") {
+    printResult(await invokeMcpOnce("vm", "tools/call", { name: "vm_status", arguments: {} }));
+    return;
+  }
+  if (cmd === "vm-risk") {
+    const task = argv.slice(1).join(" ");
+    if (!task) throw new Error('Usage: quiet-cli vm-risk "<task description>"');
+    printResult(await invokeMcpOnce("vm", "tools/call", { name: "vm_assess_risk", arguments: { task } }));
+    return;
+  }
+
+  throw new Error(`Unknown command '${cmd}'. Run 'quiet-cli --help'.`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  main().catch((err) => {
+    console.error(`[quiet-cli] ERROR: ${err.message}`);
+    process.exit(1);
+  });
+}

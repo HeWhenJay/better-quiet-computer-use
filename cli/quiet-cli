@@ -1,0 +1,4 @@
+#!/bin/sh
+DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$DIR/.." && pwd)
+exec /bin/sh "$ROOT/mcp/run-node.sh" "$ROOT/cli/quiet-cli.mjs" "$@"

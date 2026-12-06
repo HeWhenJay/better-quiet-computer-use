@@ -1,0 +1,9 @@
+{
+  "name": "quiet-computer-use-sdk",
+  "version": "2.3.0",
+  "description": "Zero-dependency TypeScript/ESM SDK for quiet-computer-use (Cua-compatible style + silent macOS/Windows extensions)",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "license": "MIT"
+}
