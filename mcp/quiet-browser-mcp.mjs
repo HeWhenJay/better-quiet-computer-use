@@ -33,6 +33,14 @@ import {
   isInternalModalDialogUrl,
   dismissBuiltinBrowserDialogs as dismissPortDialogs,
 } from "./platform.mjs";
+import {
+  HOST_BROWSERS,
+  normalizeBrowserId,
+  detectRunningHostBrowsers,
+  probeHostCdp,
+  listHostBrowserTabs,
+  executeHostBrowserAction,
+} from "./host-browser-bridge.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROFILE =
@@ -1473,8 +1481,81 @@ const TOOLS = [
     },
   },
   {
+    name: "host_tabs",
+    description:
+      "Extension-free, zero-focus-theft listing of all open windows & tabs in your everyday running macOS browsers (Google Chrome, Safari, Edge, Brave), plus live local CDP availability probe. Never launches closed browsers or raises any window.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        browser: {
+          type: "string",
+          description: "all (default) | chrome | safari | edge | brave",
+        },
+      },
+    },
+  },
+  {
+    name: "attach_host_browser",
+    description:
+      "Explicitly switch between default isolated sandbox mode (`mode:'sandbox'`) and attaching to your everyday running host browser (`mode:'host'`). When a local CDP endpoint is active (e.g. Chrome `DevToolsActivePort` or explicit `cdp_port`), hot-attaches full trusted CDP tools (`snapshot`/`click`/`scroll`/`drag`); otherwise binds silent zero-restart Apple Events mode (`host_eval`) without touching your running browser.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["sandbox", "host"],
+          description: "sandbox (default isolated quiet-display browser) | host (explicitly attach to everyday browser)",
+        },
+        browser: {
+          type: "string",
+          description: "Host browser when mode='host': chrome (default) | safari | edge | brave",
+        },
+        cdp_port: {
+          type: "number",
+          description: "Optional explicit local CDP port of a running host Chromium browser",
+        },
+        url_match: {
+          type: "string",
+          description: "Optional URL substring to auto-focus/select matching tab after CDP attach",
+        },
+        window_index: {
+          type: "number",
+          description: "0-based window index for Apple Events binding (default 0)",
+        },
+        tab_index: {
+          type: "number",
+          description: "0-based tab index for Apple Events binding (default active tab)",
+        },
+      },
+      required: ["mode"],
+    },
+  },
+  {
+    name: "host_eval",
+    description:
+      "Silently inspect or interact with a tab in your already-running everyday Chrome/Safari/Edge/Brave browser without restarting it or stealing focus (`read_text` | `activate_tab` | `navigate` | `eval`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        browser: {
+          type: "string",
+          description: "chrome | safari | edge | brave (defaults to attached host browser or chrome)",
+        },
+        window_index: { type: "number", description: "0-based window index (default 0)" },
+        tab_index: { type: "number", description: "0-based tab index (omit for active tab)" },
+        action: {
+          type: "string",
+          enum: ["read_text", "eval", "navigate", "activate_tab"],
+          description: "read_text (default) | eval | navigate | activate_tab",
+        },
+        expression: { type: "string", description: "JavaScript expression when action='eval'" },
+        url: { type: "string", description: "Target URL when action='navigate'" },
+      },
+    },
+  },
+  {
     name: "quit",
-    description: "Close Chrome/Edge entirely (stops the browser this server launched).",
+    description: "Close sandbox Chrome/Edge (or cleanly detach without closing if attached to host everyday browser).",
     inputSchema: { type: "object", properties: {} },
   },
 ];
@@ -1968,9 +2049,133 @@ async function executeScreenshot(args = {}) {
 }
 
 async function callTool(name, args = {}) {
-  if (name !== "quit" && name !== "tabs" && name !== "snapshot") {
+  if (name !== "quit" && name !== "tabs" && name !== "snapshot" && name !== "host_tabs") {
     checkEmergencyStop(name);
   }
+
+  // Extension-free everyday host browser tools (never spin up sandbox Chrome unnecessarily)
+  if (name === "host_tabs") {
+    const res = await listHostBrowserTabs({
+      browser: args.browser || "all",
+      httpJsonFn: httpJson,
+    });
+    return json({
+      ...res,
+      currentMode: state.attachedMode || "sandbox",
+      hostTarget: state.hostTarget || null,
+    });
+  }
+
+  if (name === "attach_host_browser") {
+    const mode = String(args.mode || "sandbox").trim().toLowerCase();
+    if (mode === "sandbox") {
+      if (state.attachedMode === "host-cdp" && state.cdp) {
+        try {
+          state.cdp.ws.close();
+        } catch {}
+        state.cdp = null;
+        state.port = null;
+        state.sessions.clear();
+        state.active = null;
+      }
+      state.attachedMode = "sandbox";
+      state.hostTarget = null;
+      return json({
+        ok: true,
+        mode: "sandbox",
+        message: "Returned to default isolated sandbox quiet-browser mode (host browser untouched).",
+      });
+    }
+
+    if (mode !== "host") {
+      throw new Error(`Invalid mode '${mode}' (expected 'sandbox' or 'host')`);
+    }
+
+    const bid = normalizeBrowserId(args.browser || "chrome");
+    const spec = HOST_BROWSERS[bid];
+    if (!spec) {
+      throw new Error(`Unsupported host browser '${args.browser}' (use chrome|safari|edge|brave)`);
+    }
+    const running = await detectRunningHostBrowsers();
+    if (!running.some((b) => b.id === bid)) {
+      throw new Error(`${spec.appName} is not currently running (will not auto-launch host browser).`);
+    }
+
+    // 1. Check if full trusted local CDP is already available on the host browser
+    const cdp = await probeHostCdp(spec, httpJson, args.cdp_port || null);
+    if (cdp && cdp.wsUrl) {
+      if (state.cdp) {
+        try {
+          state.cdp.ws.close();
+        } catch {}
+      }
+      const ws = await connectWs(cdp.wsUrl, 5000);
+      state.port = cdp.port;
+      state.proc = null; // Never own or terminate user's everyday browser process
+      await finishAttach(ws);
+      state.attachedMode = "host-cdp";
+      state.hostTarget = {
+        browser: bid,
+        appName: spec.appName,
+        transport: "cdp",
+        cdpPort: cdp.port,
+        cdpSource: cdp.source,
+      };
+      const tabs = await listTabs();
+      let selectedTab = null;
+      if (args.url_match) {
+        const needle = String(args.url_match).toLowerCase();
+        const hit = tabs.find((t) => String(t.url || "").toLowerCase().includes(needle));
+        if (hit) {
+          await attach(hit.targetId, true);
+          selectedTab = { title: hit.title, url: hit.url };
+        }
+      }
+      return json({
+        ok: true,
+        mode: "host-cdp",
+        browser: bid,
+        cdpPort: cdp.port,
+        cdpSource: cdp.source,
+        tabsCount: tabs.length,
+        selectedTab,
+        message: `Hot-attached full trusted CDP to running ${spec.appName} (port ${cdp.port}). Standard snapshot/click/scroll/drag tools now target your host browser; call attach_host_browser(mode:'sandbox') to detach safely.`,
+      });
+    }
+
+    // 2. Graceful zero-restart fallback: bind Apple Events silent mode
+    state.attachedMode = "host-applescript";
+    state.hostTarget = {
+      browser: bid,
+      appName: spec.appName,
+      transport: "applescript",
+      window_index: Number(args.window_index || 0),
+      tab_index: args.tab_index != null ? Number(args.tab_index) : null,
+    };
+    return json({
+      ok: true,
+      mode: "host-applescript",
+      browser: bid,
+      target: state.hostTarget,
+      cdpAvailable: false,
+      message: `Bound ${spec.appName} in zero-restart silent Apple Events mode (no local CDP port exposed). Use \`host_tabs\` and \`host_eval\` to inspect/navigate/eval tabs silently without disturbing your browser. For full CDP snapshot/click, enable chrome://inspect/#remote-debugging or launch with --remote-debugging-port=0.`,
+    });
+  }
+
+  if (name === "host_eval") {
+    const bound = state.hostTarget || {};
+    const res = await executeHostBrowserAction({
+      browser: args.browser || bound.browser || "chrome",
+      window_index: args.window_index != null ? args.window_index : (bound.window_index || 0),
+      tab_index: args.tab_index !== undefined ? args.tab_index : bound.tab_index,
+      action: args.action || "read_text",
+      expression: args.expression || "",
+      url: args.url || "",
+    });
+    if (!res.ok) throw new Error(res.error || "host_eval failed");
+    return json(res);
+  }
+
   if (name !== "quit") await ensureBrowser();
 
   switch (name) {
@@ -2119,6 +2324,19 @@ async function callTool(name, args = {}) {
     case "screenshot":
       return executeScreenshot(args);
     case "quit": {
+      // Safety guard: never terminate user's everyday host browser on quit!
+      if (state.attachedMode === "host-cdp" || state.attachedMode === "host-applescript") {
+        try {
+          state.cdp && state.cdp.ws.close();
+        } catch {}
+        state.cdp = null;
+        state.port = null;
+        state.sessions.clear();
+        state.active = null;
+        state.attachedMode = "sandbox";
+        state.hostTarget = null;
+        return text("detached from host everyday browser safely (browser left running)");
+      }
       try {
         if (state.cdp) await state.cdp.send("Browser.close").catch(() => {});
       } catch {}
