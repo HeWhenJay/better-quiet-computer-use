@@ -1,0 +1,11 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quiet-computer-use"
+version = "2.3.0"
+description = "Zero-dependency Python SDK for quiet-computer-use (Cua-compatible style + silent macOS/Windows extensions)"
+requires-python = ">=3.9"
+dependencies = []
+license = { text = "MIT" }
