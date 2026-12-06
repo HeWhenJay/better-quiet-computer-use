@@ -1263,17 +1263,17 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "shot",
-        "description": "Silently capture a single background or virtual-display window by window ID (`screencapture -x -o -l <wid>`) without raising it. Optionally runs local macOS Vision OCR (`ocr:true`) or returns bounding boxes (`ocr_boxes:true`).",
+        "description": "Silently capture a single background or virtual-display window (`scope:'window'`, default) or the full primary desktop (`scope:'desktop'`) without raising windows. Registers a `capture_id` and optionally runs local macOS Vision OCR (`ocr:true`) or returns bounding boxes (`ocr_boxes:true`).",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "pid": ["type": "number", "description": "Process id from `apps`"],
+                "scope": ["type": "string", "description": "window (default: single window by pid) | desktop (full primary display)"],
+                "pid": ["type": "number", "description": "Process id from `apps` (required when scope='window')"],
                 "window": ["type": "number", "description": "Window index (0-based), default 0"],
-                "path": ["type": "string", "description": "Optional PNG output path, default /tmp/quiet-mac-<pid>-<win>.png"],
-                "ocr": ["type": "boolean", "description": "If true, runs macOS Vision OCR on the captured window and returns extracted text directly."],
+                "path": ["type": "string", "description": "Optional PNG output path"],
+                "ocr": ["type": "boolean", "description": "If true, runs macOS Vision OCR on the captured image and returns extracted text directly."],
                 "ocr_boxes": ["type": "boolean", "description": "If true, returns OCR text lines annotated with Quartz screen coordinates (@x,y wxh)."],
             ],
-            "required": ["pid"],
         ],
     ],
     [
@@ -1849,13 +1849,55 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
                 res = "ERROR: ocr_find matched 0 items for query='\(q)' (total_ocr_boxes=\(ocrRes.totalBoxes))"
             }
         case "shot":
-            let pid = stepPid(step)
-            guard pid > 0 else { res = "ERROR: pid is required for shot (pass step.pid or top-level batch.pid)"; break }
-            let win = stepWin(step)
+            let scope = ((step["scope"] as? String) ?? "window").lowercased()
             let path = step["path"] as? String
             let ocr = (step["ocr"] as? Bool) ?? false
             let ocrBoxes = (step["ocr_boxes"] as? Bool) ?? false
-            res = toolShot(pid, windowIdx: win, path: path, ocr: ocr, ocrBoxes: ocrBoxes)
+            if scope == "desktop" {
+                res = toolShotDesktop(path: path, ocr: ocr, ocrBoxes: ocrBoxes)
+            } else {
+                let pid = stepPid(step)
+                guard pid > 0 else { res = "ERROR: pid is required for shot (pass step.pid or top-level batch.pid)"; break }
+                let win = stepWin(step)
+                res = toolShot(pid, windowIdx: win, path: path, ocr: ocr, ocrBoxes: ocrBoxes)
+            }
+        case "key", "press_key", "hotkey":
+            let ref = resolveVarRef((step["ref"] as? String) ?? "")
+            let pid = stepPid(step)
+            let win = stepWin(step)
+            let key = (step["key"] as? String) ?? ""
+            let hotkey = (step["hotkey"] as? String) ?? ""
+            let mods = (step["modifiers"] as? [String]) ?? []
+            let txt = (step["text"] as? String) ?? ""
+            let cnt = (step["count"] as? NSNumber)?.intValue ?? 1
+            let hold = (step["hold_ms"] as? NSNumber)?.intValue ?? 20
+            res = toolKey(pid: pid, windowIdx: win, ref: ref, key: key, hotkey: hotkey, modifiers: mods, text: txt, count: cnt, holdMs: hold)
+        case "hover", "move_cursor":
+            let ref = resolveVarRef((step["ref"] as? String) ?? "")
+            let pid = stepPid(step)
+            let win = stepWin(step)
+            let x = (step["x"] as? NSNumber)?.doubleValue
+            let y = (step["y"] as? NSNumber)?.doubleValue
+            let cs = (step["coord_space"] as? String) ?? "window"
+            let rev = (step["reveal_alternate_ui"] as? Bool) ?? true
+            let dwell = (step["dwell_ms"] as? NSNumber)?.intValue ?? 120
+            res = toolHover(ref: ref, pid: pid, windowIdx: win, x: x, y: y, coordSpace: cs, revealAlternateUI: rev, dwellMs: dwell)
+        case "clipboard":
+            res = toolClipboard(step)
+        case "observe", "get_window_state":
+            let pid = stepPid(step)
+            guard pid > 0 else { res = "ERROR: pid is required for observe"; break }
+            let win = stepWin(step)
+            res = toolObserve(
+                pid: pid,
+                windowIdx: win,
+                includeScreenshot: (step["include_screenshot"] as? Bool) ?? true,
+                includeOCR: (step["include_ocr"] as? Bool) ?? false,
+                limit: (step["limit"] as? NSNumber)?.intValue ?? 160,
+                depth: (step["depth"] as? NSNumber)?.intValue ?? 10,
+                bounds: (step["bounds"] as? Bool) ?? true,
+                path: step["path"] as? String
+            )
         default:
             res = "ERROR: unknown batch op '\(op)'"
         }
@@ -2654,19 +2696,20 @@ func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool, ocrBoxes: 
     let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: path)
     if let err = cap.error { return err }
     let out = cap.path!
+    let reg = CaptureRegistry.shared.register(scope: "window", pid: pid, wid: cap.wid, frame: cap.frame ?? info.frame ?? .zero, path: out)
     if ocrBoxes {
         let boxes = visionOCRBoxes(imagePath: out, windowFrame: cap.frame)
         let body = boxes.isEmpty ? "(no text recognized)" : boxes.map { b in
             let r = b.screenRect
             return "\"\(oneLine(b.text))\" @\(Int(r.origin.x)),\(Int(r.origin.y)) \(Int(r.size.width))x\(Int(r.size.height))"
         }.joined(separator: "\n")
-        return "saved: \(out) (windowId=\(cap.wid), silent, not raised)\n--- OCR BOXES (\(boxes.count)) ---\n\(body)"
+        return "saved: \(out) (windowId=\(cap.wid), capture_id=\(reg.captureId), silent, not raised)\n--- OCR BOXES (\(boxes.count)) ---\n\(body)"
     }
     if ocr {
         let extracted = visionOCR(imagePath: out)
-        return "saved: \(out) (windowId=\(cap.wid), silent, not raised)\n--- OCR ---\n\(extracted)"
+        return "saved: \(out) (windowId=\(cap.wid), capture_id=\(reg.captureId), silent, not raised)\n--- OCR ---\n\(extracted)"
     }
-    return "saved: \(out) (windowId=\(cap.wid), silent, not raised)"
+    return "saved: \(out) (windowId=\(cap.wid), capture_id=\(reg.captureId), silent, not raised)"
 }
 
 func normalizeOCRText(_ s: String) -> String {
@@ -2980,8 +3023,13 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         )
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "shot":
+        let scope = str("scope").lowercased()
+        if scope == "desktop" {
+            let r = toolShotDesktop(path: a["path"] as? String, ocr: flag("ocr"), ocrBoxes: flag("ocr_boxes"))
+            return textResult(r, isError: r.hasPrefix("ERROR"))
+        }
         let pid = pid_t(num("pid", 0))
-        guard pid > 0 else { return textResult("ERROR: pid is required", isError: true) }
+        guard pid > 0 else { return textResult("ERROR: pid is required when scope='window'", isError: true) }
         let r = toolShot(pid, windowIdx: num("window", 0), path: a["path"] as? String, ocr: flag("ocr"), ocrBoxes: flag("ocr_boxes"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "cursor":
@@ -2993,6 +3041,9 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         let r = toolPiP(a)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     default:
+        if let extra = dispatchInputObserveTool(name, a) {
+            return extra
+        }
         return textResult("ERROR: unknown tool \(name)", isError: true)
     }
 }
@@ -3011,13 +3062,13 @@ func handle(_ line: String) {
         send(["jsonrpc": "2.0", "id": id, "result": [
             "protocolVersion": protocolVersion,
             "capabilities": ["tools": ["listChanged": false]],
-            "serverInfo": ["name": "quiet-mac", "version": "2.0.0"],
-            "instructions": "Zero-intrusion macOS Accessibility MCP. Loop: apps -> windows -> tree -> press/set/menu/scroll/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
+            "serverInfo": ["name": "quiet-mac", "version": "2.3.0"],
+            "instructions": "Zero-intrusion macOS Accessibility MCP. Loop: apps -> windows -> observe/tree -> press/set/key/hover/menu/scroll/clipboard/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
         ]])
     case "ping":
         send(["jsonrpc": "2.0", "id": id, "result": [:] as [String: Any]])
     case "tools/list":
-        send(["jsonrpc": "2.0", "id": id, "result": ["tools": TOOLS]])
+        send(["jsonrpc": "2.0", "id": id, "result": ["tools": TOOLS + INPUT_OBSERVE_TOOLS]])
     case "tools/call":
         let name = params["name"] as? String ?? ""
         let args = params["arguments"] as? [String: Any] ?? [:]
@@ -3027,17 +3078,22 @@ func handle(_ line: String) {
     }
 }
 
-signal(SIGPIPE, SIG_IGN)
+@main
+enum QuietMacEntry {
+    static func main() {
+        signal(SIGPIPE, SIG_IGN)
 
-if CommandLine.arguments.contains("--selftest") {
-    print(toolInfo(prompt: false))
-    print("---")
-    print(toolApps())
-    exit(0)
-}
+        if CommandLine.arguments.contains("--selftest") {
+            print(toolInfo(prompt: false))
+            print("---")
+            print(toolApps())
+            exit(0)
+        }
 
-logErr("ready (accessibility=\(AXIsProcessTrusted()))")
-while let line = readLine(strippingNewline: true) {
-    let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !t.isEmpty { handle(t) }
+        logErr("ready (accessibility=\(AXIsProcessTrusted()))")
+        while let line = readLine(strippingNewline: true) {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { handle(t) }
+        }
+    }
 }

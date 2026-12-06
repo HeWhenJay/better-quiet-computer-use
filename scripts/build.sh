@@ -11,13 +11,14 @@ OUT_DIR="${OUT_DIR:-$ROOT_DIR/bin}"
 mkdir -p "$OUT_DIR"
 
 echo "[build] Compiling quiet-mac (Swift -> $OUT_DIR/quiet-mac)..."
-swiftc -O \
+swiftc -O -parse-as-library \
   -framework Foundation \
   -framework ApplicationServices \
   -framework AppKit \
   -framework CoreGraphics \
   -framework Vision \
   "$ROOT_DIR/src/mac/QuietMac.swift" \
+  "$ROOT_DIR/src/mac/QuietMacInputObserve.swift" \
   -o "$OUT_DIR/quiet-mac"
 
 echo "[build] Compiling quiet-cursor + PiP (Swift -> $OUT_DIR/quiet-cursor)..."
