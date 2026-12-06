@@ -21,6 +21,7 @@ swiftc -O -parse-as-library \
   "$ROOT_DIR/src/mac/QuietMacInputObserve.swift" \
   "$ROOT_DIR/src/mac/QuietPerception.swift" \
   "$ROOT_DIR/src/mac/QuietRecorder.swift" \
+  "$ROOT_DIR/src/mac/QuietRiskGuard.swift" \
   -o "$OUT_DIR/quiet-mac"
 
 echo "[build] Compiling quiet-cursor + PiP (Swift -> $OUT_DIR/quiet-cursor)..."
@@ -63,5 +64,13 @@ clang -O2 -fobjc-arc \
   "$ROOT_DIR/src/mac/vdisplay.m" \
   -o "$OUT_DIR/vdisplay"
 
-chmod +x "$OUT_DIR/quiet-mac" "$OUT_DIR/quiet-cursor" "$OUT_DIR/quietwin" "$OUT_DIR/gemini-desktop-mcp" "$OUT_DIR/vdisplay" "$ROOT_DIR/mcp/run-node.sh"
+echo "[build] Compiling quiet-vm (Swift Virtualization.framework -> $OUT_DIR/quiet-vm)..."
+swiftc -O -parse-as-library \
+  -framework Foundation \
+  -framework Virtualization \
+  "$ROOT_DIR/src/mac/QuietVM.swift" \
+  -o "$OUT_DIR/quiet-vm"
+codesign --force --sign - --entitlements "$ROOT_DIR/src/mac/quiet-vm.entitlements" "$OUT_DIR/quiet-vm"
+
+chmod +x "$OUT_DIR/quiet-mac" "$OUT_DIR/quiet-cursor" "$OUT_DIR/quietwin" "$OUT_DIR/gemini-desktop-mcp" "$OUT_DIR/vdisplay" "$OUT_DIR/quiet-vm" "$ROOT_DIR/mcp/run-node.sh"
 echo "[build] Done. Binaries are ready in: $OUT_DIR"

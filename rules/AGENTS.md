@@ -23,6 +23,17 @@
 - **静默操控原生 macOS Gemini 桌面端（仅 macOS 且已注册 `gemini-desktop` MCP 时适用）**：
   - 直接使用 `gemini-desktop` MCP（15 个语义工具），严禁手工用底层 `quiet-mac` 拼装点击操作 Gemini 菜单；深度推理优先选用 `carbon`（思考等级 `high`）或 `neon`（`high`/`medium`），长思考采用 `wait_for_reply: false` 异步读取（内置剪贴板快照还原与 `NSMenu` 虚拟屏自动防置顶护盾，绝不把 Gemini 弹到主屏最上层）。Windows 环境下请忽略此通道。
 
-## 3. 反卡死（NO-HANG）纪律
+## 3. 虚拟机强隔离双保险纪律（默认关闭，高风险必须先询问用户）
+- **默认绝不启用虚拟机**：对于常规桌面/浏览器/办公自动化任务，只要用户未明确提出「虚拟机隔离 / 沙盒隔离」，**严禁自行创建或拉起 `quiet-vm` 虚拟机**，直接在本机静默通道完成任务。
+- **遇到高风险任务必须先向用户询问**：当任务涉及以下任意情形，或 MCP 底层风险哨兵返回 `NEEDS_ISOLATION_CONFIRMATION` 时，必须先暂停操作并明确询问用户**「在宿主机继续静默执行」还是「启用 `quiet-vm` 虚拟机强隔离执行」**：
+  - 下载、挂载或运行来源不明的 `.dmg` / `.pkg` / 可执行程序 / 不可信脚本（如 `curl | sh`）；
+  - 修改系统安全、隐私与权限设置（`System Settings` / `sudo` / 证书 / SIP）；
+  - 访问高风险/可疑网页，或涉及敏感金融、支付、私钥/凭据输入；
+  - 可能造成不可逆破坏的磁盘或文件系统操作。
+- **按用户授权执行与智能分流**：
+  - 若用户选择**宿主机直跑**：调用 `control(action: "confirm_risk", decision: "host", scope: "<scope>")` 记录本次授权后继续静默执行；
+  - 若用户选择**启用 `quiet-vm` 强隔离**：调用 `control(action: "confirm_risk", decision: "vm", scope: "<scope>")`，并优先按智能分流策略选用镜像（网页/脚本/CLI 默认轻量 ARM64 Linux VM，仅运行 macOS 专属 `.app`/`.dmg` 时再按需启用 macOS VM）。
+
+## 4. 反卡死（NO-HANG）纪律
 - 任何本地子进程、跨进程消息（如 Windows `SendMessageTimeoutW`、`PrintWindow` 后台抓取、命名管道读写）或网络请求必须携带硬超时；macOS 可用 `timeout` / 进程组超时包裹，Windows 子进程统一开启 `windowsHide: true` / `CreateNoWindow` 防止闪出控制台黑框。
 - 页面动画探测禁止裸等 `requestAnimationFrame`（窗口若进入 hidden 会 0fps 永不回调），必须带 `Promise.race` 超时兜底。

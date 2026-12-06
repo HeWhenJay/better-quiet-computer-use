@@ -377,6 +377,7 @@ func toolKey(
         return "ERROR: pid (or valid @ref) is required for `key`"
     }
     if let err = SafetyControl.shared.sensitiveBlockError(pid: targetPid) { return err }
+    if let err = RiskIsolationGuard.shared.checkMutatingAction(pid: targetPid, action: "key", textPayload: text) { return err }
 
     let wInfo = targetWid > 0
         ? resolveWindowFrameForWid(targetPid, wid: targetWid, fallbackWindowIdx: windowIdx)
@@ -559,15 +560,23 @@ func toolHover(
     var targetPoint: CGPoint? = nil
 
     if !ref.isEmpty {
-        guard let el = resolve(ref) else {
-            return "ERROR: unknown ref '\(ref)' — call `tree`, `find`, or `observe` first"
-        }
-        targetEl = el
-        if let rp = refPids[ref], rp > 0 { targetPid = rp }
-        if let rw = refWids[ref], rw > 0 { targetWid = rw }
-        if let f = axFrame(el) {
-            targetRect = f
-            targetPoint = CGPoint(x: f.midX, y: f.midY)
+        if let vReg = VisualRegionStore.shared.resolve(ref) {
+            targetPid = vReg.pid
+            targetWid = vReg.wid
+            targetRect = vReg.screenRect
+            targetPoint = CGPoint(x: vReg.screenRect.midX, y: vReg.screenRect.midY)
+            if let axR = vReg.axRef { targetEl = resolve(axR) }
+        } else {
+            guard let el = resolve(ref) else {
+                return "ERROR: unknown ref '\(ref)' — call `tree`, `find`, `observe`, or `perceive` first"
+            }
+            targetEl = el
+            if let rp = refPids[ref], rp > 0 { targetPid = rp }
+            if let rw = refWids[ref], rw > 0 { targetWid = rw }
+            if let f = axFrame(el) {
+                targetRect = f
+                targetPoint = CGPoint(x: f.midX, y: f.midY)
+            }
         }
     }
 

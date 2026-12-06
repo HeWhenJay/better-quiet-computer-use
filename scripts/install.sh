@@ -61,6 +61,13 @@ cat > "$ROOT_DIR/mcp_config.json" <<EOF
         "PI_BROWSER_HEADLESS": "0",
         "PI_BROWSER_QUIET": "1"
       }
+    },
+    "quiet-vm": {
+      "command": "/bin/sh",
+      "args": [
+        "${ROOT_DIR}/mcp/run-node.sh",
+        "${ROOT_DIR}/mcp/quiet-vm-mcp.mjs"
+      ]
     }${GEMINI_BLOCK}
   }
 }

@@ -26,7 +26,25 @@ description: Zero-intrusion silent macOS & Windows Computer Use and invisible vi
 - `shot(pid, window?, path?, ocr?, ocr_boxes?)`：静音按窗口句柄截取单个后台或沙盒窗口（macOS `screencapture -x -o -l <wid>` / Windows 1.5s 硬超时 `PrintWindow` + 全黑检测）。支持 `ocr: true` 返回纯文本，或 `ocr_boxes: true` 返回带坐标的 OCR 框。
 - `cursor(action?, color?, show_label?, show_trail?, show_box?, show_status?, esc_abort?, layer_mode?, idle_timeout?, reset_status_position?)`：控制零打扰原生穿透 AI 光标与状态胶囊（`layer_mode: "window" | "always_top"`，默认目标窗口夹层渲染不遮挡用户当前窗；支持点击胶囊跳窗、拖拽记忆位置、一键隐藏顶栏、以及双击 `ESC` 急停）。
 - `pip(action?, mode?, layout?, size?, corner?, wid?, fps?, idle_timeout?, pinned?, auto_follow?)`：控制 Codex 风格多窗口实时画中画预览（macOS `ScreenCaptureKit` / Windows 分层捕获），默认 `mode: "auto"`，支持 `focus`（单窗 + 底部切换条）与 `grid`（2 列画廊）切换，点击画中画虚拟屏窗口主体或任务栏/Dock 图标均可一键拉回主屏查看（暂停强拽），并支持 `bring_to_main` / `send_to_virtual` 一键往返。
-- `control(action?, reason?, target?)`：查询安全状态、触发或解除跨进程全局急停（`abort` / `resume`，支持双击 `ESC` 急停）、管理密码管理器等敏感应用保护规则（`allow_app` / `block_app` / `guard_on` / `guard_off`）。
+- `control(action?, reason?, target?, decision?, scope?, ttl_minutes?)`：查询安全状态、触发或解除跨进程全局急停（`abort` / `resume`，支持双击 `ESC` 急停）、管理敏感应用保护规则（`allow_app` / `block_app` / `guard_on` / `guard_off`），以及管理**高风险任务虚拟机隔离门禁**（`risk_status` / `confirm_risk` / `clear_risk_grants` / `risk_guard_on` / `risk_guard_off`）。
+- **macOS 进阶融合工具（对标并超越 Cua Driver，全部 0 抢焦）**：
+  - `key(pid?, window?, ref?, key?, modifiers?, hotkey?, text?, count?)`：通过独立 `.privateState` 事件源与窗口定向 `postToPid` 后台投递单键、组合快捷键（如 `cmd+s`）或 20-unit 分块 Unicode 文本（不抢焦点、不污染物理键盘修饰位）。
+  - `clipboard(action?, text?, image_path?, file_path?, auto_snapshot?, max_chars?)`：读写/探查系统剪贴板并支持全类型原子快照与还原（`snapshot` / `restore`）。
+  - `hover(ref?, pid?, window?, x?, y?, reveal_alternate_ui?, dwell_ms?)`：0 物理鼠标移动后台悬停，支持 `@aN` / `@vN` 与坐标，自动调用 `AXShowAlternateUI` 显露原生悬停隐藏按钮。
+  - `observe(pid, window?, include_screenshot?, include_ocr?, limit?, depth?, bounds?)`：单次调用双模态合并观测（紧凑 AX 树 + 静音截图 + 唯一 `capture_id` + 可选 OCR）。
+  - `perceive(pid?, window?, scope?, include_icons?, include_ax?, annotate?, max_regions?, backend?, endpoint?)`：零外部依赖 Apple Vision + 轮廓/矩形/显著性 + AX 融合视觉控件定位，生成 Set-of-Mark 编号图并分配 `@v1..@vN`（无文字纯图标也可直接 `press(ref: "@vN")` 点击，并预留 `QUIET_PERCEPTION_ENDPOINT` 外部增强口）。
+  - `record(action?, name?, session_id?, capture_screenshots?, ttl_days?, max_total_mb?)` / `replay(session_id, speed?, target_pid?, dry_run?)`：默认关闭、按需录制的 JSONL 轨迹与调速回放，内置敏感脱敏与 **TTL 过期/磁盘上限自动定期清理**。
+  - `shot(..., scope?: "window" | "desktop")`：新增 `scope: "desktop"` 支持静音捕获主显示器并注册 `capture_id`。
+
+### 4. `quiet-vm`（macOS Apple Silicon 虚拟机强隔离，默认关闭，高风险先问用户，8 工具）
+- 统一零依赖原生 Swift `Virtualization.framework`（`bin/quiet-vm`，自动签名虚拟化 Entitlement）并自动兼容已安装的 `lume`：
+  - `vm_status()` / `vm_assess_risk(task, target_app?, url?, commands?)`：检查硬件虚拟化能力、Rosetta Linux 与 Lume 状态，或评估任务风险并输出 Linux / macOS 智能分流建议。
+  - `vm_list()` / `vm_create(name, os?, ...)` / `vm_start(name)` / `vm_stop(name)` / `vm_exec(name, ...)` / `vm_destroy(name)`：按需懒加载、稀疏磁盘 0 预占空间，网页/脚本/CLI 优先推荐轻量 ARM64 Linux VM，仅原生 `.app`/`.dmg` 任务才推荐 macOS VM。
+- **双保险铁律**：用户未主动要求隔离时默认不用 VM；遇到高风险任务或 MCP 返回 `NEEDS_ISOLATION_CONFIRMATION` 时，必须先向用户确认在宿主机继续（`control(action: "confirm_risk", decision: "host")`）还是切入 `quiet-vm` 强隔离。
+
+### 5. 免扩展接管本机日常浏览器与 CLI / SDK
+- `quiet-browser` 新增 `host_tabs(browser?)`、`attach_host_browser(mode: "sandbox"|"host", ...)`、`host_eval(...)`：默认保持虚拟屏沙盒浏览器，仅在需要操作用户当前日常 Chrome / Safari 标签页时免扩展零抢焦感知或按需接管（已开本地 CDP 直连 CDP，否则降级静默 Apple Events，绝不强行重启日常浏览器）。
+- 根目录提供统一 CLI（`cli/quiet-cli`，支持 `export-config --target claude-code|cursor|codex|antigravity`）与零外部依赖 Python SDK（`sdk/python`）及 TypeScript/ESM SDK（`sdk/ts`）。
 
 ### 2. `quiet-display`（虚拟显示器 / 离屏安全沙盒 + 零置顶启动与原子重启，8 工具）
 - **macOS**：创建位于物理屏幕右下对角偏移 `(maxRightX + 120, maxBottomY + 120)` 的 `CGVirtualDisplay`（无共享边，物理鼠标绝不会误入），配合 `quietwin` 四层零置顶启动/重启护盾与 Dock 点击自动召回。
