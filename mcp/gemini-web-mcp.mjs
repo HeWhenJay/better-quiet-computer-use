@@ -35,6 +35,14 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GEMINI_URL = process.env.GEMINI_WEB_URL || "https://gemini.google.com/app";
 const QUIET = process.env.GEMINI_WEB_QUIET !== "0" && process.env.PI_BROWSER_QUIET !== "0";
+// host-first (default): attach to the user's everyday visible Chrome/Edge/Brave first
+// to reuse their existing Google login session and let them watch progress live;
+// fall back to quiet-display Chrome if host remote debugging is not enabled.
+const DEFAULT_BROWSER_MODE = String(process.env.GEMINI_WEB_BROWSER_MODE || "host-first")
+  .trim()
+  .toLowerCase();
+const EXPLICIT_CDP_URL = String(process.env.GEMINI_WEB_CDP_URL || "").trim();
+const EXPLICIT_CDP_PORT = Number(process.env.GEMINI_WEB_CDP_PORT || 0) || null;
 const DESKTOP_FALLBACK_ENABLED = !["0", "false", "off", "no"].includes(
   String(process.env.GEMINI_WEB_DESKTOP_FALLBACK || "1").trim().toLowerCase()
 );
@@ -44,6 +52,8 @@ const QUIET_STATE = join(homedir(), ".pi", "agent", "quietchrome", "state.json")
 const QUIET_DISPLAY_STATE = join(homedir(), ".pi", "agent", "quiet-display.json");
 const DESKTOP_MCP_BIN = join(BIN_DIR, "gemini-desktop-mcp");
 const TOOL_TIMEOUT_MS = Number(process.env.GEMINI_WEB_TIMEOUT_MS || 60000);
+const HOST_DEBUG_HINT =
+  "Open chrome://inspect/#remote-debugging in your everyday Chrome and enable remote debugging (or launch Chrome with --remote-debugging-port=9222) to reuse your login session and watch Gemini progress live.";
 
 const log = (...a) => console.error("[gemini-web]", ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -152,10 +162,149 @@ class CDP {
 const browserState = {
   cdp: null,
   port: null,
+  wsUrl: null,
+  source: null, // "host" | "quiet" | "profile"
+  browserLabel: null,
   starting: null,
   targetId: null,
   sessionId: null,
 };
+
+function getHostBrowserSpecs() {
+  if (IS_WIN) {
+    const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+    return [
+      { id: "chrome", name: "Google Chrome", dir: join(localAppData, "Google", "Chrome", "User Data") },
+      { id: "edge", name: "Microsoft Edge", dir: join(localAppData, "Microsoft", "Edge", "User Data") },
+      { id: "brave", name: "Brave Browser", dir: join(localAppData, "BraveSoftware", "Brave-Browser", "User Data") },
+    ];
+  }
+  return [
+    { id: "chrome", name: "Google Chrome", dir: join(homedir(), "Library", "Application Support", "Google", "Chrome") },
+    { id: "edge", name: "Microsoft Edge", dir: join(homedir(), "Library", "Application Support", "Microsoft Edge") },
+    { id: "brave", name: "Brave Browser", dir: join(homedir(), "Library", "Application Support", "BraveSoftware", "Brave-Browser") },
+  ];
+}
+
+function readDevToolsActivePort(dir) {
+  const portFile = join(dir, "DevToolsActivePort");
+  if (!existsSync(portFile)) return null;
+  try {
+    const lines = readFileSync(portFile, "utf8")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const port = Number(lines[0]);
+    if (!Number.isInteger(port) || port <= 0) return null;
+    const wsPath = lines[1] && lines[1].startsWith("/") ? lines[1] : null;
+    return { port, wsPath };
+  } catch {
+    return null;
+  }
+}
+
+async function testWsConnectable(wsUrl, timeoutMs = 1800) {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    let ws = null;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        if (ws && ws.close) ws.close();
+      } catch {}
+      resolvePromise(ok);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    try {
+      ws = connectWs(wsUrl);
+      ws.ready.then(() => done(true)).catch(() => done(false));
+    } catch {
+      done(false);
+    }
+  });
+}
+
+/**
+ * Probe the user's everyday visible browser (Chrome / Edge / Brave) for a live CDP endpoint.
+ * Supports both Chrome 136+ `chrome://inspect/#remote-debugging` (DevToolsActivePort WS path)
+ * and traditional `--remote-debugging-port` HTTP endpoints. Never restarts or raises windows.
+ */
+async function probeHostBrowserEndpoint() {
+  if (EXPLICIT_CDP_URL) {
+    if (await testWsConnectable(EXPLICIT_CDP_URL, 2000)) {
+      return {
+        source: "host",
+        browserLabel: "Host Browser (GEMINI_WEB_CDP_URL)",
+        port: null,
+        wsUrl: EXPLICIT_CDP_URL,
+        via: "env_url",
+      };
+    }
+  }
+
+  const candidates = [];
+  if (EXPLICIT_CDP_PORT) {
+    candidates.push({ name: "Host Browser (env port)", port: EXPLICIT_CDP_PORT, wsPath: null, via: "env_port" });
+  }
+  for (const spec of getHostBrowserSpecs()) {
+    const info = readDevToolsActivePort(spec.dir);
+    if (info) {
+      candidates.push({ name: spec.name, port: info.port, wsPath: info.wsPath, via: "DevToolsActivePort" });
+    }
+  }
+  // Fallback probe for common explicit remote-debugging port 9222
+  if (!candidates.some((c) => c.port === 9222)) {
+    candidates.push({ name: "Host Browser (port 9222)", port: 9222, wsPath: null, via: "port_9222" });
+  }
+
+  for (const c of candidates) {
+    try {
+      const ver = await httpJson(`http://127.0.0.1:${c.port}/json/version`, 1200);
+      if (ver && ver.webSocketDebuggerUrl) {
+        return {
+          source: "host",
+          browserLabel: ver.Browser || c.name,
+          port: c.port,
+          wsUrl: ver.webSocketDebuggerUrl,
+          via: c.via,
+        };
+      }
+    } catch {}
+
+    // Chrome 136+ chrome://inspect/#remote-debugging may disable /json/version HTTP
+    // while accepting direct WebSocket connections to the DevToolsActivePort path.
+    if (c.wsPath) {
+      const directWs = `ws://127.0.0.1:${c.port}${c.wsPath}`;
+      if (await testWsConnectable(directWs, 1800)) {
+        return {
+          source: "host",
+          browserLabel: c.name,
+          port: c.port,
+          wsUrl: directWs,
+          via: "DevToolsActivePort_ws",
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function resetBrowserConnection() {
+  try {
+    if (browserState.cdp && browserState.cdp.ws && browserState.cdp.ws.close) {
+      browserState.cdp.ws.close();
+    }
+  } catch {}
+  browserState.cdp = null;
+  browserState.port = null;
+  browserState.wsUrl = null;
+  browserState.source = null;
+  browserState.browserLabel = null;
+  browserState.targetId = null;
+  browserState.sessionId = null;
+}
 
 function readQuietState() {
   for (const statePath of [QUIET_STATE, QUIET_DISPLAY_STATE]) {
@@ -209,17 +358,40 @@ function isLoginUrl(url) {
   return /^https?:\/\/(accounts\.google\.com|myaccount\.google\.com)\b/i.test(String(url || ""));
 }
 
-async function ensureCdp() {
-  if (browserState.cdp) return browserState.cdp;
+async function ensureCdp(browserModePref = null) {
+  const mode = String(browserModePref || DEFAULT_BROWSER_MODE || "host-first").trim().toLowerCase();
+  const wantHostOnly = mode === "host";
+  const wantQuietOnly = mode === "quiet";
+  const preferHost = wantHostOnly || mode === "host-first" || mode === "auto";
+
+  if (browserState.cdp) {
+    if ((wantHostOnly && browserState.source !== "host") || (wantQuietOnly && browserState.source !== "quiet")) {
+      resetBrowserConnection();
+    } else {
+      return browserState.cdp;
+    }
+  }
   if (browserState.starting) return browserState.starting;
 
   browserState.starting = (async () => {
-    let port = null;
-    if (QUIET) {
-      port = quietChromePort();
+    let endpoint = null;
+
+    // 1. Prefer user's everyday visible host browser (reuses Google login & lets user watch live)
+    if (preferHost) {
+      endpoint = await probeHostBrowserEndpoint();
+      if (endpoint) {
+        log(`attaching to host browser: ${endpoint.browserLabel} (${endpoint.via})`);
+      } else if (wantHostOnly) {
+        throw new Error(`BROWSER_UNAVAILABLE: No host browser with remote debugging found. ${HOST_DEBUG_HINT}`);
+      }
+    }
+
+    // 2. Fallback to quiet-display isolated Chrome/Edge
+    if (!endpoint && QUIET) {
+      let port = quietChromePort();
       if (port && !(await portAlive(port))) port = null;
       if (!port) {
-        log("launching quiet browser via quiet-display-mcp...");
+        log("no live host CDP; launching quiet browser via quiet-display-mcp...");
         await new Promise((resolveLaunch) => {
           const ch = spawn(process.execPath, [join(__dirname, "quiet-display-mcp.mjs"), "start"], {
             stdio: "ignore",
@@ -242,35 +414,54 @@ async function ensureCdp() {
         port = quietChromePort();
         if (port && !(await portAlive(port))) port = null;
       }
-    }
-
-    if (!port) {
-      const pf = join(PROFILE, "DevToolsActivePort");
-      const candidate = await readPortFile(pf);
-      if (candidate && (await portAlive(candidate))) {
-        port = candidate;
+      if (port) {
+        const ver = await httpJson(`http://127.0.0.1:${port}/json/version`, 4000);
+        if (ver && ver.webSocketDebuggerUrl) {
+          endpoint = {
+            source: "quiet",
+            browserLabel: ver.Browser || "Quiet Chrome",
+            port,
+            wsUrl: ver.webSocketDebuggerUrl,
+            via: "quiet-display",
+          };
+        }
       }
     }
 
-    if (!port) {
+    // 3. Fallback to standalone profile DevToolsActivePort
+    if (!endpoint) {
+      const info = readDevToolsActivePort(PROFILE);
+      if (info && (await portAlive(info.port))) {
+        const ver = await httpJson(`http://127.0.0.1:${info.port}/json/version`, 4000);
+        if (ver && ver.webSocketDebuggerUrl) {
+          endpoint = {
+            source: "profile",
+            browserLabel: ver.Browser || "Chrome Profile",
+            port: info.port,
+            wsUrl: ver.webSocketDebuggerUrl,
+            via: "profile",
+          };
+        }
+      }
+    }
+
+    if (!endpoint) {
       const info = resolveBrowserInfo("auto");
       throw new Error(
-        `BROWSER_UNAVAILABLE: No running quiet Chrome/Edge CDP endpoint found (resolved binary: ${info.bin || "none"}). Run quiet_start first or enable desktop fallback.`
+        `BROWSER_UNAVAILABLE: No host or quiet Chrome/Edge CDP endpoint found (resolved binary: ${info.bin || "none"}). ${HOST_DEBUG_HINT}`
       );
     }
 
-    const version = await httpJson(`http://127.0.0.1:${port}/json/version`, 4000);
-    if (!version || !version.webSocketDebuggerUrl) {
-      throw new Error(`BROWSER_UNAVAILABLE: CDP /json/version invalid on port ${port}`);
-    }
-
-    const ws = connectWs(version.webSocketDebuggerUrl);
+    const ws = connectWs(endpoint.wsUrl);
     await ws.ready;
     const cdp = new CDP(ws);
     cdp.on((msg) => {
       if (msg.method === "__closed") {
         browserState.cdp = null;
         browserState.port = null;
+        browserState.wsUrl = null;
+        browserState.source = null;
+        browserState.browserLabel = null;
         browserState.targetId = null;
         browserState.sessionId = null;
       } else if (msg.method === "Target.targetDestroyed") {
@@ -284,10 +475,15 @@ async function ensureCdp() {
     });
 
     await cdp.send("Target.setDiscoverTargets", { discover: true });
-    dismissPortDialogs(port).catch(() => {});
+    if (endpoint.source !== "host" && endpoint.port) {
+      dismissPortDialogs(endpoint.port).catch(() => {});
+    }
 
     browserState.cdp = cdp;
-    browserState.port = port;
+    browserState.port = endpoint.port;
+    browserState.wsUrl = endpoint.wsUrl;
+    browserState.source = endpoint.source;
+    browserState.browserLabel = endpoint.browserLabel;
     return cdp;
   })().finally(() => {
     browserState.starting = null;
@@ -309,8 +505,15 @@ async function attachTarget(cdp, targetId) {
 }
 
 async function ensureGeminiTab(opts = {}) {
-  const { createIfMissing = true, forceNewTab = false, targetUrl = GEMINI_URL, reload = false } = opts;
-  const cdp = await ensureCdp();
+  const {
+    createIfMissing = true,
+    forceNewTab = false,
+    targetUrl = GEMINI_URL,
+    reload = false,
+    browserMode = null,
+    focusTab = false,
+  } = opts;
+  const cdp = await ensureCdp(browserMode);
   const { targetInfos } = await cdp.send("Target.getTargets");
   const pages = (targetInfos || []).filter(
     (t) =>
@@ -342,7 +545,10 @@ async function ensureGeminiTab(opts = {}) {
   if (browserState.targetId !== chosen.targetId || !sessionId) {
     sessionId = await attachTarget(cdp, chosen.targetId);
   }
-  await cdp.send("Target.activateTarget", { targetId: chosen.targetId }).catch(() => {});
+  // Never yank active tab away in user's everyday host browser unless explicitly asked
+  if (browserState.source !== "host" || focusTab) {
+    await cdp.send("Target.activateTarget", { targetId: chosen.targetId }).catch(() => {});
+  }
 
   if (reload) {
     await cdp.send("Page.reload", { ignoreCache: false }, sessionId);
@@ -687,28 +893,51 @@ const EXTRACT_LATEST_MARKDOWN_JS = `(() => {
 
 /* ----------------------------------------------------- Web Tool Actions ---- */
 
-async function webStatus() {
+async function webStatus(args = {}) {
+  const hostEndpoint = await probeHostBrowserEndpoint();
   const st = readQuietState();
-  const port = quietChromePort();
-  const alive = port ? await portAlive(port) : false;
+  const quietPort = quietChromePort();
+  const quietAlive = quietPort ? await portAlive(quietPort) : false;
+
+  const activeSource =
+    browserState.source ||
+    (hostEndpoint ? "host" : quietAlive ? "quiet" : null);
+
   const base = {
-    browserConnected: Boolean(browserState.cdp || alive),
-    port: browserState.port || port || null,
-    quietMode: QUIET,
+    browserConnected: Boolean(browserState.cdp || hostEndpoint || quietAlive),
+    browserMode: args.browser_mode || DEFAULT_BROWSER_MODE,
+    browserSource: activeSource,
+    browserLabel:
+      browserState.browserLabel ||
+      (hostEndpoint ? hostEndpoint.browserLabel : quietAlive ? "Quiet Chrome" : null),
+    port: browserState.port || (hostEndpoint ? hostEndpoint.port : quietAlive ? quietPort : null),
+    hostBrowserDetected: Boolean(hostEndpoint),
+    hostBrowser: hostEndpoint
+      ? { label: hostEndpoint.browserLabel, port: hostEndpoint.port, via: hostEndpoint.via }
+      : null,
+    hostBrowserHint: hostEndpoint ? undefined : HOST_DEBUG_HINT,
+    quietBrowserAlive: quietAlive,
     browserKind: st?.browserKind || resolveBrowserInfo("auto").kind,
     desktopFallbackAvailable: isDesktopFallbackAvailable(),
     tabOpen: false,
   };
-  if (!alive && !browserState.cdp) {
+
+  if (!hostEndpoint && !quietAlive && !browserState.cdp) {
     return base;
   }
-  const tab = await ensureGeminiTab({ createIfMissing: false });
+  const tab = await ensureGeminiTab({
+    createIfMissing: false,
+    browserMode: args.browser_mode || null,
+  });
   if (!tab) {
     return base;
   }
   const page = await evalInPage(tab.cdp, tab.sessionId, INSPECT_PAGE_JS, false);
   return {
     ...base,
+    browserSource: browserState.source,
+    browserLabel: browserState.browserLabel,
+    port: browserState.port,
     tabOpen: true,
     targetId: tab.targetId,
     ...page,
@@ -721,14 +950,21 @@ async function webOpen(args = {}) {
     forceNewTab: Boolean(args.new_tab),
     targetUrl: args.url || GEMINI_URL,
     reload: Boolean(args.reload),
+    browserMode: args.browser_mode || null,
+    focusTab: Boolean(args.focus_tab),
   });
   const page = await evalInPage(tab.cdp, tab.sessionId, INSPECT_PAGE_JS, false);
   return {
+    browserSource: browserState.source,
+    browserLabel: browserState.browserLabel,
+    port: browserState.port,
     targetId: tab.targetId,
     created: tab.created,
     ...page,
     hint: page.loginRequired
-      ? "Gemini Web requires Google login in the quiet browser profile. Bring the quiet browser to main screen via quiet_release_app or sign in once; subsequent sessions will reuse cookies."
+      ? browserState.source === "host"
+        ? "Sign in to Google in your browser tab once; subsequent calls will reuse your login session."
+        : `${HOST_DEBUG_HINT} Or sign in once inside the quiet browser profile.`
       : undefined,
   };
 }
@@ -1325,7 +1561,7 @@ const TOOLS = [
   {
     name: "gemini_web_status",
     description:
-      "Check Gemini Web (gemini.google.com) status in the quiet Chrome/Edge browser (loggedIn, generating, model, activeTools, tabOpen) and whether macOS gemini-desktop fallback is available.",
+      "Check Gemini Web (gemini.google.com) status. Prefers attaching to your everyday visible Chrome/Edge/Brave (reusing your Google login so you can watch progress live), falls back to quiet-display Chrome, and reports whether macOS gemini-desktop fallback is available.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1334,19 +1570,33 @@ const TOOLS = [
           enum: ["auto", "web", "desktop"],
           description: "Channel preference. Defaults to 'auto' (web first, macOS desktop fallback).",
         },
+        browser_mode: {
+          type: "string",
+          enum: ["host-first", "host", "quiet"],
+          description: "Browser selection: 'host-first' (default, user's everyday browser first then quiet Chrome), 'host' (user's browser only), or 'quiet' (isolated virtual-display Chrome only).",
+        },
       },
     },
   },
   {
     name: "gemini_web_open",
     description:
-      "Silently open or reuse a Google Gemini Web tab (https://gemini.google.com/app) inside the quiet browser sandbox without stealing focus.",
+      "Open or reuse a Google Gemini Web tab (https://gemini.google.com/app). Defaults to attaching to your everyday visible Chrome/Edge/Brave (reusing login session without stealing focus) so you can watch progress live, falling back to quiet-display Chrome.",
     inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "Optional Gemini URL (default https://gemini.google.com/app)." },
         new_tab: { type: "boolean", description: "Force opening a fresh tab instead of reusing an existing Gemini tab." },
         reload: { type: "boolean", description: "Reload the Gemini tab after attaching." },
+        browser_mode: {
+          type: "string",
+          enum: ["host-first", "host", "quiet"],
+          description: "Prefer user's everyday browser ('host-first' / 'host') or isolated virtual-display Chrome ('quiet').",
+        },
+        focus_tab: {
+          type: "boolean",
+          description: "When attached to host browser, switch active tab to Gemini (default false so your current tab is not interrupted).",
+        },
       },
     },
   },
@@ -1477,7 +1727,7 @@ async function handleToolCall(name, args = {}) {
     case "gemini_web_status":
       return runWithFallback(
         args.backend,
-        () => webStatus(),
+        () => webStatus(args),
         () => desktopFallback.callTool("gemini_status", {})
       );
     case "gemini_web_open":

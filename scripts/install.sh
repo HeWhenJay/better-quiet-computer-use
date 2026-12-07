@@ -41,6 +41,7 @@ if [[ "$GEMINI_WEB_OPT" == "yes" ]]; then
         "${ROOT_DIR}/mcp/gemini-web-mcp.mjs"
       ],
       "env": {
+        "GEMINI_WEB_BROWSER_MODE": "host-first",
         "GEMINI_WEB_QUIET": "1",
         "GEMINI_WEB_DESKTOP_FALLBACK": "1"
       }

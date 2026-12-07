@@ -9,15 +9,16 @@ description: 静默操控 Google Gemini 网页版（https://gemini.google.com/ap
 
 ---
 
-## 一、通道优先级策略
+## 一、通道优先级策略（三级自动切换）
 
-1. **网页版优先（默认 `backend: "auto"`）**：
-   - 所有对话、模型切换、Deep Research / Canvas / 图片视频生成、无损 Markdown 读取、静默文件上传均优先走 `gemini-web`（复用 `quiet-display` 管理的后台有头 Chrome/Edge）。
-   - 相比原生桌面端，网页版由 Chrome 统一做内存与垃圾回收，绝不会挂载系统级全局快捷键/辅助功能钩子导致桌面点不动。
-2. **桌面端自动降级（仅 macOS）**：
-   - 当 `backend: "auto"`（默认）且网页版出现 `BROWSER_UNAVAILABLE`、`LOGIN_REQUIRED`（未登录 Google 账号）或页面超时时，若本机已安装 `bin/gemini-desktop-mcp` 且 `GEMINI_WEB_DESKTOP_FALLBACK=1`，`gemini-web` 会自动通过 stdio JSON-RPC 降级调用 `gemini-desktop` 对应工具，并在返回结果中标注 `"backend": "desktop_fallback"` 与 `fallbackReason`。
-   - 若需要原生桌面端专属功能（如本地文件夹挂载、屏幕共享、原生任务模式），可显式传 `backend: "desktop"` 或直接调用 `gemini-desktop` MCP。
-3. **长驻内存防膨胀**：
+1. **第一优先：用户日常可见浏览器（`browser_mode: "host-first"` 默认）**：
+   - 自动探测用户正在运行的日常 Chrome / Edge / Brave 的本地远程调试端口（兼容 Chrome 136+ `chrome://inspect/#remote-debugging` 的 `DevToolsActivePort` 直连与 `--remote-debugging-port=9222`）。
+   - **直接复用主浏览器的 Google 登录态**，无需重新登录，且用户可随时切到该标签页实时查看生成进度；默认不抢切当前活动标签页、绝不重启或置顶主浏览器。
+2. **第二优先：`quiet-display` 后台静默浏览器（`quiet`）**：
+   - 若用户主浏览器未开启远程调试，自动回退到 `quiet-display` 管理的虚拟屏 Chrome/Edge（固定持久化 Profile，登录一次即可长期免登）。
+3. **第三优先：macOS 原生 `gemini-desktop` 自动降级（`desktop_fallback`）**：
+   - 当 `backend: "auto"`（默认）且网页版出现 `BROWSER_UNAVAILABLE`、`LOGIN_REQUIRED` 或超时时，若本机为 macOS 且存在 `bin/gemini-desktop-mcp`，自动降级调用原生桌面端并在结果中标注 `"backend": "desktop_fallback"` 与 `fallbackReason`。
+4. **长驻内存防膨胀**：
    - 一次性查询优先 `temporary: true`；批量任务结束后可调用 `gemini_web_control(action: "close_tab")` 释放标签页内存。
 
 ---

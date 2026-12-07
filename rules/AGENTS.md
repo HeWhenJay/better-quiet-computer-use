@@ -21,7 +21,7 @@
 - **后台静默网页操控**：
   - 使用 `quiet-display` 的 `quiet_start(browser: "auto" | "chrome" | "edge")` 管理常驻有头浏览器，并通过 `quiet-browser` MCP 执行可信 CDP `click`、`scroll`、`drag`、`screenshot` 与 `batch`。
 - **静默操控 Gemini（网页版优先，桌面端作降级）**：
-  - **优先通道（`gemini-web` MCP，跨平台 macOS / Windows）**：日常问答、代码/文档分析、Deep Research、Canvas、多媒体生成与文件上传，**一律优先调用 `gemini-web` MCP**（通过 `quiet-display` 静默虚拟屏 Chrome/Edge 的 CDP 通道驱动 `https://gemini.google.com/app`，由浏览器统一回收内存，避免原生桌面客户端长时运行卡顿或抢占桌面点击；闲置后可调用 `gemini_web_control(action: "close_tab")` 释放标签页内存）。
+  - **优先通道（`gemini-web` MCP，跨平台 macOS / Windows）**：日常问答、代码/文档分析、Deep Research、Canvas、多媒体生成与文件上传，**一律优先调用 `gemini-web` MCP**（默认 `GEMINI_WEB_BROWSER_MODE=host-first`：优先附着用户日常已开启远程调试的 Chrome/Edge/Brave 复用现有 Google 登录态并便于实时查看进度，未开启时自动回退至 `quiet-display` 静默虚拟屏浏览器；由浏览器统一回收内存，避免原生桌面客户端长时运行卡顿或抢占桌面点击；闲置后可调用 `gemini_web_control(action: "close_tab")` 释放标签页内存）。
   - **降级通道（`gemini-desktop` MCP，仅 macOS）**：当 `gemini-web` 因未登录/浏览器不可用而自动触发降级（`backend: "auto"` 默认启用），或明确需要 macOS 原生桌面端专属能力（如任务模式本地文件夹挂载、屏幕共享、迷你对话）时，再降级使用 `gemini-desktop` MCP（15 个语义工具，严禁手工用底层 `quiet-mac` 拼装点击操作 Gemini 菜单；深度推理优先 `carbon`/`neon`，长思考采用 `wait_for_reply: false` 异步读取）。Windows 环境下仅使用 `gemini-web`。
 
 ## 3. 反卡死（NO-HANG）纪律
