@@ -80,6 +80,7 @@ $config = [ordered]@{
             command = $NodeExe
             args = @((Join-Path $RootDir "mcp\gemini-web-mcp.mjs"))
             env = [ordered]@{
+                GEMINI_WEB_BROWSER_MODE = "host-first"
                 GEMINI_WEB_QUIET = "1"
                 GEMINI_WEB_DESKTOP_FALLBACK = "0"
             }
