@@ -40,8 +40,11 @@ description: 静默操控 Google Gemini 网页版（https://gemini.google.com/ap
 
 ---
 
-## 三、首次登录提示
+## 三、首次使用引导（必读）
 
-若 `gemini_web_status` 返回 `loginRequired: true`：
-- 方式 1：将静默浏览器临时拉回主屏（`quiet_release_app`）登录一次 Google 账号，之后即可长期复用登录态 Cookie；
-- 方式 2：保持 `backend: "auto"`，在 macOS 上会自动平滑降级至 `gemini-desktop`。
+当 `gemini_web_status` 返回 `hostBrowserDetected: false` 或工具返回 `HOST_DEBUG_SETUP_REQUIRED` 时，**务必先提示用户完成下面一步授权，而不要让用户在无头/隐藏浏览器里重新登录一遍（既麻烦又看不到实时进度）**：
+1. 在你日常使用的 Chrome 地址栏输入并打开：`chrome://inspect/#remote-debugging`
+2. 勾选开启 **本地远程调试（Allow remote debugging for this browser instance）**（无需重启 Chrome，立即生效）；
+3. 首次连接时，Chrome 窗口会弹出一次 **“允许远程调试？”** 确认框，点击 **允许** 后即可直接复用你已登录的 Google/Gemini 账号，并随时在自己的浏览器标签页实时查看生成进度。
+
+> 如你明确不需要查看界面、希望完全隔离在后台运行，可显式传 `browser_mode: "quiet"` 使用 `quiet-display` 虚拟屏浏览器。
