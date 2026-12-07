@@ -16,6 +16,7 @@
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { request as httpRequest } from "node:http";
+import net from "node:net";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -53,7 +54,7 @@ const QUIET_DISPLAY_STATE = join(homedir(), ".pi", "agent", "quiet-display.json"
 const DESKTOP_MCP_BIN = join(BIN_DIR, "gemini-desktop-mcp");
 const TOOL_TIMEOUT_MS = Number(process.env.GEMINI_WEB_TIMEOUT_MS || 60000);
 const HOST_DEBUG_HINT =
-  "Open chrome://inspect/#remote-debugging in your everyday Chrome and enable remote debugging (or launch Chrome with --remote-debugging-port=9222) to reuse your login session and watch Gemini progress live.";
+  "首次使用请先在你日常使用的 Chrome 地址栏打开 chrome://inspect/#remote-debugging，勾选开启「本地远程调试 (Allow remote debugging for this browser instance)」（无需重启 Chrome，立即生效）；首次连接时在 Chrome 弹出框中点击「允许」即可直接复用你的登录态并实时查看进度。（若你明确希望使用后台隔离浏览器，可显式传 browser_mode='quiet'。）";
 
 const log = (...a) => console.error("[gemini-web]", ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -203,45 +204,40 @@ function readDevToolsActivePort(dir) {
   }
 }
 
-async function testWsConnectable(wsUrl, timeoutMs = 1800) {
+async function tcpPortListening(port, timeoutMs = 800) {
   return new Promise((resolvePromise) => {
     let settled = false;
-    let ws = null;
     const done = (ok) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       try {
-        if (ws && ws.close) ws.close();
+        sock.destroy();
       } catch {}
       resolvePromise(ok);
     };
+    const sock = net.createConnection({ host: "127.0.0.1", port });
     const timer = setTimeout(() => done(false), timeoutMs);
-    try {
-      ws = connectWs(wsUrl);
-      ws.ready.then(() => done(true)).catch(() => done(false));
-    } catch {
-      done(false);
-    }
+    sock.once("connect", () => done(true));
+    sock.once("error", () => done(false));
   });
 }
 
 /**
  * Probe the user's everyday visible browser (Chrome / Edge / Brave) for a live CDP endpoint.
- * Supports both Chrome 136+ `chrome://inspect/#remote-debugging` (DevToolsActivePort WS path)
- * and traditional `--remote-debugging-port` HTTP endpoints. Never restarts or raises windows.
+ * IMPORTANT: For Chrome 136+ `chrome://inspect/#remote-debugging` (DevToolsActivePort WS path),
+ * we ONLY do a passive TCP listening check here — NEVER a WebSocket handshake during probing —
+ * so Chrome will only show the "Allow remote debugging?" prompt ONCE when we actually attach.
  */
 async function probeHostBrowserEndpoint() {
   if (EXPLICIT_CDP_URL) {
-    if (await testWsConnectable(EXPLICIT_CDP_URL, 2000)) {
-      return {
-        source: "host",
-        browserLabel: "Host Browser (GEMINI_WEB_CDP_URL)",
-        port: null,
-        wsUrl: EXPLICIT_CDP_URL,
-        via: "env_url",
-      };
-    }
+    return {
+      source: "host",
+      browserLabel: "Host Browser (GEMINI_WEB_CDP_URL)",
+      port: null,
+      wsUrl: EXPLICIT_CDP_URL,
+      via: "env_url",
+    };
   }
 
   const candidates = [];
@@ -254,14 +250,13 @@ async function probeHostBrowserEndpoint() {
       candidates.push({ name: spec.name, port: info.port, wsPath: info.wsPath, via: "DevToolsActivePort" });
     }
   }
-  // Fallback probe for common explicit remote-debugging port 9222
   if (!candidates.some((c) => c.port === 9222)) {
     candidates.push({ name: "Host Browser (port 9222)", port: 9222, wsPath: null, via: "port_9222" });
   }
 
   for (const c of candidates) {
     try {
-      const ver = await httpJson(`http://127.0.0.1:${c.port}/json/version`, 1200);
+      const ver = await httpJson(`http://127.0.0.1:${c.port}/json/version`, 800);
       if (ver && ver.webSocketDebuggerUrl) {
         return {
           source: "host",
@@ -273,19 +268,16 @@ async function probeHostBrowserEndpoint() {
       }
     } catch {}
 
-    // Chrome 136+ chrome://inspect/#remote-debugging may disable /json/version HTTP
-    // while accepting direct WebSocket connections to the DevToolsActivePort path.
-    if (c.wsPath) {
-      const directWs = `ws://127.0.0.1:${c.port}${c.wsPath}`;
-      if (await testWsConnectable(directWs, 1800)) {
-        return {
-          source: "host",
-          browserLabel: c.name,
-          port: c.port,
-          wsUrl: directWs,
-          via: "DevToolsActivePort_ws",
-        };
-      }
+    // Chrome 136+ chrome://inspect/#remote-debugging disables /json/version HTTP
+    // and expects direct WebSocket connection to `ws://127.0.0.1:<port><wsPath>`.
+    if (c.wsPath && (await tcpPortListening(c.port, 800))) {
+      return {
+        source: "host",
+        browserLabel: c.name,
+        port: c.port,
+        wsUrl: `ws://127.0.0.1:${c.port}${c.wsPath}`,
+        via: "DevToolsActivePort_ws",
+      };
     }
   }
   return null;
@@ -382,7 +374,15 @@ async function ensureCdp(browserModePref = null) {
       if (endpoint) {
         log(`attaching to host browser: ${endpoint.browserLabel} (${endpoint.via})`);
       } else if (wantHostOnly) {
-        throw new Error(`BROWSER_UNAVAILABLE: No host browser with remote debugging found. ${HOST_DEBUG_HINT}`);
+        throw new Error(`HOST_DEBUG_SETUP_REQUIRED: 未检测到已开启本地远程调试的日常浏览器。${HOST_DEBUG_HINT}`);
+      } else {
+        // In host-first mode, if host browser debugging is not enabled yet and no quiet browser is already running,
+        // prompt the user to enable chrome://inspect/#remote-debugging instead of silently spawning an unlogged headless/hidden browser.
+        const existingQuietPort = QUIET ? quietChromePort() : null;
+        const existingQuietAlive = existingQuietPort ? await portAlive(existingQuietPort) : false;
+        if (!existingQuietAlive) {
+          throw new Error(`HOST_DEBUG_SETUP_REQUIRED: 未检测到已开启本地远程调试的日常 Chrome/Edge。${HOST_DEBUG_HINT}`);
+        }
       }
     }
 
@@ -452,8 +452,19 @@ async function ensureCdp(browserModePref = null) {
       );
     }
 
-    const ws = connectWs(endpoint.wsUrl);
-    await ws.ready;
+    const wsTimeoutMs = endpoint.source === "host" ? 30000 : 10000;
+    const ws = connectWs(endpoint.wsUrl, wsTimeoutMs);
+    try {
+      await ws.ready;
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (endpoint.source === "host" && /403|forbidden/i.test(msg)) {
+        throw new Error(
+          `HOST_DEBUG_DENIED: Chrome 拒绝了本地远程调试连接（HTTP 403）。请在日常 Chrome 弹出的「允许远程调试」提示框中点击「允许」后重试（或确认 chrome://inspect/#remote-debugging 已勾选开启）。`
+        );
+      }
+      throw e;
+    }
     const cdp = new CDP(ws);
     cdp.on((msg) => {
       if (msg.method === "__closed") {
