@@ -1,9 +1,11 @@
 ---
 name: gemini-desktop
-description: "[macOS only — requires native com.google.GeminiMacOS and gemini-desktop MCP; ignore completely on Windows or when gemini-desktop MCP tools are unavailable] 静默操控原生 macOS Gemini 桌面端（com.google.GeminiMacOS），完整封装对话模式、任务模式、云端电脑（远程浏览器）、屏幕共享、模型与思考强度切换、Deep Research、Canvas、多媒体生成、附件/文件夹接入、定时任务、Gems、迷你对话、生成控制与无损 Markdown 回复读取，并内置 NSMenu 虚拟屏自动防置顶护盾。"
+description: "[macOS only — 降级/原生专属通道，常规场景优先使用 gemini-web MCP] 静默操控原生 macOS Gemini 桌面端（com.google.GeminiMacOS），完整封装对话模式、任务模式、云端电脑（远程浏览器）、屏幕共享、模型与思考强度切换、Deep Research、Canvas、多媒体生成、附件/文件夹接入、定时任务、Gems、迷你对话、生成控制与无损 Markdown 回复读取，并内置 NSMenu 虚拟屏自动防置顶护盾。"
 ---
 
-# Gemini Desktop 静默全能力操控技能（`gemini-desktop` · macOS 专属）
+# Gemini Desktop 静默全能力操控技能（`gemini-desktop` · macOS 降级与原生专属通道）
+
+> **优先级说明（Web First）**：常规问答、代码分析、Deep Research、Canvas、文件上传等请**优先使用 `gemini-web` MCP**（基于静默浏览器的网页版，避免原生客户端长时运行高 CPU/卡顿及桌面点击拦截）。仅当 `gemini-web` 不可用（自动降级）或明确需要原生桌面端专属能力（任务模式本地文件夹挂载、屏幕共享、迷你对话）时，再使用本技能。
 
 > **平台边界（Platform Scope）**：本技能仅适用于已安装原生 `Gemini.app`（`com.google.GeminiMacOS`）且已注册 `gemini-desktop` MCP 的 **macOS** 环境。在 **Windows** 或未启用 `gemini-desktop` MCP 的环境中请完全忽略本技能。
 

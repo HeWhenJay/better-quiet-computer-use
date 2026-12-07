@@ -8,9 +8,12 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+GEMINI_WEB_OPT="yes"
 GEMINI_OPT="auto"
 for arg in "$@"; do
   case "$arg" in
+    --with-gemini-web) GEMINI_WEB_OPT="yes" ;;
+    --without-gemini-web) GEMINI_WEB_OPT="no" ;;
     --with-gemini-desktop) GEMINI_OPT="yes" ;;
     --without-gemini-desktop) GEMINI_OPT="no" ;;
   esac
@@ -25,6 +28,25 @@ elif [[ "$GEMINI_OPT" == "auto" ]]; then
   if [[ -d "/Applications/Gemini.app" || -d "$HOME/Applications/Gemini.app" ]]; then
     INCLUDE_GEMINI="yes"
   fi
+fi
+
+GEMINI_WEB_BLOCK=""
+if [[ "$GEMINI_WEB_OPT" == "yes" ]]; then
+  GEMINI_WEB_BLOCK=$(cat <<EOF
+,
+    "gemini-web": {
+      "command": "/bin/sh",
+      "args": [
+        "${ROOT_DIR}/mcp/run-node.sh",
+        "${ROOT_DIR}/mcp/gemini-web-mcp.mjs"
+      ],
+      "env": {
+        "GEMINI_WEB_QUIET": "1",
+        "GEMINI_WEB_DESKTOP_FALLBACK": "1"
+      }
+    }
+EOF
+)
 fi
 
 GEMINI_BLOCK=""
@@ -61,12 +83,12 @@ cat > "$ROOT_DIR/mcp_config.json" <<EOF
         "PI_BROWSER_HEADLESS": "0",
         "PI_BROWSER_QUIET": "1"
       }
-    }${GEMINI_BLOCK}
+    }${GEMINI_WEB_BLOCK}${GEMINI_BLOCK}
   }
 }
 EOF
 
-echo "[install] Generated $ROOT_DIR/mcp_config.json (gemini-desktop: $INCLUDE_GEMINI)"
+echo "[install] Generated $ROOT_DIR/mcp_config.json (gemini-web: $GEMINI_WEB_OPT, gemini-desktop fallback: $INCLUDE_GEMINI)"
 if [[ "$INCLUDE_GEMINI" == "no" ]]; then
   echo "[install] Skipped optional gemini-desktop MCP (Gemini.app not found; re-run with --with-gemini-desktop to force enable)."
 fi
