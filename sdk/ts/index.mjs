@@ -30,6 +30,7 @@ export class McpStdioClient {
     this.proc = spawn(this.command, this.args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...(this.env || {}) },
+      windowsHide: true,
     });
     this.rl = createInterface({ input: this.proc.stdout });
     this.rl.on("line", (line) => {
@@ -130,6 +131,12 @@ export class Computer {
       display: () => nodeEntry("quiet-display-mcp.mjs"),
       browser: () => nodeEntry("quiet-browser-mcp.mjs", { PI_BROWSER_HEADLESS: "0", PI_BROWSER_QUIET: "1" }),
       vm: () => nodeEntry("quiet-vm-mcp.mjs"),
+      "gemini-web": () =>
+        nodeEntry("gemini-web-mcp.mjs", {
+          GEMINI_WEB_BROWSER_MODE: "host-first",
+          GEMINI_WEB_QUIET: "1",
+          GEMINI_WEB_DESKTOP_FALLBACK: IS_WIN ? "0" : "1",
+        }),
       gemini: () => new McpStdioClient(join(this.root, "bin", "gemini-desktop-mcp")),
     };
     if (!map[key]) throw new Error(`Unknown server '${key}'`);

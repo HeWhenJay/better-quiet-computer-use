@@ -67,7 +67,10 @@ namespace QuietComputerUse.Common
         public const uint WM_KEYDOWN = 0x0100;
         public const uint WM_KEYUP = 0x0101;
         public const uint WM_CHAR = 0x0102;
+        public const uint WM_SYSKEYDOWN = 0x0104;
+        public const uint WM_SYSKEYUP = 0x0105;
         public const uint WM_MOUSEMOVE = 0x0200;
+        public const uint WM_MOUSEHOVER = 0x02A1;
         public const uint WM_LBUTTONDOWN = 0x0201;
         public const uint WM_LBUTTONUP = 0x0202;
         public const uint WM_LBUTTONDBLCLK = 0x0203;
@@ -92,11 +95,15 @@ namespace QuietComputerUse.Common
         public const int WHEEL_DELTA = 120;
 
         public const int VK_RETURN = 0x0D;
+        public const int VK_SHIFT = 0x10;
+        public const int VK_CONTROL = 0x11;
+        public const int VK_MENU = 0x12;
         public const int VK_ESCAPE = 0x1B;
         public const int VK_PRIOR = 0x21;
         public const int VK_NEXT = 0x22;
         public const int VK_END = 0x23;
         public const int VK_HOME = 0x24;
+        public const int VK_LWIN = 0x5B;
 
         public const uint CWP_ALL = 0x0000;
         public const uint CWP_SKIPINVISIBLE = 0x0001;
@@ -392,6 +399,12 @@ namespace QuietComputerUse.Common
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern short VkKeyScanW(char ch);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr SendMessageTimeoutW(

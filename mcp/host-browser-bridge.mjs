@@ -1,70 +1,140 @@
 #!/usr/bin/env node
 /**
  * host-browser-bridge.mjs
- * Branch: feat/mac-host-browser-attach
- *
- * Extension-free, zero-focus-theft discovery and attachment for already-running
- * everyday host browsers on macOS (Google Chrome, Safari, Microsoft Edge, Brave).
+ * Cross-platform (macOS + Windows) extension-free, zero-focus-theft discovery and
+ * attachment for already-running everyday host browsers:
+ *  - macOS: Google Chrome, Safari, Microsoft Edge, Brave (DevToolsActivePort CDP + Apple Events)
+ *  - Windows: Google Chrome, Microsoft Edge, Brave (DevToolsActivePort / Chrome 136+ WS CDP + silent window discovery)
  *
  * Design rules:
- *  - Never launches a browser that is not already running (checks pgrep / System Events first).
- *  - Never calls `activate` or raises host browser windows.
- *  - Never forcefully restarts or closes the user's everyday browser.
- *  - Probes default user-data-dir `DevToolsActivePort` so full trusted CDP attach
- *    works automatically whenever local remote debugging is enabled, while gracefully
- *    falling back to silent Apple Events (JXA/AppleScript) otherwise.
+ *  - Never launches a browser that is not already running.
+ *  - Never activates, raises, or forcefully restarts the user's everyday browser.
+ *  - All Windows child processes run with `windowsHide: true` and hard timeouts.
  */
 
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
+import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 const IS_MAC = process.platform === "darwin";
+const IS_WIN = process.platform === "win32";
 
-export const HOST_BROWSERS = {
-  chrome: {
-    id: "chrome",
-    appName: "Google Chrome",
-    bundleId: "com.google.Chrome",
-    kind: "chromium",
-    userDataDir: join(homedir(), "Library/Application Support/Google/Chrome"),
-  },
-  safari: {
-    id: "safari",
-    appName: "Safari",
-    bundleId: "com.apple.Safari",
-    kind: "safari",
-    userDataDir: null,
-  },
-  edge: {
-    id: "edge",
-    appName: "Microsoft Edge",
-    bundleId: "com.microsoft.edgemac",
-    kind: "chromium",
-    userDataDir: join(homedir(), "Library/Application Support/Microsoft Edge"),
-  },
-  brave: {
-    id: "brave",
-    appName: "Brave Browser",
-    bundleId: "com.brave.Browser",
-    kind: "chromium",
-    userDataDir: join(homedir(), "Library/Application Support/BraveSoftware/Brave-Browser"),
-  },
-};
+function winLocalAppData() {
+  return process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+}
+
+export const HOST_BROWSERS = IS_WIN
+  ? {
+      chrome: {
+        id: "chrome",
+        appName: "Google Chrome",
+        processName: "chrome",
+        kind: "chromium",
+        userDataDir: join(winLocalAppData(), "Google", "Chrome", "User Data"),
+        inspectUrl: "chrome://inspect/#remote-debugging",
+      },
+      edge: {
+        id: "edge",
+        appName: "Microsoft Edge",
+        processName: "msedge",
+        kind: "chromium",
+        userDataDir: join(winLocalAppData(), "Microsoft", "Edge", "User Data"),
+        inspectUrl: "edge://inspect/#remote-debugging",
+      },
+      brave: {
+        id: "brave",
+        appName: "Brave Browser",
+        processName: "brave",
+        kind: "chromium",
+        userDataDir: join(winLocalAppData(), "BraveSoftware", "Brave-Browser", "User Data"),
+        inspectUrl: "brave://inspect/#remote-debugging",
+      },
+    }
+  : {
+      chrome: {
+        id: "chrome",
+        appName: "Google Chrome",
+        bundleId: "com.google.Chrome",
+        kind: "chromium",
+        userDataDir: join(homedir(), "Library/Application Support/Google/Chrome"),
+        inspectUrl: "chrome://inspect/#remote-debugging",
+      },
+      safari: {
+        id: "safari",
+        appName: "Safari",
+        bundleId: "com.apple.Safari",
+        kind: "safari",
+        userDataDir: null,
+        inspectUrl: null,
+      },
+      edge: {
+        id: "edge",
+        appName: "Microsoft Edge",
+        bundleId: "com.microsoft.edgemac",
+        kind: "chromium",
+        userDataDir: join(homedir(), "Library/Application Support/Microsoft Edge"),
+        inspectUrl: "edge://inspect/#remote-debugging",
+      },
+      brave: {
+        id: "brave",
+        appName: "Brave Browser",
+        bundleId: "com.brave.Browser",
+        kind: "chromium",
+        userDataDir: join(homedir(), "Library/Application Support/BraveSoftware/Brave-Browser"),
+        inspectUrl: "brave://inspect/#remote-debugging",
+      },
+    };
 
 function execFileWithTimeout(bin, args, timeoutMs = 12000) {
   return new Promise((resolve) => {
-    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      resolve({
-        ok: !err,
-        code: err ? err.code || 1 : 0,
-        stdout: String(stdout || ""),
-        stderr: String(stderr || ""),
-        error: err ? err.message : null,
-      });
-    });
+    execFile(
+      bin,
+      args,
+      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          code: err ? err.code || 1 : 0,
+          stdout: String(stdout || ""),
+          stderr: String(stderr || ""),
+          error: err ? err.message : null,
+        });
+      }
+    );
+  });
+}
+
+function runWindowsPowerShell(script, timeoutMs = 8000) {
+  const encoded = Buffer.from(
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\n" + script,
+    "utf16le"
+  ).toString("base64");
+  return execFileWithTimeout(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+    timeoutMs
+  );
+}
+
+function probeTcpPortOpen(port, timeoutMs = 450) {
+  return new Promise((resolve) => {
+    const sock = createConnection({ host: "127.0.0.1", port: Number(port) });
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      try {
+        sock.destroy();
+      } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("timeout", () => finish(false));
+    sock.once("error", () => finish(false));
   });
 }
 
@@ -97,15 +167,146 @@ export function normalizeBrowserId(raw) {
   if (!s || s === "all" || s === "auto") return "all";
   if (s.includes("chrome")) return "chrome";
   if (s.includes("safari")) return "safari";
-  if (s.includes("edge")) return "edge";
+  if (s.includes("edge") || s.includes("msedge")) return "edge";
   if (s.includes("brave")) return "brave";
   return s;
+}
+
+/**
+ * Lightweight single-shot CDP WebSocket JSON-RPC helper for Windows host-browser queries/eval
+ * (compatible with both classic --remote-debugging-port and Chrome 136+ DevToolsActivePort WS).
+ */
+async function cdpWsSession(wsUrl, fn, timeoutMs = 8000) {
+  if (typeof WebSocket === "undefined") {
+    throw new Error("Global WebSocket unavailable in this Node runtime (requires Node >= 22)");
+  }
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const pending = new Map();
+    let seq = 0;
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        ws.close();
+      } catch {}
+      reject(new Error(`Host CDP session timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {}
+    };
+
+    const sendCmd = (method, params = {}, sessionId = null) =>
+      new Promise((res, rej) => {
+        const id = ++seq;
+        pending.set(id, { res, rej });
+        const payload = { id, method, params };
+        if (sessionId) payload.sessionId = sessionId;
+        ws.send(JSON.stringify(payload));
+      });
+
+    ws.addEventListener("message", (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(String(ev.data || ""));
+      } catch {
+        return;
+      }
+      if (msg.id && pending.has(msg.id)) {
+        const { res, rej } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else res(msg.result);
+      }
+    });
+
+    ws.addEventListener("error", () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("Host CDP WebSocket connection failed"));
+    });
+
+    ws.addEventListener("open", async () => {
+      try {
+        const out = await fn(sendCmd);
+        if (!settled) {
+          settled = true;
+          cleanup();
+          resolve(out);
+        }
+      } catch (e) {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(e);
+        }
+      }
+    });
+  });
 }
 
 /**
  * Check which supported host browsers are currently running without launching any.
  */
 export async function detectRunningHostBrowsers() {
+  if (IS_WIN) {
+    const ps = `
+      $targets = @('chrome','msedge','brave')
+      $procs = Get-Process -Name $targets -ErrorAction SilentlyContinue
+      $byName = @{}
+      foreach ($p in $procs) {
+        $n = $p.ProcessName.ToLower()
+        if (-not $byName.ContainsKey($n)) { $byName[$n] = @{ pids = @(); windows = @() } }
+        $byName[$n].pids += $p.Id
+        if ($p.MainWindowHandle -ne 0 -and -not [string]::IsNullOrWhiteSpace($p.MainWindowTitle)) {
+          $byName[$n].windows += @{ pid = $p.Id; hwnd = [int64]$p.MainWindowHandle; title = $p.MainWindowTitle }
+        }
+      }
+      # Also passively check for explicit --remote-debugging-port flags on browser processes
+      $ports = @{}
+      try {
+        $cim = Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe'" -ErrorAction SilentlyContinue
+        foreach ($c in $cim) {
+          if ($c.CommandLine -match '--remote-debugging-port=(\d+)') {
+            $pn = ($c.Name -replace '\.exe$','').ToLower()
+            $ports[$pn] = [int]$Matches[1]
+          }
+        }
+      } catch {}
+      @{ procs = $byName; ports = $ports } | ConvertTo-Json -Depth 6 -Compress
+    `;
+    const r = await runWindowsPowerShell(ps, 7000);
+    if (!r.ok) return [];
+    let parsed = null;
+    try {
+      parsed = JSON.parse(r.stdout.trim() || "{}");
+    } catch {
+      return [];
+    }
+    const procs = parsed.procs || {};
+    const ports = parsed.ports || {};
+    const found = [];
+    for (const spec of Object.values(HOST_BROWSERS)) {
+      const hit = procs[spec.processName];
+      if (hit && Array.isArray(hit.pids) && hit.pids.length > 0) {
+        found.push({
+          ...spec,
+          pids: hit.pids,
+          windows: Array.isArray(hit.windows) ? hit.windows : [],
+          cmdLineCdpPort: ports[spec.processName] || null,
+        });
+      }
+    }
+    return found;
+  }
+
   if (!IS_MAC) return [];
   const jxa = `
     const se = Application("System Events");
@@ -142,7 +343,8 @@ export async function detectRunningHostBrowsers() {
 
 /**
  * Probe whether a Chromium host browser already exposes a live local CDP endpoint
- * (from default profile DevToolsActivePort or an explicit port).
+ * (from default profile DevToolsActivePort, process CLI port, or an explicit port).
+ * Supports Chrome 136+ `chrome://inspect/#remote-debugging` passive TCP DevToolsActivePort WS.
  */
 export async function probeHostCdp(spec, httpJsonFn, explicitPort = null) {
   if (!spec || spec.kind !== "chromium") return null;
@@ -150,6 +352,9 @@ export async function probeHostCdp(spec, httpJsonFn, explicitPort = null) {
   const candidates = [];
   if (explicitPort && Number(explicitPort) > 0) {
     candidates.push({ port: Number(explicitPort), wsPath: null, source: "explicit" });
+  }
+  if (spec.cmdLineCdpPort && Number(spec.cmdLineCdpPort) > 0) {
+    candidates.push({ port: Number(spec.cmdLineCdpPort), wsPath: null, source: "cmdline" });
   }
   if (spec.userDataDir) {
     const portFile = join(spec.userDataDir, "DevToolsActivePort");
@@ -168,30 +373,145 @@ export async function probeHostCdp(spec, httpJsonFn, explicitPort = null) {
   }
 
   for (const c of candidates) {
-    try {
-      const ver = await httpJsonFn(`http://127.0.0.1:${c.port}/json/version`, 1200);
-      if (ver && ver.webSocketDebuggerUrl) {
+    // 1. Try classic HTTP /json/version when available (does not trigger Chrome 136+ WS prompt)
+    if (httpJsonFn) {
+      try {
+        const ver = await httpJsonFn(`http://127.0.0.1:${c.port}/json/version`, 900);
+        if (ver && ver.webSocketDebuggerUrl) {
+          return {
+            port: c.port,
+            wsUrl: ver.webSocketDebuggerUrl,
+            browser: ver.Browser || spec.appName,
+            source: c.source,
+            httpAvailable: true,
+          };
+        }
+      } catch {}
+    }
+    // 2. Chrome 136+ `chrome://inspect/#remote-debugging` exposes DevToolsActivePort WS directly
+    // Use passive TCP connect check so probing never triggers duplicate Chrome allow dialogs.
+    if (c.wsPath) {
+      const open = await probeTcpPortOpen(c.port, 450);
+      if (open) {
         return {
           port: c.port,
-          wsUrl: ver.webSocketDebuggerUrl,
-          browser: ver.Browser || spec.appName,
-          source: c.source,
+          wsUrl: `ws://127.0.0.1:${c.port}${c.wsPath}`,
+          browser: spec.appName,
+          source: "DevToolsActivePort_ws",
+          httpAvailable: false,
         };
       }
-    } catch {}
+    }
   }
   return null;
 }
 
+async function listWindowsCdpTabs(cdp, httpJsonFn) {
+  if (cdp.httpAvailable && httpJsonFn) {
+    try {
+      const raw = await httpJsonFn(`http://127.0.0.1:${cdp.port}/json/list`, 1500);
+      if (Array.isArray(raw)) {
+        return raw
+          .filter((t) => t.type === "page")
+          .map((t, idx) => ({
+            window_index: 0,
+            tab_index: idx,
+            active: idx === 0,
+            targetId: t.id,
+            title: t.title || "",
+            url: t.url || "",
+          }));
+      }
+    } catch {}
+  }
+  if (cdp.wsUrl) {
+    const res = await cdpWsSession(cdp.wsUrl, async (sendCmd) => {
+      const r = await sendCmd("Target.getTargets", {});
+      return (r?.targetInfos || [])
+        .filter((t) => t.type === "page")
+        .map((t, idx) => ({
+          window_index: 0,
+          tab_index: idx,
+          active: idx === 0,
+          targetId: t.targetId,
+          title: t.title || "",
+          url: t.url || "",
+        }));
+    });
+    return res;
+  }
+  return [];
+}
+
 /**
- * List all open windows & tabs of running everyday macOS browsers without
- * activating or raising any browser window.
+ * List all open windows & tabs of running everyday browsers without activating or raising any window.
  */
 export async function listHostBrowserTabs({ browser = "all", httpJsonFn = null } = {}) {
+  if (IS_WIN) {
+    const wanted = normalizeBrowserId(browser);
+    const running = await detectRunningHostBrowsers();
+    const targets = wanted === "all" ? running : running.filter((b) => b.id === wanted);
+
+    const browserSummaries = [];
+    const allTabs = [];
+
+    for (const spec of targets) {
+      const cdp = await probeHostCdp(spec, httpJsonFn);
+      let tabs = [];
+      let errMsg = null;
+      if (cdp) {
+        try {
+          tabs = await listWindowsCdpTabs(cdp, httpJsonFn);
+        } catch (e) {
+          errMsg = `CDP tab listing failed: ${e.message}`;
+        }
+      } else {
+        // Zero-intrusion fallback: report visible top-level window titles + 1-step CDP setup hint
+        tabs = (spec.windows || []).map((w, wi) => ({
+          window_index: wi,
+          tab_index: 0,
+          active: true,
+          hwnd: w.hwnd,
+          title: w.title,
+          url: "(enable remote debugging to inspect full URLs & background tabs)",
+        }));
+        errMsg = `Local remote debugging not enabled on ${spec.appName}. Open ${spec.inspectUrl || "chrome://inspect/#remote-debugging"} and toggle remote debugging on for full silent CDP tab inspection & attach.`;
+      }
+
+      browserSummaries.push({
+        browser: spec.id,
+        appName: spec.appName,
+        processName: spec.processName,
+        pids: spec.pids,
+        tabCount: tabs.length,
+        cdpAvailable: Boolean(cdp),
+        cdpPort: cdp ? cdp.port : null,
+        cdpSource: cdp ? cdp.source : null,
+        hint: !cdp ? `Enable ${spec.inspectUrl || "chrome://inspect/#remote-debugging"} for full silent CDP tab control.` : null,
+        error: errMsg,
+      });
+
+      for (const t of tabs) {
+        allTabs.push({
+          browser: spec.id,
+          appName: spec.appName,
+          ...t,
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      platform: process.platform,
+      browsers: browserSummaries,
+      tabs: allTabs,
+    };
+  }
+
   if (!IS_MAC) {
     return {
       ok: false,
-      error: "host_tabs is currently implemented for macOS (Windows host-browser bridge pending).",
+      error: `host_tabs is not supported on platform '${process.platform}'.`,
       browsers: [],
       tabs: [],
     };
@@ -216,8 +536,6 @@ export async function listHostBrowserTabs({ browser = "all", httpJsonFn = null }
             try {
               const w = wins[wi];
               const curTab = w.currentTab();
-              let curUrl = "";
-              try { curUrl = curTab.url() || ""; } catch (e) {}
               const tabs = w.tabs();
               for (let ti = 0; ti < tabs.length; ti++) {
                 try {
@@ -309,7 +627,7 @@ function escapeJsForAppleScript(js) {
 }
 
 /**
- * Perform silent, zero-focus-theft operations on a host Chrome/Safari/Edge/Brave tab
+ * Perform silent, zero-focus-theft operations on a running host browser tab
  * without restarting the user's browser:
  *  - action: "read_text" | "eval" | "navigate" | "activate_tab"
  */
@@ -320,20 +638,90 @@ export async function executeHostBrowserAction({
   action = "read_text",
   expression = "",
   url = "",
+  httpJsonFn = null,
+  cdp_port = null,
 } = {}) {
-  if (!IS_MAC) {
-    return { ok: false, error: "host_eval is currently implemented for macOS only." };
-  }
-
   const bid = normalizeBrowserId(browser);
   const spec = HOST_BROWSERS[bid];
   if (!spec) {
-    return { ok: false, error: `Unsupported host browser '${browser}' (use chrome|safari|edge|brave)` };
+    return {
+      ok: false,
+      error: `Unsupported host browser '${browser}' on ${process.platform} (supported: ${Object.keys(HOST_BROWSERS).join("|")})`,
+    };
   }
 
   const running = await detectRunningHostBrowsers();
-  if (!running.some((b) => b.id === bid)) {
+  const runningSpec = running.find((b) => b.id === bid);
+  if (!runningSpec) {
     return { ok: false, error: `${spec.appName} is not currently running (will not auto-launch host browser).` };
+  }
+
+  if (IS_WIN) {
+    const cdp = await probeHostCdp(runningSpec, httpJsonFn, cdp_port);
+    if (!cdp || !cdp.wsUrl) {
+      return {
+        ok: false,
+        error: `${spec.appName} is running on Windows but does not expose a local CDP endpoint. Open ${spec.inspectUrl || "chrome://inspect/#remote-debugging"} and enable local remote debugging (no restart needed), or use sandbox quiet-browser.`,
+      };
+    }
+
+    const tabs = await listWindowsCdpTabs(cdp, httpJsonFn);
+    if (!tabs.length) {
+      return { ok: false, error: `No page tabs found on ${spec.appName} CDP endpoint (port ${cdp.port}).` };
+    }
+    const tIdx = tab_index !== null && tab_index !== undefined && Number(tab_index) >= 0 ? Number(tab_index) : 0;
+    const target = tabs[Math.min(tIdx, tabs.length - 1)];
+    const act = String(action || "read_text").trim().toLowerCase();
+
+    try {
+      const out = await cdpWsSession(cdp.wsUrl, async (sendCmd) => {
+        if (act === "activate_tab") {
+          await sendCmd("Target.activateTarget", { targetId: target.targetId });
+          return `${target.title} | ${target.url}`;
+        }
+        const attached = await sendCmd("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+        const sid = attached?.sessionId;
+        if (!sid) throw new Error("Failed to attach CDP session to host tab");
+
+        if (act === "navigate") {
+          const safeUrl = String(url || "").trim();
+          if (!safeUrl) throw new Error("url is required for navigate");
+          await sendCmd("Page.navigate", { url: safeUrl }, sid);
+          return `navigated: ${safeUrl}`;
+        }
+
+        const jsCode =
+          act === "read_text"
+            ? `(function(){ var t = (document.body && document.body.innerText) ? document.body.innerText : ''; return JSON.stringify({ title: document.title, url: location.href, text: t.slice(0, 12000), total_chars: t.length }); })()`
+            : String(expression || "");
+        if (!jsCode.trim()) throw new Error("expression is required for action='eval'");
+
+        const ev = await sendCmd(
+          "Runtime.evaluate",
+          { expression: jsCode, returnByValue: true, awaitPromise: true },
+          sid
+        );
+        if (ev?.exceptionDetails) {
+          throw new Error(ev.exceptionDetails.text || "JS evaluation exception");
+        }
+        const val = ev?.result?.value;
+        return typeof val === "string" ? val : JSON.stringify(val);
+      });
+
+      return {
+        ok: true,
+        transport: "windows-host-cdp",
+        cdpPort: cdp.port,
+        tab: { tab_index: target.tab_index, title: target.title, url: target.url },
+        result: out,
+      };
+    } catch (e) {
+      return { ok: false, error: `Windows host CDP ${act} failed: ${e.message}` };
+    }
+  }
+
+  if (!IS_MAC) {
+    return { ok: false, error: `host_eval is not supported on platform '${process.platform}'.` };
   }
 
   const wIdx = Math.max(0, Number(window_index || 0)) + 1; // AppleScript is 1-based

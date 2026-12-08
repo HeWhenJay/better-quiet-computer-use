@@ -84,10 +84,12 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 
 | Component | macOS Implementation | Windows Implementation | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`quiet-mac` / `quiet-win`** | `src/mac/QuietMac.swift` → `bin/quiet-mac` (16 tools) | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe` (16 tools) | Symmetric native desktop Accessibility / UIA MCP server. |
-| **`quiet-cursor`** | `src/mac/QuietCursor.swift` + `src/mac/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | Click-through AI cursor overlay, status capsule, double-`ESC` abort, and multi-window live PiP. |
+| **`quiet-mac` / `quiet-win`** | `src/mac/QuietMac*.swift` → `bin/quiet-mac` (23 tools) | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe` (23 tools) | Symmetric native desktop Accessibility / UIA MCP (`key`, `clipboard`, `hover`, `observe`, `perceive`, `record`/`replay`, risk gate). |
+| **`quiet-cursor`** | `src/mac/QuietCursor.swift` + `src/mac/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | Click-through AI cursor overlay, draggable status capsule (locate/hide/reset), double-`ESC` abort, and multi-window live PiP. |
 | **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/mac/vdisplay.m` + `src/mac/quietwin.swift` (8 tools) | `mcp/quiet-display-mcp.mjs` + `src/win/WindowSandbox/*.cs` (`bin/quietwin.exe`, 8 tools) | Diagonal `CGVirtualDisplay` / off-screen sandbox, Chrome/Edge switching, zero-intrusion app launch/restart & confinement. |
-| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` (14 tools) | `mcp/quiet-browser-mcp.mjs` (14 tools) | Zero-dependency CDP MCP server with trusted `click`, container `scroll`, smooth `drag`, `screenshot`, and 50-step `batch`. |
+| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs` (17 tools) | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs` (17 tools) | Zero-dependency CDP MCP + extension-free everyday host browser attach (`host_tabs`, `attach_host_browser`, `host_eval`). |
+| **`quiet-vm`** | `mcp/quiet-vm-mcp.mjs` + `src/mac/QuietVM.swift` (8 tools) | `mcp/quiet-vm-mcp.mjs` (WSL2 / Windows Sandbox / Hyper-V, 8 tools) | Default-OFF lazy strong-isolation engine and `NEEDS_ISOLATION_CONFIRMATION` risk gate. |
+| **`gemini-web`** | `mcp/gemini-web-mcp.mjs` (10 tools, optional `gemini-desktop` fallback) | `mcp/gemini-web-mcp.mjs` (10 tools, web-only) | Cross-platform web-first Gemini controller (`host-first` browser attach + `quiet-display` fallback). |
 | **`gemini-desktop`** *(macOS optional)* | `src/mac/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp` (15 tools) | *Skipped automatically on Windows* | Native macOS `com.google.GeminiMacOS` silent controller with `NSMenu` virtual-display anti-top-intrusion shield. |
 
 ```text
@@ -145,7 +147,7 @@ cd "$HOME\.gemini\config\plugins\quiet-computer-use"
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-`install.ps1` compiles `bin\quietwin.exe`, `bin\quiet-win.exe`, and `bin\quiet-cursor.exe` (`/target:winexe`, zero console flash) using Windows' built-in `.NET Framework 4.x` `csc.exe` and writes `mcp_config.json` (containing `quiet-win`, `quiet-display`, and `quiet-browser` only). Verify with:
+`install.ps1` compiles `bin\quietwin.exe`, `bin\quiet-win.exe`, and `bin\quiet-cursor.exe` (`/target:winexe`, zero console flash) using Windows' built-in `.NET Framework 4.x` `csc.exe` and writes `mcp_config.json` (`quiet-win`, `quiet-display`, `quiet-browser`, `quiet-vm`, and `gemini-web`; unified `cli\quiet-cli.cmd` and zero-dependency Python/TS SDKs also work out of the box). Verify with:
 
 ```powershell
 .\bin\quiet-win.exe --selftest
@@ -155,22 +157,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 ## Available MCP Tools
 
-### `quiet-mac` (macOS, 16 Tools) / `quiet-win` (Windows, 16 Tools)
-- `info(prompt?)` — Inspect Accessibility / UIA readiness, offline OCR language, and cursor IPC path.
-- `apps()` / `windows(pid)` — List running desktop apps and windows (`wid`, bounds, and `cloaked` state on Windows).
-- `tree(pid, window?, limit?, depth?, query?, role?, interactive_only?)` — Export a compact UI tree with `@aN` refs.
-- `find(pid, window?, query, role?, visible_only?, limit?)` — Ranked visible-first & exact-match-first UI search.
-- `ocr_find(pid, window?, query, match_index?, resolve_ax?, highlight?, limit?)` — Offline OCR text search with coordinate mapping and `@aN` reverse lookup.
-- `press(ref?, pid?, window?, x?, y?, action?, button?, click_count?, fallback_click?, expect?)` — Silent semantic click with `expect` guard and background window-coordinate click fallback.
-- `set(ref, text, auto_fallback?, expect?)` — Direct value write with read-back verification (`AXValue` on macOS; `ValuePattern` + `WM_SETTEXT` on Windows).
-- `menu(pid, window?, click_path?)` — List or silently invoke menu bar commands.
-- `scroll(ref?, pid?, window?, direction?, pages?, amount?, axis?, pixels?, to?, mode?, x?, y?)` — Background mouse-wheel scrolling, `page_key` document page-turning, and UIA/AX scrolling.
-- `drag(pid?, window?, from_ref?, to_ref?, from_x?, from_y?, to_x?, to_y?, dx?, dy?, steps?, duration_ms?)` — Zero-focus background press-and-drag for sliders, scrollbars, and canvases.
-- `batch(pid?, window?, steps, stop_on_error?, step_delay_ms?)` — Up to 50 sequential actions with `$var` bindings and per-step emergency-stop checks.
-- `shot(pid, window?, path?, ocr?, ocr_boxes?)` — Silent single-window capture with offline OCR text and bounding boxes.
-- `cursor(...)` — Configure the click-through AI cursor overlay and status capsule (`layer_mode`, `show_status`, `reset_status_position`).
-- `pip(...)` — Control the multi-window live PiP monitor (`mode: "auto"`, `focus`/`grid` layouts, `bring_to_main` / `send_to_virtual`).
-- `control(action?, reason?, target?)` — Manage cross-process emergency stop (`abort`/`resume`) and sensitive app protection.
+### `quiet-mac` (macOS, 23 Tools) / `quiet-win` (Windows, 23 Tools)
+- **Core Controls & Inspection (16 Tools)**: `info`, `apps`, `windows`, `tree` (`depth` / `max_depth`), `find`, `ocr_find` (`match_index`), `press` (`@aN` / `@vN` + `capture_id`), `set`, `menu` (`window`), `scroll` (`pages` / `amount` / `pixels` / `page_key`), `drag` (`@aN` / `@vN`), `batch` (50 steps, `$var` via `as`/`save_as`), `shot` (`scope: "window" | "desktop"` + `capture_id` + OCR), `cursor` (`reset_status_position`), `pip`, `control` (abort/resume, sensitive-app guard, and `risk_status`/`confirm_risk` isolation gate).
+- **Cua-Parity Extensions (7 Tools, 100% Symmetric on macOS & Windows)**:
+  - `key(pid?, ref?, key?, hotkey?, modifiers?, text?, count?, hold_ms?)` — Zero-focus background key/hotkey/Unicode typing (`postToPid` on macOS; `PostMessageW` on Windows).
+  - `clipboard(action?, text?, image_path?, file_path?, auto_snapshot?, max_chars?)` — Atomic clipboard read/write/snapshot/restore for text, images, and files.
+  - `hover(ref?, pid?, x?, y?, dwell_ms?, reveal_alternate_ui?)` — Zero-mouse-hijack background hover (`AXShowAlternateUI` on macOS; `WM_MOUSEMOVE` + `WM_MOUSEHOVER` on Windows).
+  - `observe(pid, window?, limit?, depth?, include_screenshot?, include_ocr?)` — Single-call bimodal tree + silent screenshot (`capture_id`) + optional OCR.
+  - `perceive(scope?, pid?, window?, include_icons?, include_ax?, annotate?, max_regions?, backend?)` — Zero-dependency visual/icon perception fusing OCR, UI controls, and icon regions into `@v1..@vN` Set-of-Mark annotations clickable via `press(ref: "@vN")`.
+  - `record(...)` / `replay(...)` — Opt-in trajectory recording and replay with automatic `[REDACTED]` secret scrubbing, `batch` export, and TTL/disk-budget pruning.
 
 ### `quiet-display` (8 Tools)
 - `quiet_status()` / `quiet_check()` — Inspect sandbox/virtual-display coordinates, `browserKind`, ~60fps browser health, pause state, and confined apps.
@@ -179,8 +174,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 - `quiet_restart_app(target, confine?, args?, graceMs?)` — Atomically and silently restart any GUI app without popping it to the top of the screen.
 - `quiet_confine_app(target)` / `quiet_release_app(target)` — Confine an already-running app or restore its windows to the main screen.
 
-### `quiet-browser` (14 Tools)
-- `navigate`, `snapshot`, `click`, `type`, `press`, `scroll` (`pages?` / `pixels?`), `drag`, `screenshot` (`full_page?`), `batch`, `wait`, `eval`, `back`, `tabs`, `quit`.
+### `quiet-browser` (17 Tools)
+- Sandboxed trusted CDP: `navigate`, `snapshot`, `click`, `type`, `press`, `scroll` (`pages?` / `pixels?`), `drag`, `screenshot` (`full_page?`), `batch`, `wait`, `eval`, `back`, `tabs`, `quit`.
+- Extension-free host browser attach (macOS Chrome/Safari/Edge/Brave & Windows Chrome/Edge/Brave): `host_tabs`, `attach_host_browser`, `host_eval`.
+
+### `quiet-vm` (8 Tools, Cross-Platform On-Demand Isolation)
+- `vm_status`, `vm_assess_risk`, `vm_list`, `vm_create`, `vm_start`, `vm_stop`, `vm_exec`, `vm_destroy` (macOS Apple Virtualization.framework / Lume; Windows WSL2 / Windows Sandbox `.wsb` / Hyper-V).
+
+### `gemini-web` (10 Tools, Cross-Platform Web-First)
+- `gemini_web_status`, `gemini_web_open`, `gemini_web_new_chat`, `gemini_web_set_model`, `gemini_web_set_tool`, `gemini_web_send`, `gemini_web_read_reply`, `gemini_web_control`, `gemini_web_chats`, `gemini_web_upload`.
 
 ### `gemini-desktop` (macOS Optional, 15 Tools)
 - `gemini_status`, `gemini_launch`, `gemini_new_chat`, `gemini_set_mode`, `gemini_set_model`, `gemini_set_tool`, `gemini_attach`, `gemini_screen_share`, `gemini_send`, `gemini_read_reply`, `gemini_control_generation`, `gemini_chats`, `gemini_navigate`, `gemini_window_mode`, `gemini_menu`.

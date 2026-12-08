@@ -57,14 +57,24 @@ export function resolveServerSpec(serverName, rootDir = PLUGIN_ROOT) {
       command: nodeExec,
       args: IS_WIN ? [join(rootDir, "mcp", "quiet-vm-mcp.mjs")] : [runNode, join(rootDir, "mcp", "quiet-vm-mcp.mjs")],
     },
+    "gemini-web": {
+      name: "gemini-web",
+      command: nodeExec,
+      args: IS_WIN ? [join(rootDir, "mcp", "gemini-web-mcp.mjs")] : [runNode, join(rootDir, "mcp", "gemini-web-mcp.mjs")],
+      env: {
+        GEMINI_WEB_BROWSER_MODE: "host-first",
+        GEMINI_WEB_QUIET: "1",
+        GEMINI_WEB_DESKTOP_FALLBACK: IS_WIN ? "0" : "1",
+      },
+    },
     gemini: {
-      name: "gemini-desktop",
-      command: join(rootDir, "bin", "gemini-desktop-mcp"),
-      args: [],
+      name: IS_WIN ? "gemini-web" : "gemini-desktop",
+      command: IS_WIN ? nodeExec : join(rootDir, "bin", "gemini-desktop-mcp"),
+      args: IS_WIN ? [join(rootDir, "mcp", "gemini-web-mcp.mjs")] : [],
     },
   };
   const spec = map[key];
-  if (!spec) throw new Error(`Unknown server '${serverName}' (use desktop|mac|display|browser|vm|gemini)`);
+  if (!spec) throw new Error(`Unknown server '${serverName}' (use desktop|mac|win|display|browser|vm|gemini-web|gemini)`);
   return spec;
 }
 
@@ -74,6 +84,7 @@ export async function invokeMcpOnce(serverName, method, params = {}, { timeoutMs
     const child = spawn(spec.command, spec.args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...(spec.env || {}) },
+      windowsHide: true,
     });
     const rl = createInterface({ input: child.stdout });
     const pending = new Map();
@@ -161,9 +172,14 @@ function buildExportConfig(target, { withGemini = false, withVm = true } = {}) {
     PI_BROWSER_HEADLESS: "0",
     PI_BROWSER_QUIET: "1",
   });
-  if (withVm && IS_MAC) {
+  if (withVm) {
     servers["quiet-vm"] = makeNodeEntry("quiet-vm-mcp.mjs");
   }
+  servers["gemini-web"] = makeNodeEntry("gemini-web-mcp.mjs", {
+    GEMINI_WEB_BROWSER_MODE: "host-first",
+    GEMINI_WEB_QUIET: "1",
+    GEMINI_WEB_DESKTOP_FALLBACK: IS_WIN ? "0" : "1",
+  });
   if (withGemini && IS_MAC) {
     servers["gemini-desktop"] = {
       command: join(PLUGIN_ROOT, "bin", "gemini-desktop-mcp"),

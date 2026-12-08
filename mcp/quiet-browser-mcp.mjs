@@ -2143,7 +2143,17 @@ async function callTool(name, args = {}) {
       });
     }
 
-    // 2. Graceful zero-restart fallback: bind Apple Events silent mode
+    // 2. Graceful zero-restart fallback: Apple Events on macOS, clear CDP guide on Windows
+    if (IS_WIN) {
+      return json({
+        ok: false,
+        mode: "sandbox",
+        browser: bid,
+        cdpAvailable: false,
+        message: `${spec.appName} is running on Windows without an exposed local CDP endpoint. Open ${spec.inspectUrl || "chrome://inspect/#remote-debugging"} and enable local remote debugging (no restart needed), then call attach_host_browser(mode:'host', browser:'${bid}') again.`,
+      });
+    }
+
     state.attachedMode = "host-applescript";
     state.hostTarget = {
       browser: bid,
@@ -2171,6 +2181,8 @@ async function callTool(name, args = {}) {
       action: args.action || "read_text",
       expression: args.expression || "",
       url: args.url || "",
+      httpJsonFn: httpJson,
+      cdp_port: args.cdp_port || bound.cdpPort || null,
     });
     if (!res.ok) throw new Error(res.error || "host_eval failed");
     return json(res);

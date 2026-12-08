@@ -1,23 +1,18 @@
 #!/usr/bin/env node
 /**
  * quiet-vm-mcp.mjs
- * Branch: feat/mac-vm-isolation
- *
- * Unified lazy on-demand VM strong-isolation MCP server for macOS Apple Silicon.
- *  - Engine abstraction: uses zero-dependency native Swift `bin/quiet-vm`
- *    (Apple Virtualization.framework), and automatically detects & integrates
- *    with `lume` if installed on the host.
- *  - Default policy: VM isolation is OFF for normal tasks (0 overhead, 0 images
+ * Cross-platform lazy on-demand VM / Sandbox strong-isolation MCP server:
+ *  - macOS Apple Silicon: native Swift `bin/quiet-vm` (Apple Virtualization.framework) + optional Lume
+ *  - Windows 10/11: native WSL2 + Windows Sandbox (.wsb) + Hyper-V detection & isolation routing
+ *  - Default policy: VM/Sandbox isolation is OFF for normal tasks (0 overhead, 0 images
  *    pre-downloaded). High-risk tasks trigger `NEEDS_ISOLATION_CONFIRMATION` so
- *    the agent asks the user before choosing host vs VM isolation.
- *  - Smart guest routing: recommends lightweight ~2GB ARM64 Linux VM for web/script/
- *    CLI/untrusted download tasks, and macOS VM only for native macOS `.app`/`.dmg` tasks.
+ *    the agent asks the user before choosing host vs strong isolation.
  */
 
 import { createInterface } from "node:readline";
 import { execFile, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpus, homedir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25,18 +20,34 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = dirname(__dirname);
 const QUIET_VM_BIN = join(PLUGIN_ROOT, "bin", "quiet-vm");
 const IS_MAC = process.platform === "darwin";
+const IS_WIN = process.platform === "win32";
+
+function getVmRoot() {
+  return process.env.QUIET_VM_DIR || join(homedir(), ".quiet-computer-use", "vms");
+}
+
+function sanitizeVmName(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "");
+}
 
 function runBin(bin, args, timeoutMs = 20000) {
   return new Promise((resolve) => {
-    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      resolve({
-        ok: !err,
-        code: err ? err.code || 1 : 0,
-        stdout: String(stdout || ""),
-        stderr: String(stderr || ""),
-        error: err ? err.message : null,
-      });
-    });
+    execFile(
+      bin,
+      args,
+      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+      (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          code: err ? err.code || 1 : 0,
+          stdout: String(stdout || ""),
+          stderr: String(stderr || ""),
+          error: err ? err.message : null,
+        });
+      }
+    );
   });
 }
 
@@ -49,6 +60,7 @@ function parseJsonSafe(raw) {
 }
 
 function findLume() {
+  if (!IS_MAC) return null;
   const cands = [
     process.env.QUIET_LUME_BIN || "",
     "/opt/homebrew/bin/lume",
@@ -62,7 +74,7 @@ function findLume() {
 }
 
 async function runNativeVm(args, timeoutMs = 20000) {
-  if (!IS_MAC) return { ok: false, error: "quiet-vm native engine is macOS Apple Silicon only." };
+  if (!IS_MAC) return { ok: false, error: "quiet-vm native Virtualization.framework engine is macOS only." };
   if (!existsSync(QUIET_VM_BIN)) {
     return { ok: false, error: `Missing binary ${QUIET_VM_BIN}. Run ./scripts/build.sh first.` };
   }
@@ -72,36 +84,138 @@ async function runNativeVm(args, timeoutMs = 20000) {
   return { ok: r.ok, stdout: r.stdout.trim(), stderr: r.stderr.trim(), error: r.error };
 }
 
+/* ------------------------------------------- Windows Native Isolation Engine */
+
+async function probeWindowsIsolation() {
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const wslExe = join(sysRoot, "System32", "wsl.exe");
+  const wsbExe = join(sysRoot, "System32", "WindowsSandbox.exe");
+
+  const wslInstalled = existsSync(wslExe);
+  const sandboxAvailable = existsSync(wsbExe);
+
+  let wslDistros = [];
+  let wslStatusText = "";
+  if (wslInstalled) {
+    const rList = await runBin(wslExe, ["-l", "-q"], 5000);
+    if (rList.ok && rList.stdout) {
+      // wsl.exe outputs UTF-16LE NUL-padded characters on many Windows builds
+      const cleaned = rList.stdout.replace(/\0/g, "");
+      wslDistros = cleaned
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    const rStat = await runBin(wslExe, ["--status"], 5000);
+    wslStatusText = (rStat.stdout || rStat.stderr || "").replace(/\0/g, "").trim().slice(0, 300);
+  }
+
+  let hypervAvailable = false;
+  const hvProbe = await runBin(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-WindowStyle",
+      "Hidden",
+      "-Command",
+      "(Get-Command Get-VM -ErrorAction SilentlyContinue) -ne $null",
+    ],
+    4500
+  );
+  if (hvProbe.ok && /true/i.test(hvProbe.stdout)) {
+    hypervAvailable = true;
+  }
+
+  const totalMemGb = Math.round((totalmem() / (1024 * 1024 * 1024)) * 10) / 10;
+  return {
+    ok: true,
+    platform: "win32",
+    arch: process.arch,
+    cpus: cpus().length,
+    memoryGb: totalMemGb,
+    engines: {
+      wsl2: {
+        installed: wslInstalled,
+        binary: wslInstalled ? wslExe : null,
+        distros: wslDistros,
+        status: wslStatusText || (wslInstalled ? "available" : "not installed"),
+      },
+      windowsSandbox: {
+        available: sandboxAvailable,
+        binary: sandboxAvailable ? wsbExe : null,
+        note: sandboxAvailable
+          ? "Windows Sandbox (.wsb) available for disposable Windows GUI/installer isolation."
+          : "Windows Sandbox requires Windows 10/11 Pro/Enterprise with 'Containers-DisposableClientVM' enabled.",
+      },
+      hyperv: {
+        cmdletsAvailable: hypervAvailable,
+      },
+    },
+    vmRoot: getVmRoot(),
+  };
+}
+
+function listWindowsSavedSandboxes() {
+  const root = getVmRoot();
+  if (!existsSync(root)) return [];
+  const out = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const metaPath = join(root, entry.name, "meta.json");
+    if (!existsSync(metaPath)) continue;
+    const meta = parseJsonSafe(readFileSync(metaPath, "utf8"));
+    if (meta) out.push(meta);
+  }
+  return out;
+}
+
+function buildWsbXml({ memoryMb = 4096, sharedDir = "", sharedRo = true, networking = true }) {
+  const mappedBlock = sharedDir
+    ? `  <MappedFolders>\n    <MappedFolder>\n      <HostFolder>${sharedDir.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</HostFolder>\n      <SandboxFolder>C:\\Users\\WDAGUtilityAccount\\Desktop\\Shared</SandboxFolder>\n      <ReadOnly>${sharedRo ? "true" : "false"}</ReadOnly>\n    </MappedFolder>\n  </MappedFolders>\n`
+    : "";
+  return `<Configuration>\n  <VGpu>Default</VGpu>\n  <Networking>${networking ? "Enable" : "Disable"}</Networking>\n  <MemoryInMB>${memoryMb}</MemoryInMB>\n${mappedBlock}</Configuration>\n`;
+}
+
 /**
- * Assess whether a planned task warrants asking the user for VM strong isolation,
- * and determine the optimal lazy guest OS (lightweight ARM64 Linux vs macOS).
+ * Assess whether a planned task warrants asking the user for VM/Sandbox strong isolation,
+ * and determine the optimal lazy guest OS for the current host platform.
  */
 function assessTaskRisk({ task = "", target_app = "", url = "", commands = "" } = {}) {
   const blob = `${task} ${target_app} ${url} ${commands}`.toLowerCase();
 
+  const nativeGuest = IS_WIN ? "windows-sandbox" : "macos";
+  const lightGuest = IS_WIN ? "wsl2-linux" : "linux";
+
   const rules = [
     {
       scope: "untrusted_software",
-      guest: /\.(dmg|pkg|app)\b|macos|finder|keychain/i.test(blob) ? "macos" : "linux",
-      re: /\b(install|installer|dmg|pkg|crack|unknown binary|untrusted|suspicious|malware|sandbox test|curl\s+.*\|\s*(sh|bash)|wget\s+.*\|\s*(sh|bash))\b|安装包|未知软件|破解|可疑|病毒|木马|沙盒测试/i,
+      guest: IS_WIN
+        ? /\.(exe|msi|msix|bat|ps1)\b|installer|setup|windows/i.test(blob)
+          ? "windows-sandbox"
+          : "wsl2-linux"
+        : /\.(dmg|pkg|app)\b|macos|finder|keychain/i.test(blob)
+        ? "macos"
+        : "linux",
+      re: /\b(install|installer|dmg|pkg|msi|msix|exe|crack|unknown binary|untrusted|suspicious|malware|sandbox test|curl\s+.*\|\s*(sh|bash)|wget\s+.*\|\s*(sh|bash)|irm\s+.*\|\s*iex|invoke-expression)\b|安装包|未知软件|破解|可疑|病毒|木马|沙盒测试/i,
       reason: "Involves installing or executing potentially untrusted software/scripts.",
     },
     {
       scope: "system_privilege",
-      guest: "macos",
-      re: /\b(sudo|system settings|sip|csrutil|tccutil|launchdaemon|root|keychain|security\s+add-trusted-cert)\b|系统设置|隐私与安全性|管理员权限|关闭\s*sip/i,
+      guest: nativeGuest,
+      re: /\b(sudo|system settings|sip|csrutil|tccutil|launchdaemon|root|keychain|security\s+add-trusted-cert|regedit|reg\s+delete|bcdedit|secpol|gpedit|set-mppreference|net\s+localgroup\s+administrators)\b|系统设置|隐私与安全性|管理员权限|关闭\s*sip|注册表/i,
       reason: "Involves elevated system privileges or OS security/privacy configuration changes.",
     },
     {
       scope: "untrusted_web_or_credentials",
-      guest: "linux",
+      guest: lightGuest,
       re: /\b(phishing|untrusted site|sketchy|darknet|scrape untrusted|unknown link|wallet|seed phrase|banking|payment)\b|可疑链接|钓鱼|高风险网站|网银|私钥|助记词/i,
       reason: "Involves high-risk web destinations or sensitive financial/credential exposure.",
     },
     {
       scope: "destructive_fs",
-      guest: "linux",
-      re: /\b(rm\s+-rf|format disk|diskutil erase|wipe|dd\s+if=)\b|格式化|清空磁盘|彻底删除/i,
+      guest: lightGuest,
+      re: /\b(rm\s+-rf|format disk|diskutil erase|diskpart|wipe|dd\s+if=|remove-item\s+.*-recurse\s+.*-force)\b|格式化|清空磁盘|彻底删除/i,
       reason: "Involves potentially destructive filesystem or disk operations.",
     },
   ];
@@ -110,17 +224,27 @@ function assessTaskRisk({ task = "", target_app = "", url = "", commands = "" } 
   if (matched.length === 0) {
     return {
       ok: true,
+      platform: process.platform,
       riskLevel: "low",
       needsConfirmation: false,
       recommendedIsolation: "none",
-      message: "Low-risk task: default policy keeps VM isolation OFF (execute silently on host).",
+      message: "Low-risk task: default policy keeps VM/Sandbox isolation OFF (execute silently on host).",
     };
   }
 
   const primary = matched[0];
-  const recGuest = matched.some((m) => m.guest === "macos") ? "macos" : primary.guest;
+  const recGuest = matched.some((m) => m.guest === nativeGuest) ? nativeGuest : primary.guest;
+  const guestHint = IS_WIN
+    ? recGuest === "wsl2-linux"
+      ? "Recommend lightweight WSL2 Linux isolation for web/script/CLI tasks."
+      : "Task targets Windows-native installers/settings; recommend disposable Windows Sandbox (.wsb) or Hyper-V VM."
+    : recGuest === "linux"
+    ? "Recommend lightweight ARM64 Linux VM (~2 GB lazy image, fast boot) for web/script/CLI isolation."
+    : "Task targets macOS-specific apps/installers; recommend macOS VM (lazy IPSW or Lume OCI image, ~25-40 GB).";
+
   return {
     ok: true,
+    platform: process.platform,
     riskLevel: "high",
     code: "NEEDS_ISOLATION_CONFIRMATION",
     needsConfirmation: true,
@@ -128,12 +252,8 @@ function assessTaskRisk({ task = "", target_app = "", url = "", commands = "" } 
     reasons: matched.map((m) => m.reason),
     recommendedIsolation: "vm",
     recommendedGuest: recGuest,
-    guestHint:
-      recGuest === "linux"
-        ? "Recommend lightweight ARM64 Linux VM (~2 GB lazy image, fast boot) for web/script/CLI isolation."
-        : "Task targets macOS-specific apps/installers; recommend macOS VM (lazy IPSW or Lume OCI image, ~25-40 GB).",
-    promptForUser:
-      `检测到潜在高风险操作（${matched.map((m) => m.scope).join(", ")}）。默认不启用虚拟机隔离，请确认：要在宿主机直接静默执行，还是启用 quiet-vm（建议 ${recGuest === "linux" ? "轻量 ARM64 Linux" : "macOS"} 虚拟机）强隔离执行？`,
+    guestHint,
+    promptForUser: `检测到潜在高风险操作（${matched.map((m) => m.scope).join(", ")}）。默认不启用虚拟机/沙盒隔离，请确认：要在宿主机直接静默执行，还是启用 quiet-vm（建议 ${recGuest}）强隔离执行？`,
   };
 }
 
@@ -141,18 +261,18 @@ const TOOLS = [
   {
     name: "vm_status",
     description:
-      "Check Apple Silicon Virtualization.framework availability, host CPU/RAM/disk headroom, Rosetta Linux status, and whether Lume is installed for hybrid compatibility. Zero VM or image overhead.",
+      "Check host strong-isolation engine availability (macOS Apple Silicon Virtualization.framework + Lume, or Windows WSL2 + Windows Sandbox + Hyper-V) and host CPU/RAM headroom. Zero VM or image overhead.",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "vm_assess_risk",
     description:
-      "Evaluate whether a planned task has elevated risk and should prompt the user before deciding between host execution vs `quiet-vm` strong isolation (with automatic Linux vs macOS guest routing).",
+      "Evaluate whether a planned task has elevated risk and should prompt the user before deciding between host execution vs `quiet-vm` strong isolation (with platform-aware Linux/WSL2 vs macOS/Windows-Sandbox guest routing).",
     inputSchema: {
       type: "object",
       properties: {
         task: { type: "string", description: "Description of the task to evaluate" },
-        target_app: { type: "string", description: "Optional target app name or bundle id" },
+        target_app: { type: "string", description: "Optional target app name or bundle/process id" },
         url: { type: "string", description: "Optional target URL" },
         commands: { type: "string", description: "Optional shell commands to inspect" },
       },
@@ -161,28 +281,29 @@ const TOOLS = [
   },
   {
     name: "vm_list",
-    description: "List existing lazy-provisioned native `quiet-vm` instances (and Lume VMs if Lume is installed).",
+    description:
+      "List existing lazy-provisioned isolation environments (macOS native VMs + Lume, or Windows saved .wsb sandboxes + WSL2 distros).",
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "vm_create",
     description:
-      "Lazily provision a new isolated VM (`os:'linux'` lightweight default or `os:'macos'` for macOS-specific apps). Uses sparse disks (0 actual bytes until written) and supports both native Virtualization.framework and optional Lume OCI images.",
+      "Lazily provision a new isolated VM/sandbox (`os:'linux'|'macos'|'windows'`, `backend:'auto'|'native'|'lume'|'windows-sandbox'|'wsl2'`). Uses sparse/disposable definitions with zero eager image downloads.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "VM name (alphanumeric, -, _)" },
-        os: { type: "string", enum: ["linux", "macos"], description: "linux (default lightweight) | macos" },
-        backend: { type: "string", enum: ["auto", "native", "lume"], description: "auto (default) | native | lume" },
-        cpus: { type: "number", description: "vCPU count (default 2 for Linux, 4 for macOS)" },
-        memory_gb: { type: "number", description: "Memory in GB (default 2 for Linux, 6 for macOS)" },
-        disk_gb: { type: "number", description: "Sparse disk cap in GB (default 16 for Linux, 40 for macOS)" },
-        iso_path: { type: "string", description: "Optional ARM64 Linux ISO path for EFI boot" },
-        kernel_path: { type: "string", description: "Optional direct Linux kernel path" },
-        initrd_path: { type: "string", description: "Optional Linux initrd path" },
-        ipsw_path: { type: "string", description: "Optional Apple IPSW path for native macOS VM" },
-        lume_image: { type: "string", description: "Optional Lume OCI image (e.g. macos-sequoia-vanilla:latest) when backend=lume" },
-        shared_dir: { type: "string", description: "Optional host folder to share into the VM via VirtioFS" },
+        name: { type: "string", description: "VM/sandbox name (alphanumeric, -, _)" },
+        os: { type: "string", enum: ["linux", "macos", "windows"], description: "linux (default lightweight) | macos | windows" },
+        backend: { type: "string", enum: ["auto", "native", "lume", "windows-sandbox", "wsl2"], description: "auto (default) | native | lume | windows-sandbox | wsl2" },
+        cpus: { type: "number", description: "vCPU count (default 2 for Linux, 4 for macOS/Windows)" },
+        memory_gb: { type: "number", description: "Memory in GB (default 2 for Linux, 4-6 for desktop OS)" },
+        disk_gb: { type: "number", description: "Sparse disk cap in GB (default 16 for Linux, 40 for desktop)" },
+        iso_path: { type: "string", description: "Optional ARM64 Linux ISO path (macOS native)" },
+        kernel_path: { type: "string", description: "Optional direct Linux kernel path (macOS native)" },
+        initrd_path: { type: "string", description: "Optional Linux initrd path (macOS native)" },
+        ipsw_path: { type: "string", description: "Optional Apple IPSW path (macOS native)" },
+        lume_image: { type: "string", description: "Optional Lume OCI image (macOS Lume)" },
+        shared_dir: { type: "string", description: "Optional host folder to share into the VM/Sandbox" },
         shared_ro: { type: "boolean", description: "Mount shared_dir read-only (default true for safety)" },
       },
       required: ["name"],
@@ -190,38 +311,38 @@ const TOOLS = [
   },
   {
     name: "vm_start",
-    description: "Start a created isolated VM in the background (headless/silent, zero host focus theft).",
+    description: "Start a created isolated VM or Windows Sandbox in the background.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "VM name from `vm_list`" },
-        backend: { type: "string", enum: ["auto", "native", "lume"], description: "auto (default) | native | lume" },
-        shared_dir: { type: "string", description: "Optional VirtioFS shared folder override" },
+        name: { type: "string", description: "VM/sandbox name from `vm_list`" },
+        backend: { type: "string", enum: ["auto", "native", "lume", "windows-sandbox", "wsl2"] },
+        shared_dir: { type: "string", description: "Optional shared folder override" },
       },
       required: ["name"],
     },
   },
   {
     name: "vm_stop",
-    description: "Gracefully stop a running isolated VM.",
+    description: "Gracefully stop/terminate a running isolated VM, WSL2 distro, or Windows Sandbox.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "VM name" },
-        backend: { type: "string", enum: ["auto", "native", "lume"] },
+        name: { type: "string", description: "VM/sandbox/WSL distro name" },
+        backend: { type: "string", enum: ["auto", "native", "lume", "windows-sandbox", "wsl2"] },
       },
       required: ["name"],
     },
   },
   {
     name: "vm_exec",
-    description: "Read console output or execute an isolated command inside a running VM (via SSH for Lume/configured guests, or console log tail for native guests).",
+    description: "Read console output or execute an isolated command inside a running VM/WSL2 distro (via WSL2, SSH, or Lume).",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "VM name" },
-        command: { type: "string", description: "Shell command to run inside the VM (via lume ssh or configured ssh_host)" },
-        ssh_host: { type: "string", description: "Optional user@ip for native VM SSH execution" },
+        name: { type: "string", description: "VM or WSL2 distro name" },
+        command: { type: "string", description: "Shell command to run inside the isolated guest" },
+        ssh_host: { type: "string", description: "Optional user@ip for SSH execution" },
         tail_console: { type: "boolean", description: "If true, return recent serial console output" },
       },
       required: ["name"],
@@ -229,12 +350,12 @@ const TOOLS = [
   },
   {
     name: "vm_destroy",
-    description: "Stop and permanently delete an isolated VM and its disk image (zero residue on host).",
+    description: "Stop and permanently delete an isolated VM/sandbox definition and its disk image (zero residue on host).",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "VM name to destroy" },
-        backend: { type: "string", enum: ["auto", "native", "lume"] },
+        name: { type: "string", description: "VM/sandbox name to destroy" },
+        backend: { type: "string", enum: ["auto", "native", "lume", "windows-sandbox", "wsl2"] },
       },
       required: ["name"],
     },
@@ -252,6 +373,17 @@ async function callTool(name, args = {}) {
 
   switch (name) {
     case "vm_status": {
+      if (IS_WIN) {
+        const winStatus = await probeWindowsIsolation();
+        return jsonRes({
+          ...winStatus,
+          policy: {
+            defaultIsolation: "off",
+            highRiskBehavior: "ask_user_before_isolating",
+            smartGuestRouting: "wsl2_linux_for_web_cli_scripts__windows_sandbox_for_native_installers",
+          },
+        });
+      }
       const native = await runNativeVm(["probe"]);
       return jsonRes({
         ...native,
@@ -274,6 +406,15 @@ async function callTool(name, args = {}) {
       return jsonRes(assessTaskRisk(args));
 
     case "vm_list": {
+      if (IS_WIN) {
+        const winInfo = await probeWindowsIsolation();
+        return jsonRes({
+          ok: true,
+          platform: "win32",
+          windowsSandboxes: listWindowsSavedSandboxes(),
+          wsl2Distros: winInfo.engines.wsl2.distros || [],
+        });
+      }
       const native = await runNativeVm(["list"]);
       let lumeVms = [];
       if (lumeBin) {
@@ -289,14 +430,58 @@ async function callTool(name, args = {}) {
     }
 
     case "vm_create": {
+      const vmName = sanitizeVmName(args.name);
+      if (!vmName) return jsonRes({ ok: false, error: "Invalid VM name (use alphanumeric, -, _)" }, true);
+
+      if (IS_WIN) {
+        const osType = String(args.os || "linux").toLowerCase();
+        const backend = String(args.backend || "auto").toLowerCase();
+        const chosen = backend === "auto" ? (osType === "windows" ? "windows-sandbox" : "wsl2") : backend;
+        const dir = join(getVmRoot(), vmName);
+        mkdirSync(dir, { recursive: true });
+        const meta = {
+          name: vmName,
+          os: osType,
+          backend: chosen,
+          memoryGb: Number(args.memory_gb || (osType === "windows" ? 4 : 2)),
+          sharedDir: args.shared_dir || "",
+          sharedRo: args.shared_ro !== false,
+          createdAt: new Date().toISOString(),
+        };
+        if (chosen === "windows-sandbox") {
+          const wsbPath = join(dir, `${vmName}.wsb`);
+          writeFileSync(
+            wsbPath,
+            buildWsbXml({
+              memoryMb: Math.max(1024, Math.round(meta.memoryGb * 1024)),
+              sharedDir: meta.sharedDir,
+              sharedRo: meta.sharedRo,
+              networking: true,
+            }),
+            "utf8"
+          );
+          meta.wsbPath = wsbPath;
+        }
+        writeFileSync(join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+        return jsonRes({
+          ok: true,
+          platform: "win32",
+          ...meta,
+          note:
+            chosen === "windows-sandbox"
+              ? "Created disposable Windows Sandbox (.wsb) manifest (0 disk overhead). Call vm_start to launch."
+              : "Registered WSL2 isolation profile. Use an installed WSL2 distro name with vm_exec(name, command) or install one via `wsl --install -d Ubuntu`.",
+        });
+      }
+
       const backend = String(args.backend || "auto").toLowerCase();
       if ((backend === "lume" || (backend === "auto" && args.lume_image)) && lumeBin) {
         const os = String(args.os || "linux").toLowerCase();
         const lArgs = args.lume_image
-          ? ["pull", String(args.lume_image), String(args.name)]
+          ? ["pull", String(args.lume_image), vmName]
           : [
               "create",
-              String(args.name),
+              vmName,
               "--os",
               os,
               "--cpu",
@@ -310,7 +495,7 @@ async function callTool(name, args = {}) {
         return jsonRes({ ok: r.ok, backend: "lume", stdout: r.stdout.trim(), stderr: r.stderr.trim() }, !r.ok);
       }
 
-      const cli = ["create", "--name", String(args.name), "--os", String(args.os || "linux")];
+      const cli = ["create", "--name", vmName, "--os", String(args.os || "linux")];
       if (args.cpus) cli.push("--cpus", String(args.cpus));
       if (args.memory_gb) cli.push("--memory-gb", String(args.memory_gb));
       if (args.disk_gb) cli.push("--disk-gb", String(args.disk_gb));
@@ -325,14 +510,42 @@ async function callTool(name, args = {}) {
     }
 
     case "vm_start": {
-      const vmName = String(args.name || "");
+      const vmName = sanitizeVmName(args.name);
+      if (IS_WIN) {
+        const dir = join(getVmRoot(), vmName);
+        const meta = existsSync(join(dir, "meta.json"))
+          ? parseJsonSafe(readFileSync(join(dir, "meta.json"), "utf8"))
+          : null;
+        if (meta && meta.backend === "windows-sandbox" && meta.wsbPath && existsSync(meta.wsbPath)) {
+          const wsbExe = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsSandbox.exe");
+          if (!existsSync(wsbExe)) {
+            return jsonRes(
+              {
+                ok: false,
+                error: "WindowsSandbox.exe not installed on this Windows edition (Home edition lacks Windows Sandbox; use WSL2 instead).",
+              },
+              true
+            );
+          }
+          const child = spawn(wsbExe, [meta.wsbPath], { detached: true, stdio: "ignore", windowsHide: true });
+          child.unref();
+          return jsonRes({ ok: true, backend: "windows-sandbox", name: vmName, pid: child.pid, status: "starting" });
+        }
+        return jsonRes({
+          ok: true,
+          backend: "wsl2",
+          name: vmName,
+          status: "ready",
+          note: "WSL2 starts on demand when running vm_exec(name, command).",
+        });
+      }
+
       const backend = String(args.backend || "auto").toLowerCase();
       if (backend === "lume" && lumeBin) {
         const child = spawn(lumeBin, ["run", vmName, "--no-display"], { detached: true, stdio: "ignore" });
         child.unref();
         return jsonRes({ ok: true, backend: "lume", name: vmName, pid: child.pid, status: "starting" });
       }
-      // Validate first before spawning detached VM runner
       const val = await runNativeVm(["validate", "--name", vmName]);
       if (!val.ok) return jsonRes(val, true);
 
@@ -351,7 +564,20 @@ async function callTool(name, args = {}) {
     }
 
     case "vm_stop": {
-      const vmName = String(args.name || "");
+      const vmName = sanitizeVmName(args.name);
+      if (IS_WIN) {
+        const backend = String(args.backend || "auto").toLowerCase();
+        if (backend === "windows-sandbox") {
+          const r = await runBin("taskkill.exe", ["/IM", "WindowsSandboxClient.exe", "/F"], 8000);
+          return jsonRes({ ok: r.ok, backend: "windows-sandbox", stdout: r.stdout.trim(), stderr: r.stderr.trim() });
+        }
+        const wslExe = join(process.env.SystemRoot || "C:\\Windows", "System32", "wsl.exe");
+        if (existsSync(wslExe)) {
+          const r = await runBin(wslExe, ["--terminate", vmName], 10000);
+          return jsonRes({ ok: r.ok, backend: "wsl2", stdout: r.stdout.replace(/\0/g, "").trim(), stderr: r.stderr.replace(/\0/g, "").trim() }, !r.ok);
+        }
+        return jsonRes({ ok: false, error: "Neither Windows Sandbox nor WSL2 stop target available." }, true);
+      }
       if (String(args.backend || "") === "lume" && lumeBin) {
         const r = await runBin(lumeBin, ["stop", vmName], 20000);
         return jsonRes({ ok: r.ok, backend: "lume", stdout: r.stdout.trim(), stderr: r.stderr.trim() }, !r.ok);
@@ -361,16 +587,25 @@ async function callTool(name, args = {}) {
     }
 
     case "vm_exec": {
-      const vmName = String(args.name || "");
+      const vmName = sanitizeVmName(args.name);
       if (args.tail_console || !args.command) {
-        const vmRoot = process.env.QUIET_VM_DIR || join(homedir(), ".quiet-computer-use", "vms");
-        const logFile = join(vmRoot, vmName, "console.log");
+        const logFile = join(getVmRoot(), vmName, "console.log");
         const content = existsSync(logFile) ? readFileSync(logFile, "utf8").slice(-8000) : "(no console output yet)";
         return jsonRes({ ok: true, name: vmName, consoleTail: content });
       }
       if (args.ssh_host) {
-        const r = await runBin("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", String(args.ssh_host), String(args.command)], 30000);
+        const sshBin = IS_WIN ? "ssh.exe" : "/usr/bin/ssh";
+        const r = await runBin(sshBin, ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", String(args.ssh_host), String(args.command)], 30000);
         return jsonRes({ ok: r.ok, exitCode: r.code, stdout: r.stdout, stderr: r.stderr }, !r.ok);
+      }
+      if (IS_WIN) {
+        const wslExe = join(process.env.SystemRoot || "C:\\Windows", "System32", "wsl.exe");
+        if (!existsSync(wslExe)) {
+          return jsonRes({ ok: false, error: "WSL2 is not installed; provide `ssh_host` instead." }, true);
+        }
+        const wslArgs = vmName ? ["-d", vmName, "--", "sh", "-lc", String(args.command)] : ["--", "sh", "-lc", String(args.command)];
+        const r = await runBin(wslExe, wslArgs, 30000);
+        return jsonRes({ ok: r.ok, backend: "wsl2", exitCode: r.code, stdout: r.stdout, stderr: r.stderr }, !r.ok);
       }
       if (lumeBin) {
         const r = await runBin(lumeBin, ["ssh", vmName, "--", String(args.command)], 30000);
@@ -380,7 +615,15 @@ async function callTool(name, args = {}) {
     }
 
     case "vm_destroy": {
-      const vmName = String(args.name || "");
+      const vmName = sanitizeVmName(args.name);
+      if (IS_WIN) {
+        const dir = join(getVmRoot(), vmName);
+        if (existsSync(dir)) {
+          rmSync(dir, { recursive: true, force: true });
+          return jsonRes({ ok: true, platform: "win32", name: vmName, deletedDir: dir });
+        }
+        return jsonRes({ ok: false, error: `Sandbox/VM profile '${vmName}' not found under ${getVmRoot()}` }, true);
+      }
       if (String(args.backend || "") === "lume" && lumeBin) {
         const r = await runBin(lumeBin, ["delete", vmName, "--force"], 20000);
         return jsonRes({ ok: r.ok, backend: "lume", stdout: r.stdout.trim(), stderr: r.stderr.trim() }, !r.ok);
@@ -424,9 +667,9 @@ rl.on("line", async (line) => {
           result: {
             protocolVersion,
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "quiet-vm", version: "1.0.0" },
+            serverInfo: { name: "quiet-vm", version: "1.1.0" },
             instructions:
-              "Lazy on-demand VM strong-isolation MCP (Apple Virtualization.framework + optional Lume). Default OFF for normal tasks; call vm_assess_risk and ask the user before isolating high-risk tasks.",
+              "Cross-platform lazy on-demand VM/Sandbox strong-isolation MCP (macOS Apple Virtualization.framework + Lume; Windows WSL2 + Windows Sandbox + Hyper-V). Default OFF for normal tasks; call vm_assess_risk and ask the user before isolating high-risk tasks.",
           },
         });
         break;

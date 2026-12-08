@@ -111,8 +111,15 @@ namespace QuietComputerUse.DesktopMcp
                 case "status":
                     return BuildStatusSummary();
                 default:
+                {
+                    string riskRes = RiskIsolationGuard.HandleControlAction(action, args);
+                    if (riskRes != null)
+                    {
+                        return riskRes;
+                    }
                     return "ERROR: unknown control action '" + action
-                        + "'; supported: status, abort, resume, allow_app, block_app, guard_on, guard_off";
+                        + "'; supported: status, abort, resume, allow_app, block_app, guard_on, guard_off, risk_status, confirm_risk, clear_risk_grants, risk_guard_on, risk_guard_off";
+                }
             }
         }
 

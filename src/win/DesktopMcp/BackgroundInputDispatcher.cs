@@ -275,6 +275,11 @@ namespace QuietComputerUse.DesktopMcp
             {
                 return guardErr;
             }
+            string riskErr = RiskIsolationGuard.CheckMutatingAction(target.Pid, target.RootHwnd, "drag", string.Empty);
+            if (riskErr != null)
+            {
+                return riskErr;
+            }
 
             double dist = Math.Sqrt(
                 Math.Pow(target.EndX - target.StartX, 2) +
@@ -315,31 +320,45 @@ namespace QuietComputerUse.DesktopMcp
             error = null;
 
             ElementEntry fromEntry = null;
+            VisualRegionEntry fromVisual = null;
             if (!string.IsNullOrWhiteSpace(req.FromRef))
             {
-                fromEntry = registry.Resolve(req.FromRef);
-                if (fromEntry == null)
+                fromVisual = VisualPerception.ResolveVisualRef(req.FromRef);
+                if (fromVisual == null)
                 {
-                    error = "ERROR: unknown from_ref " + req.FromRef;
-                    return false;
+                    fromEntry = registry.Resolve(req.FromRef);
+                    if (fromEntry == null)
+                    {
+                        error = "ERROR: unknown from_ref " + req.FromRef;
+                        return false;
+                    }
                 }
             }
 
             ElementEntry toEntry = null;
+            VisualRegionEntry toVisual = null;
             if (!string.IsNullOrWhiteSpace(req.ToRef))
             {
-                toEntry = registry.Resolve(req.ToRef);
-                if (toEntry == null)
+                toVisual = VisualPerception.ResolveVisualRef(req.ToRef);
+                if (toVisual == null)
                 {
-                    error = "ERROR: unknown to_ref " + req.ToRef;
-                    return false;
+                    toEntry = registry.Resolve(req.ToRef);
+                    if (toEntry == null)
+                    {
+                        error = "ERROR: unknown to_ref " + req.ToRef;
+                        return false;
+                    }
                 }
             }
 
-            int pid = (fromEntry != null && fromEntry.Pid > 0) ? fromEntry.Pid : req.Pid;
+            int pid = (fromEntry != null && fromEntry.Pid > 0)
+                ? fromEntry.Pid
+                : ((fromVisual != null && fromVisual.Pid > 0) ? fromVisual.Pid : req.Pid);
             long windowArg = (fromEntry != null && fromEntry.WindowHwnd != IntPtr.Zero && req.WindowArg < 65536L)
                 ? fromEntry.WindowHwnd.ToInt64()
-                : req.WindowArg;
+                : ((fromVisual != null && fromVisual.Hwnd != IntPtr.Zero && req.WindowArg < 65536L)
+                    ? fromVisual.Hwnd.ToInt64()
+                    : req.WindowArg);
 
             if (pid <= 0 && windowArg < 65536L)
             {
@@ -363,7 +382,12 @@ namespace QuietComputerUse.DesktopMcp
 
             int startX;
             int startY;
-            if (fromEntry != null)
+            if (fromVisual != null)
+            {
+                startX = fromVisual.ScreenBounds.Left + (fromVisual.ScreenBounds.Width / 2);
+                startY = fromVisual.ScreenBounds.Top + (fromVisual.ScreenBounds.Height / 2);
+            }
+            else if (fromEntry != null)
             {
                 Rect bounds = ReadElementBoundsSafe(fromEntry.Element);
                 if (IsEmptyOrInvalid(bounds))
@@ -386,7 +410,12 @@ namespace QuietComputerUse.DesktopMcp
 
             int endX;
             int endY;
-            if (toEntry != null)
+            if (toVisual != null)
+            {
+                endX = toVisual.ScreenBounds.Left + (toVisual.ScreenBounds.Width / 2);
+                endY = toVisual.ScreenBounds.Top + (toVisual.ScreenBounds.Height / 2);
+            }
+            else if (toEntry != null)
             {
                 Rect toBounds = ReadElementBoundsSafe(toEntry.Element);
                 if (IsEmptyOrInvalid(toBounds))

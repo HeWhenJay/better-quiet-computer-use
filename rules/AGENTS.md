@@ -14,7 +14,7 @@
 
 ## 2. 标准静默操控通道
 - **操作已有原生桌面应用**：
-  - macOS 使用 `quiet-mac` MCP、Windows 使用 `quiet-win` MCP（双端对称 16 工具：`apps` -> `windows` -> `find` / `tree` / `ocr_find` -> `press` / `set` / `menu` / `scroll` / `drag` / `batch` / `shot` / `cursor` / `pip` / `control`）。
+  - macOS 使用 `quiet-mac` MCP、Windows 使用 `quiet-win` MCP（双端对称 23 工具：`apps` -> `windows` -> `observe` / `perceive` / `find` / `tree` / `ocr_find` -> `press` / `set` / `key` / `hover` / `menu` / `scroll` / `drag` / `clipboard` / `batch` / `shot` / `record` / `replay` / `cursor` / `pip` / `control`）。
   - 所有文本写入原地提交并回读校验，菜单调用走后台菜单栏通道；WPS Office / PDF 视觉翻页直接用 `scroll`（`pages: 1` 或 `mode: "page_key"`），拖动滑块/画布/框选直接用 `drag`；Windows 定位多窗口时优先传稳定的 `wid`（`HWND`），多步操作优先用 `batch` 串联，全程遵守 `control` 急停哨兵与敏感应用保护。
 - **启动/重启 GUI 应用或隐藏界面保活渲染（60fps）**：
   - 使用 `quiet-display` MCP 的 `quiet_launch_app`、`quiet_restart_app` 或 `quiet_confine_app`：macOS 内置预挂载 15ms 启动拦截护盾 + 跨 PID `watchdisp --bundle` 续盯 + 三端防误召回租约，严禁手工 `kill` + `open -a` 重启导致窗口跳到最顶层；Windows 通过免驱动离屏安全沙盒与 `SW_SHOWNOACTIVATE` 启动隔离，并支持用户点击任务栏或画中画自动拉回主屏。

@@ -159,6 +159,33 @@ namespace QuietComputerUse.DesktopMcp
                     return RunAssertStep(step, defaultPid, defaultWindow, batchVars, treeBuilder, registry);
                 case "shot":
                     return RunShotStep(step, defaultPid, defaultWindow);
+                case "key":
+                case "press_key":
+                case "hotkey":
+                {
+                    Dictionary<string, object> sArgs = MergeStepPidWindow(step, defaultPid, defaultWindow, batchVars);
+                    return InputObserveTools.ExecuteKey(registry, sArgs);
+                }
+                case "hover":
+                case "move_cursor":
+                {
+                    Dictionary<string, object> sArgs = MergeStepPidWindow(step, defaultPid, defaultWindow, batchVars);
+                    return InputObserveTools.ExecuteHover(registry, sArgs);
+                }
+                case "clipboard":
+                    return InputObserveTools.ExecuteClipboard(step);
+                case "observe":
+                case "get_window_state":
+                {
+                    Dictionary<string, object> sArgs = MergeStepPidWindow(step, defaultPid, defaultWindow, batchVars);
+                    return InputObserveTools.ExecuteObserve(treeBuilder, sArgs);
+                }
+                case "perceive":
+                case "parse_visual_regions":
+                {
+                    Dictionary<string, object> sArgs = MergeStepPidWindow(step, defaultPid, defaultWindow, batchVars);
+                    return VisualPerception.ExecutePerceive(treeBuilder, registry, sArgs);
+                }
                 default:
                     return "ERROR: unknown batch op '" + op + "'";
             }
@@ -523,8 +550,31 @@ namespace QuietComputerUse.DesktopMcp
             return string.Format("ok: assert matched {0} ({1})", found.Items[0].RefId, found.Items[0].Description);
         }
 
+        private static Dictionary<string, object> MergeStepPidWindow(
+            Dictionary<string, object> step,
+            int defaultPid,
+            long defaultWindow,
+            Dictionary<string, string> batchVars)
+        {
+            Dictionary<string, object> copy = new Dictionary<string, object>();
+            if (step != null)
+            {
+                foreach (KeyValuePair<string, object> kv in step) copy[kv.Key] = kv.Value;
+            }
+            if (!copy.ContainsKey("pid") && defaultPid > 0) copy["pid"] = defaultPid;
+            if (!copy.ContainsKey("window") && defaultWindow != 0) copy["window"] = defaultWindow;
+            string rawRef = McpStdioServer.GetString(copy, "ref", string.Empty);
+            if (!string.IsNullOrEmpty(rawRef)) copy["ref"] = ResolveVarRef(rawRef, batchVars);
+            return copy;
+        }
+
         private static string RunShotStep(Dictionary<string, object> step, int defaultPid, long defaultWindow)
         {
+            string scope = McpStdioServer.GetString(step, "scope", "window").Trim().ToLowerInvariant();
+            if (scope == "desktop")
+            {
+                return InputObserveTools.ExecuteShotDesktop(step);
+            }
             int pid = ResolveStepPid(step, defaultPid);
             long windowArg = ResolveStepWindow(step, defaultWindow);
             if (pid <= 0 && windowArg < 65536L)
