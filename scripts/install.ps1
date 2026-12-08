@@ -99,3 +99,4 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 Write-Host "[install] Generated $configPath"
 Write-Host "[install] Node: $NodeExe"
+Write-Host "[install] Tip: Run .\cli\quiet-cli.cmd export-config --target mcp (or codex) to connect any MCP-compatible agent."

@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-Zero-intrusion, cross-platform (**macOS & Windows 10/11**) silent Computer Use, Codex-style multi-window live Picture-in-Picture preview, invisible virtual-display / off-screen sandbox GUI & browser automation, and optional native macOS Google Gemini Desktop control (`com.google.GeminiMacOS`) for **Antigravity** and other MCP-compatible AI agents.
+Zero-intrusion, cross-platform (**macOS & Windows 10/11**) silent Computer Use suite for **any MCP-compatible AI agent** (Claude Code, Cursor, Codex, Windsurf, Cline, etc.) — featuring symmetric 23-tool native desktop control, Codex-style multi-window live Picture-in-Picture preview, invisible virtual-display / off-screen sandbox GUI & browser automation, extension-free host browser attach, on-demand VM/Sandbox isolation, cross-platform Gemini Web automation, unified CLI, and zero-dependency Python/TS SDKs.
 
 ---
 
@@ -47,10 +47,12 @@ Verified single-take desktop captures on real hardware with **zero foreground in
 
 | Capability | macOS | Windows 10 / 11 | Parity |
 | :--- | :--- | :--- | :---: |
-| **Core Desktop Control** | `quiet-mac` (**16 tools**) | `quiet-win` (**16 tools**) | Full |
+| **Core Desktop Control & Visual Perception** | `quiet-mac` (**23 tools**, incl. `key`, `clipboard`, `hover`, `observe`, `perceive` SoM, `record`/`replay`, risk gate) | `quiet-win` (**23 tools**, incl. `key`, `clipboard`, `hover`, `observe`, `perceive` SoM, `record`/`replay`, risk gate) | Full |
 | **Off-Screen Sandbox & Zero-Focus Lifecycle** | `quiet-display` (**8 tools**, incl. `quiet_restart_app` & Chrome/Edge switching) | `quiet-display` (**8 tools**, incl. `quiet_restart_app` & Chrome/Edge switching) | Full |
-| **Headed Browser Automation** | `quiet-browser` (**14 tools**, incl. `screenshot(full_page)`) | `quiet-browser` (**14 tools**, incl. `screenshot(full_page)`) | Full |
-| **Visual Overlay & Safety Controls** | Click-through AI cursor · Status capsule · Multi-window live PiP · Double-`ESC` emergency stop | Click-through AI cursor · Status capsule · Multi-window live PiP · Double-`ESC` emergency stop | Built-in |
+| **Headed Browser & Host Attach** | `quiet-browser` (**17 tools**, sandbox CDP + extension-free host Chrome/Safari/Edge/Brave attach) | `quiet-browser` (**17 tools**, sandbox CDP + extension-free host Chrome/Edge/Brave attach) | Full |
+| **On-Demand Strong Isolation** | `quiet-vm` (**8 tools**, Apple `Virtualization.framework` / Lume, default-OFF) | `quiet-vm` (**8 tools**, WSL2 / Windows Sandbox `.wsb` / Hyper-V, default-OFF) | Full |
+| **Web-First Gemini Automation** | `gemini-web` (**10 tools**, `host-first` attach + `quiet-display` fallback) | `gemini-web` (**10 tools**, `host-first` attach + `quiet-display` fallback) | Full |
+| **Visual Overlay, CLI & SDKs** | Click-through AI cursor · Draggable capsule · Live PiP · Double-`ESC` abort · CLI + Python/TS SDK | Click-through AI cursor · Draggable capsule · Live PiP · Double-`ESC` abort · CLI + Python/TS SDK | Built-in |
 | **Native Gemini Desktop Bridge** | `gemini-desktop` (**15 tools**, auto-enabled when macOS `Gemini.app` is installed) | — *(no native Windows Gemini desktop client)* | macOS-only (Optional) |
 
 ---
@@ -94,56 +96,69 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 
 ```text
 better-quiet-computer-use/
-├── plugin.json                        # Antigravity plugin manifest (v2.3.0)
-├── mcp_config.example.json            # macOS & Windows MCP config examples
-├── rules/AGENTS.md                    # Cross-platform zero-intrusion rules
+├── mcp_config.example.json            # Universal macOS & Windows MCP server config examples
+├── plugin.json                        # Optional agent-plugin metadata manifest (ignored by standard MCP clients)
+├── rules/AGENTS.md                    # Cross-platform zero-intrusion agent rules
 ├── skills/
 │   ├── quiet-computer-use/SKILL.md    # Cross-platform macOS & Windows guide
-│   └── gemini-desktop/SKILL.md        # [macOS only] Gemini Desktop MCP guide
+│   ├── gemini-web/SKILL.md            # Cross-platform Gemini Web MCP guide
+│   └── gemini-desktop/SKILL.md        # [macOS only] Optional Gemini Desktop MCP guide
 ├── src/
 │   ├── mac/                           # [macOS] Zero-dependency Swift/ObjC native modules
-│   │   ├── QuietMac.swift             # Native AX desktop MCP (16 tools)
-│   │   ├── QuietCursor.swift          # Click-through cursor & status capsule
+│   │   ├── QuietMac*.swift            # Native AX desktop MCP (23 tools: UI, perceive SoM, record/replay)
+│   │   ├── QuietCursor.swift          # Click-through cursor & draggable status capsule
 │   │   ├── QuietPiP.swift             # ScreenCaptureKit multi-window PiP
+│   │   ├── QuietVM.swift              # Apple Virtualization.framework CLI helper
 │   │   ├── quietwin.swift             # Zero-top launch/restart shield & confinement
 │   │   ├── vdisplay.m                 # Diagonal CGVirtualDisplay daemon
 │   │   └── GeminiDesktopMCP.swift     # [macOS optional] Gemini.app 15-tool MCP
 │   └── win/                           # [Windows] Zero-dependency C# native modules (csc.exe)
 │       ├── Common/                    # PerMonitorV2 manifest, Win32 P/Invoke, Named Pipe IPC
 │       ├── WindowSandbox/             # -> bin/quietwin.exe (off-screen sandbox & recall)
-│       ├── DesktopMcp/                # -> bin/quiet-win.exe (16 tools: UIA, OCR, batch)
+│       ├── DesktopMcp/                # -> bin/quiet-win.exe (23 tools: UIA, OCR, perceive SoM, record/replay)
 │       └── Overlay/                   # -> bin/quiet-cursor.exe (cursor, capsule, auto PiP)
 ├── mcp/
 │   ├── platform.mjs                   # Shared OS abstraction (browser, IPC, sentinels, WS)
+│   ├── host-browser-bridge.mjs        # Extension-free host Chrome/Edge/Brave/Safari CDP attach
 │   ├── quiet-display-mcp.mjs          # Sandbox / virtual-display & app lifecycle MCP (8 tools)
-│   ├── quiet-browser-mcp.mjs          # Trusted CDP browser MCP (14 tools)
+│   ├── quiet-browser-mcp.mjs          # Trusted CDP & host-attach browser MCP (17 tools)
+│   ├── quiet-vm-mcp.mjs               # On-demand VM / Windows Sandbox / WSL2 isolation MCP (8 tools)
+│   ├── gemini-web-mcp.mjs             # Cross-platform web-first Gemini MCP (10 tools)
 │   └── run-node.sh                    # [macOS] Resilient Node (>=18) launcher
+├── cli/
+│   ├── quiet-cli / quiet-cli.cmd      # Cross-platform CLI wrappers & MCP config exporter
+│   └── quiet-cli.mjs                  # Unified CLI (call tools, export-config for any MCP host)
+├── sdk/
+│   ├── python/                        # Zero-dependency Python stdio MCP client SDK
+│   └── ts/                            # Zero-dependency TypeScript / ESM stdio MCP client SDK
 └── scripts/
-    ├── build.sh / install.sh          # [macOS] Compile & configure (auto-detects Gemini.app)
-    └── build.ps1 / install.ps1        # [Windows] Compile via built-in csc.exe & configure
+    ├── build.sh / install.sh          # [macOS] Compile & generate mcp_config.json
+    └── build.ps1 / install.ps1        # [Windows] Compile via built-in csc.exe & generate mcp_config.json
 ```
 
 ---
 
 ## Installation & Setup
 
+Clone into any directory you prefer, run the OS install script, and register the generated standard MCP servers in your AI agent platform.
+
 ### macOS (Apple Silicon / macOS 15+)
 
 ```bash
-git clone https://github.com/HeWhenJay/better-quiet-computer-use.git ~/.gemini/config/plugins/quiet-computer-use
-cd ~/.gemini/config/plugins/quiet-computer-use
+git clone https://github.com/HeWhenJay/better-quiet-computer-use.git ~/better-quiet-computer-use
+cd ~/better-quiet-computer-use
 ./scripts/install.sh
 ```
 
-`install.sh` compiles all native macOS binaries (`quiet-mac`, `quiet-cursor`, `quietwin`, `vdisplay`, `gemini-desktop-mcp`) and generates `mcp_config.json`. It automatically registers `gemini-desktop` if `/Applications/Gemini.app` (or `~/Applications/Gemini.app`) is installed (override with `--with-gemini-desktop` / `--without-gemini-desktop`).
+`install.sh` compiles all native macOS binaries (`quiet-mac`, `quiet-cursor`, `quietwin`, `vdisplay`, `quiet-vm`, `gemini-desktop-mcp`) and generates `mcp_config.json`. It automatically registers `gemini-desktop` if `/Applications/Gemini.app` (or `~/Applications/Gemini.app`) is installed (override with `--with-gemini-desktop` / `--without-gemini-desktop`).
 
-Grant **Accessibility** and **Screen & System Audio Recording** permissions to your host app (e.g. Antigravity / Terminal) under **System Settings → Privacy & Security**, then verify with `./bin/quiet-mac --selftest`.
+Grant **Accessibility** and **Screen & System Audio Recording** permissions to your MCP host app or terminal (e.g. Terminal, iTerm2, Cursor, Claude, etc.) under **System Settings → Privacy & Security**, then verify with `./bin/quiet-mac --selftest`.
 
 ### Windows 10 / 11
 
 ```powershell
-git clone https://github.com/HeWhenJay/better-quiet-computer-use.git "$HOME\.gemini\config\plugins\quiet-computer-use"
-cd "$HOME\.gemini\config\plugins\quiet-computer-use"
+git clone https://github.com/HeWhenJay/better-quiet-computer-use.git "$HOME\better-quiet-computer-use"
+cd "$HOME\better-quiet-computer-use"
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
@@ -152,6 +167,31 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```powershell
 .\bin\quiet-win.exe --selftest
 ```
+
+### Connect to Any MCP-Compatible Agent
+
+All servers speak standard **MCP (`JSON-RPC 2.0 over stdio`)** and work with any MCP host:
+
+- **Standard JSON MCP hosts** (Claude Code, Cursor, Windsurf, Cline, Cherry Studio, PiAgent, etc.):
+  Copy `mcpServers` from the generated `mcp_config.json`, or print a ready-to-paste config via:
+  ```bash
+  ./cli/quiet-cli export-config --target mcp          # macOS
+  .\cli\quiet-cli.cmd export-config --target mcp      # Windows
+  ```
+- **Codex (`~/.codex/config.toml`)**:
+  ```bash
+  ./cli/quiet-cli export-config --target codex        # macOS (TOML output)
+  .\cli\quiet-cli.cmd export-config --target codex    # Windows (TOML output)
+  ```
+- **Standalone CLI / SDKs (No MCP host required)**:
+  Use `./cli/quiet-cli` (`.\cli\quiet-cli.cmd`), `sdk/python`, or `sdk/ts` directly in scripts and automation pipelines.
+
+<details>
+<summary><strong>Optional: Auto-Discovery Plugin Bundle</strong> (for agent hosts supporting <code>plugin.json</code>)</summary>
+
+If your agent host automatically discovers bundled plugins containing `plugin.json`, `skills/`, `rules/AGENTS.md`, and `mcp_config.json` (for example, `~/.gemini/config/plugins/quiet-computer-use` in Antigravity), you may clone directly into that plugins directory and run the install script above for zero-config bundle activation. Standard MCP clients safely ignore `plugin.json`.
+
+</details>
 
 ---
 

@@ -110,11 +110,19 @@ export class Computer {
   constructor(opts = {}) {
     if (opts.pluginRoot) {
       this.root = resolve(opts.pluginRoot);
+    } else if (process.env.QUIET_COMPUTER_USE_ROOT) {
+      this.root = resolve(process.env.QUIET_COMPUTER_USE_ROOT);
     } else {
       const candidate = resolve(__dirname, "..", "..");
-      this.root = existsSync(join(candidate, "plugin.json"))
-        ? candidate
-        : join(homedir(), ".gemini", "config", "plugins", "quiet-computer-use");
+      const candidates = [
+        candidate,
+        join(homedir(), "better-quiet-computer-use"),
+        join(homedir(), "quiet-computer-use"),
+        join(homedir(), ".gemini", "config", "plugins", "quiet-computer-use"),
+      ];
+      this.root =
+        candidates.find((p) => existsSync(join(p, "mcp", "quiet-browser-mcp.mjs"))) ||
+        candidate;
     }
     this.clients = new Map();
   }

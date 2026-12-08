@@ -109,13 +109,21 @@ class Computer:
     def __init__(self, plugin_root: Optional[str] = None) -> None:
         if plugin_root:
             self.root = Path(plugin_root).expanduser().resolve()
+        elif os.environ.get("QUIET_COMPUTER_USE_ROOT"):
+            self.root = Path(os.environ["QUIET_COMPUTER_USE_ROOT"]).expanduser().resolve()
         else:
             # Auto-resolve from sdk/python/quiet_computer_use/client.py -> repo root
             default_root = Path(__file__).resolve().parents[3]
-            if (default_root / "plugin.json").exists():
-                self.root = default_root
-            else:
-                self.root = Path.home() / ".gemini" / "config" / "plugins" / "quiet-computer-use"
+            candidates = [
+                default_root,
+                Path.home() / "better-quiet-computer-use",
+                Path.home() / "quiet-computer-use",
+                Path.home() / ".gemini" / "config" / "plugins" / "quiet-computer-use",
+            ]
+            self.root = next(
+                (p for p in candidates if (p / "mcp" / "quiet-browser-mcp.mjs").exists()),
+                default_root,
+            )
         self._clients: Dict[str, McpStdioClient] = {}
 
     def __enter__(self) -> "Computer":

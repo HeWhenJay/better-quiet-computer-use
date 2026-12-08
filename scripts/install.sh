@@ -100,4 +100,5 @@ echo "[install] Generated $ROOT_DIR/mcp_config.json (gemini-web: $GEMINI_WEB_OPT
 if [[ "$INCLUDE_GEMINI" == "no" ]]; then
   echo "[install] Skipped optional gemini-desktop MCP (Gemini.app not found; re-run with --with-gemini-desktop to force enable)."
 fi
-echo "[install] Note: Grant Accessibility & Screen Recording permissions to your MCP host app (e.g. Antigravity.app / Terminal) in System Settings > Privacy & Security."
+echo "[install] Note: Grant Accessibility & Screen Recording permissions to your MCP host app or terminal (e.g. Terminal / iTerm2 / Cursor / Claude) in System Settings > Privacy & Security."
+echo "[install] Tip: Run ./cli/quiet-cli export-config --target mcp (or codex) to connect any MCP-compatible agent."

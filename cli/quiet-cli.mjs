@@ -6,7 +6,8 @@
  * Unified zero-dependency CLI for `quiet-computer-use`.
  * Provides Cua-style `call` & convenience subcommands across all local MCP
  * servers (mac/win, display, browser, vm, gemini) plus one-command MCP config
- * export for Antigravity, Claude Code, Cursor, and Codex.
+ * export for any MCP-compatible host (Claude Code, Cursor, Codex, Windsurf,
+ * Cline, Antigravity, etc.).
  */
 
 import { spawn } from "node:child_process";
@@ -186,7 +187,7 @@ function buildExportConfig(target, { withGemini = false, withVm = true } = {}) {
     };
   }
 
-  const t = String(target || "claude-code").toLowerCase();
+  const t = String(target || "mcp").toLowerCase();
   if (t === "codex") {
     const lines = ["# Paste into ~/.codex/config.toml"];
     for (const [k, v] of Object.entries(servers)) {
@@ -231,7 +232,7 @@ Usage:
   quiet-cli host-tabs [all|chrome|safari]
   quiet-cli vm-status
   quiet-cli vm-risk "<task description>"
-  quiet-cli export-config --target <claude-code|cursor|codex|antigravity> [--with-gemini] [--no-vm]
+  quiet-cli export-config --target <mcp|claude-code|cursor|codex|windsurf|antigravity> [--with-gemini] [--no-vm]
 `);
 }
 
@@ -245,7 +246,7 @@ async function main() {
 
   if (cmd === "export-config") {
     const tIdx = argv.indexOf("--target");
-    const target = tIdx >= 0 && argv[tIdx + 1] ? argv[tIdx + 1] : "claude-code";
+    const target = tIdx >= 0 && argv[tIdx + 1] ? argv[tIdx + 1] : "mcp";
     const withGemini = argv.includes("--with-gemini") || existsSync("/Applications/Gemini.app");
     const withVm = !argv.includes("--no-vm");
     console.log(buildExportConfig(target, { withGemini, withVm }));

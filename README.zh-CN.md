@@ -1,8 +1,8 @@
-# Better Quiet Computer Use（零打扰静默 macOS & Windows Computer Use 插件）
+# Better Quiet Computer Use（零打扰跨平台静默 Computer Use MCP 套件）
 
 [English](./README.md) | **简体中文**
 
-专为 **Antigravity** 及其他支持 MCP 的 AI Agent 打造的**零打扰、跨平台（macOS & Windows 10/11）静默桌面操控、Codex 风格多窗口实况画中画、虚拟屏 / 离屏沙盒有头浏览器自动化插件**，并内置可选的原生 macOS **Google Gemini 桌面端（`com.google.GeminiMacOS`）**全能力静默控制器。
+面向**所有支持 MCP（Model Context Protocol）的 AI Agent 平台**（Claude Code、Cursor、Codex、Windsurf、Cline 等任意 MCP 宿主）打造的**零打扰、跨平台（macOS & Windows 10/11）静默桌面操控、Codex 风格多窗口实况画中画、虚拟屏 / 离屏沙盒有头浏览器自动化与按需强隔离套件**，同时提供跨平台 Gemini 网页静默控制、统一 CLI 与零依赖 Python/TS SDK。
 
 ---
 
@@ -47,10 +47,12 @@
 
 | 核心能力 | macOS | Windows 10 / 11 | 对等状态 |
 | :--- | :--- | :--- | :---: |
-| **核心桌面操控** | `quiet-mac`（**16 工具**） | `quiet-win`（**16 工具**） | 完全对齐 |
+| **核心桌面操控与视觉感知** | `quiet-mac`（**23 工具**，含 `key`/`clipboard`/`hover`/`observe`/`perceive` SoM/`record`/`replay`/风险门禁） | `quiet-win`（**23 工具**，含 `key`/`clipboard`/`hover`/`observe`/`perceive` SoM/`record`/`replay`/风险门禁） | 完全对齐 |
 | **屏外沙盒与零置顶启停重启** | `quiet-display`（**8 工具**，含 `quiet_restart_app` 与 Chrome/Edge 切换） | `quiet-display`（**8 工具**，含 `quiet_restart_app` 与 Chrome/Edge 切换） | 完全对齐 |
-| **有头浏览器自动化** | `quiet-browser`（**14 工具**，含 `screenshot(full_page)`） | `quiet-browser`（**14 工具**，含 `screenshot(full_page)`） | 完全对齐 |
-| **视觉反馈与安全急停** | 穿透 AI 光标 · 状态胶囊 · 多窗实况 PiP · 双击 `ESC` 急停 | 穿透 AI 光标 · 状态胶囊 · 多窗实况 PiP · 双击 `ESC` 急停 | 双端内置 |
+| **有头浏览器与日常浏览器附着** | `quiet-browser`（**17 工具**，沙盒 CDP + 免扩展宿主机 Chrome/Safari/Edge/Brave 附着） | `quiet-browser`（**17 工具**，沙盒 CDP + 免扩展宿主机 Chrome/Edge/Brave 附着） | 完全对齐 |
+| **按需强隔离虚拟机 / 沙盒** | `quiet-vm`（**8 工具**，Apple `Virtualization.framework` / Lume，默认关闭） | `quiet-vm`（**8 工具**，WSL2 / Windows Sandbox `.wsb` / Hyper-V，默认关闭） | 完全对齐 |
+| **网页优先 Gemini 静默控制** | `gemini-web`（**10 工具**，`host-first` 附着 + `quiet-display` 回退） | `gemini-web`（**10 工具**，`host-first` 附着 + `quiet-display` 回退） | 完全对齐 |
+| **视觉反馈、统一 CLI 与 SDK** | 穿透 AI 光标 · 可拖拽胶囊 · 多窗 PiP · 双击 `ESC` 急停 · CLI + Python/TS SDK | 穿透 AI 光标 · 可拖拽胶囊 · 多窗 PiP · 双击 `ESC` 急停 · CLI + Python/TS SDK | 双端内置 |
 | **原生 Gemini 桌面桥接** | `gemini-desktop`（**15 工具**，检测到 `Gemini.app` 自动启用） | — *（Windows 暂无原生 Gemini 桌面端）* | macOS 可选专属 |
 
 ---
@@ -90,56 +92,69 @@
 
 ```text
 better-quiet-computer-use/
-├── plugin.json                        # Antigravity 插件清单 (v2.3.0)
-├── mcp_config.example.json            # macOS 与 Windows MCP 配置示例
+├── mcp_config.example.json            # 通用 macOS 与 Windows MCP 配置示例
+├── plugin.json                        # 可选插件元数据清单（标准 MCP 客户端可直接忽略）
 ├── rules/AGENTS.md                    # 跨平台 Agent 静默操控铁律
 ├── skills/
 │   ├── quiet-computer-use/SKILL.md    # macOS & Windows 跨平台技能指南
-│   └── gemini-desktop/SKILL.md        # [仅 macOS] Gemini Desktop 操控指南
+│   ├── gemini-web/SKILL.md            # 跨平台 Gemini 网页静默操控指南
+│   └── gemini-desktop/SKILL.md        # [仅 macOS] 可选 Gemini Desktop 操控指南
 ├── src/
 │   ├── mac/                           # [macOS] 零依赖 Swift/ObjC 原生模块
-│   │   ├── QuietMac.swift             # 原生 AX 桌面 MCP（16 工具）
-│   │   ├── QuietCursor.swift          # 穿透光标、状态胶囊与双击 ESC 急停
+│   │   ├── QuietMac*.swift            # 原生 AX 桌面 MCP（23 工具：UI、perceive SoM、录制回放）
+│   │   ├── QuietCursor.swift          # 穿透光标、可拖拽状态胶囊与双击 ESC 急停
 │   │   ├── QuietPiP.swift             # ScreenCaptureKit 多窗实况画中画
+│   │   ├── QuietVM.swift              # Apple Virtualization.framework 原生辅助器
 │   │   ├── quietwin.swift             # 四层零置顶启动/重启护盾与虚拟屏守护
 │   │   ├── vdisplay.m                 # 斜对角 CGVirtualDisplay 守护进程
 │   │   └── GeminiDesktopMCP.swift     # [macOS 可选] 原生 Gemini.app 15 工具 MCP
 │   └── win/                           # [Windows] 零依赖 C# 原生模块（内置 csc.exe 编译）
 │       ├── Common/                    # PerMonitorV2 清单、Win32 P/Invoke、命名管道客户端
 │       ├── WindowSandbox/             # -> bin/quietwin.exe（屏外沙盒启动、双边沿任务栏召回）
-│       ├── DesktopMcp/                # -> bin/quiet-win.exe（16 工具：UIA、OCR 反查、batch）
+│       ├── DesktopMcp/                # -> bin/quiet-win.exe（23 工具：UIA、OCR、perceive SoM、录制回放）
 │       └── Overlay/                   # -> bin/quiet-cursor.exe（穿透光标、胶囊、默认 auto 画中画）
 ├── mcp/
 │   ├── platform.mjs                   # 跨平台 Chrome/Edge 解析、IPC/哨兵路径与 WebSocket
+│   ├── host-browser-bridge.mjs        # 免扩展宿主机 Chrome/Edge/Brave/Safari 附着桥接
 │   ├── quiet-display-mcp.mjs          # 虚拟屏 / 离屏沙盒与应用启停重启 MCP（8 工具）
-│   ├── quiet-browser-mcp.mjs          # 可信 CDP 交互、平滑拖拽、截图与批处理 MCP（14 工具）
+│   ├── quiet-browser-mcp.mjs          # 可信 CDP 交互与宿主机浏览器附着 MCP（17 工具）
+│   ├── quiet-vm-mcp.mjs               # 按需虚拟机 / Windows Sandbox / WSL2 强隔离 MCP（8 工具）
+│   ├── gemini-web-mcp.mjs             # 跨平台网页优先 Gemini 静默控制 MCP（10 工具）
 │   └── run-node.sh                    # [macOS] 高弹性 Node (>=18) 启动器
+├── cli/
+│   ├── quiet-cli / quiet-cli.cmd      # 跨平台统一命令行入口与 MCP 配置导出器
+│   └── quiet-cli.mjs                  # CLI 核心实现（直接调用工具 / 一键导出各平台 MCP 配置）
+├── sdk/
+│   ├── python/                        # 零外部依赖 Python stdio MCP 客户端 SDK
+│   └── ts/                            # 零外部依赖 TypeScript / ESM stdio MCP 客户端 SDK
 └── scripts/
-    ├── build.sh / install.sh          # [macOS] 编译与一键配置（自动探测 Gemini.app）
-    └── build.ps1 / install.ps1        # [Windows] 内置 csc.exe 编译三大二进制与一键配置
+    ├── build.sh / install.sh          # [macOS] 编译与一键生成 mcp_config.json
+    └── build.ps1 / install.ps1        # [Windows] 内置 csc.exe 编译与一键生成 mcp_config.json
 ```
 
 ---
 
 ## 快速安装与配置
 
+克隆到任意目录运行安装脚本，即可生成标准 `mcp_config.json` 并接入任意支持 MCP 的 AI Agent 平台。
+
 ### macOS（Apple Silicon / macOS 15+）
 
 ```bash
-git clone https://github.com/HeWhenJay/better-quiet-computer-use.git ~/.gemini/config/plugins/quiet-computer-use
-cd ~/.gemini/config/plugins/quiet-computer-use
+git clone https://github.com/HeWhenJay/better-quiet-computer-use.git ~/better-quiet-computer-use
+cd ~/better-quiet-computer-use
 ./scripts/install.sh
 ```
 
 `install.sh` 会自动编译全部 macOS 原生二进制并生成 `mcp_config.json`；当检测到 `/Applications/Gemini.app`（或 `~/Applications/Gemini.app`）时自动启用 `gemini-desktop`（亦可通过 `--with-gemini-desktop` / `--without-gemini-desktop` 手动指定）。
 
-在 macOS **系统设置 → 隐私与安全性** 中为宿主应用（如 Antigravity / 终端）授予 **辅助功能** 与 **录屏与系统录音** 权限，随后运行 `./bin/quiet-mac --selftest` 验证。
+在 macOS **系统设置 → 隐私与安全性** 中为你的 MCP 宿主应用或终端（如 终端、iTerm2、Cursor、Claude 等）授予 **辅助功能** 与 **录屏与系统录音** 权限，随后运行 `./bin/quiet-mac --selftest` 验证。
 
 ### Windows 10 / 11
 
 ```powershell
-git clone https://github.com/HeWhenJay/better-quiet-computer-use.git "$HOME\.gemini\config\plugins\quiet-computer-use"
-cd "$HOME\.gemini\config\plugins\quiet-computer-use"
+git clone https://github.com/HeWhenJay/better-quiet-computer-use.git "$HOME\better-quiet-computer-use"
+cd "$HOME\better-quiet-computer-use"
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
@@ -148,6 +163,31 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```powershell
 .\bin\quiet-win.exe --selftest
 ```
+
+### 接入任意支持 MCP 的 Agent 平台
+
+所有服务均基于标准 **MCP（`JSON-RPC 2.0 over stdio`）**，不绑定任何单一 Agent 客户端：
+
+- **标准 JSON MCP 宿主**（Claude Code、Cursor、Windsurf、Cline、Cherry Studio、PiAgent 等）：
+  直接合并安装脚本生成的 `mcp_config.json` 中的 `mcpServers`，或用统一 CLI 一键打印配置：
+  ```bash
+  ./cli/quiet-cli export-config --target mcp          # macOS
+  .\cli\quiet-cli.cmd export-config --target mcp      # Windows
+  ```
+- **Codex（`~/.codex/config.toml`）**：
+  ```bash
+  ./cli/quiet-cli export-config --target codex        # macOS（输出 TOML 格式）
+  .\cli\quiet-cli.cmd export-config --target codex    # Windows（输出 TOML 格式）
+  ```
+- **独立 CLI / SDK 调用（不依赖任何 MCP 宿主）**：
+  可直接在自动化脚本或工作流中使用 `./cli/quiet-cli`（`.\cli\quiet-cli.cmd`）、`sdk/python` 或 `sdk/ts`。
+
+<details>
+<summary><strong>可选：支持 <code>plugin.json</code> 自动发现的整包插件安装</strong></summary>
+
+若你使用的 Agent 宿主支持自动识别包含 `plugin.json`、`skills/`、`rules/AGENTS.md` 与 `mcp_config.json` 的整包插件目录（例如 Antigravity 的 `~/.gemini/config/plugins/quiet-computer-use`），直接克隆到对应插件目录并运行上述安装脚本即可整包启用；其他标准 MCP 宿主会自动忽略 `plugin.json`，零侵入零影响。
+
+</details>
 
 ---
 
