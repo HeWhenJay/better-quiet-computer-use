@@ -18,3 +18,5 @@ mcp_config.json
 *.log
 tmp/
 .tmp/
+__pycache__/
+*.pyc

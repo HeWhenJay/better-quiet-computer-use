@@ -94,7 +94,7 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 
 ```text
 better-quiet-computer-use/
-├── plugin.json                        # Antigravity plugin manifest (v2.2.0)
+├── plugin.json                        # Antigravity plugin manifest (v2.3.0)
 ├── mcp_config.example.json            # macOS & Windows MCP config examples
 ├── rules/AGENTS.md                    # Cross-platform zero-intrusion rules
 ├── skills/

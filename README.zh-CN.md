@@ -90,7 +90,7 @@
 
 ```text
 better-quiet-computer-use/
-├── plugin.json                        # Antigravity 插件清单 (v2.2.0)
+├── plugin.json                        # Antigravity 插件清单 (v2.3.0)
 ├── mcp_config.example.json            # macOS 与 Windows MCP 配置示例
 ├── rules/AGENTS.md                    # 跨平台 Agent 静默操控铁律
 ├── skills/

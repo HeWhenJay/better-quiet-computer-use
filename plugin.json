@@ -1,9 +1,9 @@
 {
   "name": "quiet-computer-use",
   "displayName": "Quiet Computer Use",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "repository": "https://github.com/HeWhenJay/better-quiet-computer-use",
-  "description": "Zero-intrusion silent macOS & Windows Computer Use, invisible virtual-display / off-screen sandbox browser & desktop automation, and optional native macOS Google Gemini Desktop control (com.google.GeminiMacOS). Never steals keyboard/mouse input, never raises background windows, and isolates headful GUI windows safely outside your workspace.",
+  "description": "Zero-intrusion silent macOS & Windows 10/11 Computer Use (symmetric 23-tool desktop MCP, visual SoM perception, trajectory recorder/replay, host-browser CDP attach, on-demand VM/Sandbox isolation, cross-platform Gemini Web MCP, unified CLI & Python/TS SDKs). Never steals focus or physical mouse/keyboard.",
   "suggestedPrompts": [
     "Run quiet_check to verify the silent display sandbox and background Chrome/Edge status",
     "List running desktop apps and inspect a background window's UI tree without raising it",
