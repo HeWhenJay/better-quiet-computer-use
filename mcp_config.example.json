@@ -22,6 +22,18 @@
         "PI_BROWSER_QUIET": "1"
       }
     },
+    "gemini-web": {
+      "command": "/bin/sh",
+      "args": [
+        "/ABSOLUTE/PATH/TO/quiet-computer-use/mcp/run-node.sh",
+        "/ABSOLUTE/PATH/TO/quiet-computer-use/mcp/gemini-web-mcp.mjs"
+      ],
+      "env": {
+        "GEMINI_WEB_BROWSER_MODE": "host-first",
+        "GEMINI_WEB_QUIET": "1",
+        "GEMINI_WEB_DESKTOP_FALLBACK": "1"
+      }
+    },
     "gemini-desktop": {
       "command": "/ABSOLUTE/PATH/TO/quiet-computer-use/bin/gemini-desktop-mcp"
     }
@@ -46,6 +58,17 @@
         "env": {
           "PI_BROWSER_HEADLESS": "0",
           "PI_BROWSER_QUIET": "1"
+        }
+      },
+      "gemini-web": {
+        "command": "C:\\Program Files\\nodejs\\node.exe",
+        "args": [
+          "C:\\ABSOLUTE\\PATH\\TO\\quiet-computer-use\\mcp\\gemini-web-mcp.mjs"
+        ],
+        "env": {
+          "GEMINI_WEB_BROWSER_MODE": "host-first",
+          "GEMINI_WEB_QUIET": "1",
+          "GEMINI_WEB_DESKTOP_FALLBACK": "0"
         }
       }
     }
