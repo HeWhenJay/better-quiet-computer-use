@@ -36,14 +36,18 @@ class McpStdioClient:
         merged_env = dict(os.environ)
         if self.env:
             merged_env.update(self.env)
-        self._proc = subprocess.Popen(
-            self.command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=merged_env,
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": merged_env,
+        }
+        if platform.system() == "Windows":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        self._proc = subprocess.Popen(self.command, **popen_kwargs)
         self._request("initialize", {"protocolVersion": "2025-11-25"})
 
     def _request(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -135,6 +139,14 @@ class Computer:
             "display": (node_cmd("quiet-display-mcp.mjs"), None),
             "browser": (node_cmd("quiet-browser-mcp.mjs"), {"PI_BROWSER_HEADLESS": "0", "PI_BROWSER_QUIET": "1"}),
             "vm": (node_cmd("quiet-vm-mcp.mjs"), None),
+            "gemini-web": (
+                node_cmd("gemini-web-mcp.mjs"),
+                {
+                    "GEMINI_WEB_BROWSER_MODE": "host-first",
+                    "GEMINI_WEB_QUIET": "1",
+                    "GEMINI_WEB_DESKTOP_FALLBACK": "0" if is_win else "1",
+                },
+            ),
             "gemini": ([str(self.root / "bin" / "gemini-desktop-mcp")], None),
         }
         if key not in specs:

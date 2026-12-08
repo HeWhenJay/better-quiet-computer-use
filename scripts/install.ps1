@@ -76,6 +76,10 @@ $config = [ordered]@{
                 PI_BROWSER_QUIET = "1"
             }
         }
+        "quiet-vm" = [ordered]@{
+            command = $NodeExe
+            args = @((Join-Path $RootDir "mcp\quiet-vm-mcp.mjs"))
+        }
         "gemini-web" = [ordered]@{
             command = $NodeExe
             args = @((Join-Path $RootDir "mcp\gemini-web-mcp.mjs"))

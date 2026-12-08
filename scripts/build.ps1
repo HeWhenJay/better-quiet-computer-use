@@ -90,6 +90,7 @@ if ($Target -eq "all" -or $Target -eq "quiet-win") {
     $McpRefs = @(
         (Join-Path $FwDir "System.Web.Extensions.dll"),
         (Join-Path $FwDir "System.Drawing.dll"),
+        (Join-Path $FwDir "System.Windows.Forms.dll"),
         (Join-Path $FwDir "System.Runtime.dll"),
         (Join-Path $FwDir "System.Runtime.WindowsRuntime.dll"),
         (Join-Path $FwDir "System.Runtime.InteropServices.WindowsRuntime.dll"),

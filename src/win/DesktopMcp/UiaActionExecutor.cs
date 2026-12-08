@@ -13,6 +13,7 @@ namespace QuietComputerUse.DesktopMcp
     internal sealed class PressRequest
     {
         public string RefId;
+        public string CaptureId;
         public string Action;
         public string Expect;
         public bool FallbackClick;
@@ -94,15 +95,47 @@ namespace QuietComputerUse.DesktopMcp
                 return "ERROR: " + reqAction + " is blocked by silent-mode policy (never raise or focus windows)";
             }
 
+            if (!string.IsNullOrWhiteSpace(req.CaptureId))
+            {
+                string capErr;
+                CaptureRegistry.ValidateFresh(req.CaptureId, 30.0, out capErr);
+                if (capErr != null)
+                {
+                    return capErr;
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(req.RefId))
             {
                 return PressByCoordinates(req);
             }
 
+            VisualRegionEntry vEntry = VisualPerception.ResolveVisualRef(req.RefId);
+            if (vEntry != null)
+            {
+                if (!string.IsNullOrWhiteSpace(vEntry.CaptureId))
+                {
+                    string vCapErr;
+                    CaptureRegistry.ValidateFresh(vEntry.CaptureId, 60.0, out vCapErr);
+                    if (vCapErr != null) return vCapErr;
+                }
+                int cx = vEntry.ScreenBounds.Left + (vEntry.ScreenBounds.Width / 2);
+                int cy = vEntry.ScreenBounds.Top + (vEntry.ScreenBounds.Height / 2);
+                PressRequest coordReq = new PressRequest();
+                coordReq.Pid = vEntry.Pid;
+                coordReq.WindowArg = vEntry.Hwnd != IntPtr.Zero ? vEntry.Hwnd.ToInt64() : req.WindowArg;
+                coordReq.X = cx;
+                coordReq.Y = cy;
+                coordReq.CoordSpace = "screen";
+                coordReq.Button = req.Button;
+                coordReq.ClickCount = req.ClickCount;
+                return PressByCoordinates(coordReq) + " [via " + vEntry.RefId + " " + vEntry.Source + "]";
+            }
+
             ElementEntry entry = _registry.Resolve(req.RefId);
             if (entry == null)
             {
-                return "ERROR: unknown ref " + req.RefId + " - call `tree` or `find` first";
+                return "ERROR: unknown ref " + req.RefId + " - call `tree`, `find`, or `perceive` first";
             }
 
             IntPtr rootHwnd = ResolveEntryWindowHwnd(entry);
@@ -110,6 +143,11 @@ namespace QuietComputerUse.DesktopMcp
             if (!SafetyGuard.CheckAllowedOrError(entry.Pid, rootHwnd, "press", out guardErr))
             {
                 return guardErr;
+            }
+            string riskErr = RiskIsolationGuard.CheckMutatingAction(entry.Pid, rootHwnd, "press", entry.Description);
+            if (riskErr != null)
+            {
+                return riskErr;
             }
 
             string expectErr = CheckExpectMatch(entry, req.Expect);
@@ -200,6 +238,11 @@ namespace QuietComputerUse.DesktopMcp
             if (!SafetyGuard.CheckAllowedOrError(entry.Pid, rootHwnd, "set", out guardErr))
             {
                 return guardErr;
+            }
+            string riskErr = RiskIsolationGuard.CheckMutatingAction(entry.Pid, rootHwnd, "set", text);
+            if (riskErr != null)
+            {
+                return riskErr;
             }
 
             string expectErr = CheckExpectMatch(entry, expect);

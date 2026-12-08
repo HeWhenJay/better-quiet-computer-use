@@ -35,8 +35,8 @@ namespace QuietComputerUse.DesktopMcp
             List<Dictionary<string, object>> tools = BuildToolSchemas();
             McpStdioServer server = new McpStdioServer(
                 "quiet-win",
-                "2.1.0",
-                "Zero-intrusion Windows UI Automation MCP. Loop: apps -> windows -> tree/find/ocr_find -> press/set/menu/scroll/drag/batch/shot. Never raises windows, steals focus, or touches physical mouse/keyboard.",
+                "2.3.0",
+                "Zero-intrusion Windows UI Automation MCP. Loop: apps -> windows -> observe/perceive/tree -> press/set/key/hover/menu/scroll/drag/clipboard/shot/record/replay. Never raises windows, steals focus, or touches physical mouse/keyboard.",
                 tools,
                 DispatchTool);
 
@@ -59,6 +59,34 @@ namespace QuietComputerUse.DesktopMcp
         }
 
         private static Dictionary<string, object> DispatchTool(string name, Dictionary<string, object> args)
+        {
+            Stopwatch sw = TrajectoryRecorder.IsRecording ? Stopwatch.StartNew() : null;
+            Dictionary<string, object> res = DispatchCoreTool(name, args);
+            if (sw != null && TrajectoryRecorder.IsRecording)
+            {
+                sw.Stop();
+                bool isErr = McpStdioServer.GetBool(res, "isError", false);
+                string preview = ExtractFirstContentText(res);
+                TrajectoryRecorder.RecordExecution(name, args, preview, isErr, (int)sw.ElapsedMilliseconds);
+            }
+            return res;
+        }
+
+        private static string ExtractFirstContentText(Dictionary<string, object> res)
+        {
+            object cObj;
+            if (res != null && res.TryGetValue("content", out cObj) && cObj is System.Collections.IEnumerable)
+            {
+                foreach (object item in (System.Collections.IEnumerable)cObj)
+                {
+                    Dictionary<string, object> d = item as Dictionary<string, object>;
+                    if (d != null) return McpStdioServer.GetString(d, "text", string.Empty);
+                }
+            }
+            return string.Empty;
+        }
+
+        internal static Dictionary<string, object> DispatchCoreTool(string name, Dictionary<string, object> args)
         {
             switch (name)
             {
@@ -94,6 +122,41 @@ namespace QuietComputerUse.DesktopMcp
                     return HandleControl(args);
                 case "pip":
                     return HandlePip(args);
+                case "key":
+                {
+                    string res = InputObserveTools.ExecuteKey(Registry, args);
+                    return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+                }
+                case "clipboard":
+                {
+                    string res = InputObserveTools.ExecuteClipboard(args);
+                    return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+                }
+                case "hover":
+                {
+                    string res = InputObserveTools.ExecuteHover(Registry, args);
+                    return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+                }
+                case "observe":
+                {
+                    string res = InputObserveTools.ExecuteObserve(TreeBuilder, args);
+                    return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+                }
+                case "perceive":
+                {
+                    string res = VisualPerception.ExecutePerceive(TreeBuilder, Registry, args);
+                    return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+                }
+                case "record":
+                {
+                    string res = TrajectoryRecorder.ExecuteRecord(args);
+                    return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+                }
+                case "replay":
+                {
+                    string res = TrajectoryRecorder.ExecuteReplay(args, DispatchCoreTool);
+                    return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+                }
                 default:
                     return McpStdioServer.TextResult("ERROR: unknown tool " + name, true);
             }
@@ -192,6 +255,7 @@ namespace QuietComputerUse.DesktopMcp
         {
             PressRequest req = new PressRequest();
             req.RefId = McpStdioServer.GetString(args, "ref", string.Empty);
+            req.CaptureId = McpStdioServer.GetString(args, "capture_id", string.Empty);
             req.Action = McpStdioServer.GetString(args, "action", string.Empty);
             req.Expect = McpStdioServer.GetString(args, "expect", string.Empty);
             req.FallbackClick = McpStdioServer.GetBool(args, "fallback_click", true);
@@ -240,6 +304,10 @@ namespace QuietComputerUse.DesktopMcp
             req.Mode = McpStdioServer.GetString(args, "mode", "uia");
             req.Axis = McpStdioServer.GetString(args, "axis", "vertical");
             req.Amount = McpStdioServer.GetNullableDouble(args, "amount");
+            if (!req.Amount.HasValue)
+            {
+                req.Amount = McpStdioServer.GetNullableDouble(args, "pages");
+            }
             double? pxVal = McpStdioServer.GetNullableDouble(args, "pixels");
             if (pxVal.HasValue)
             {
@@ -278,11 +346,18 @@ namespace QuietComputerUse.DesktopMcp
 
         private static Dictionary<string, object> HandleShot(Dictionary<string, object> args)
         {
+            string scope = McpStdioServer.GetString(args, "scope", "window").Trim().ToLowerInvariant();
+            if (scope == "desktop")
+            {
+                string desktopRes = InputObserveTools.ExecuteShotDesktop(args);
+                return McpStdioServer.TextResult(desktopRes, desktopRes.StartsWith("ERROR:", StringComparison.Ordinal));
+            }
+
             int pid = McpStdioServer.GetInt(args, "pid", 0);
             long windowArg = McpStdioServer.GetLong(args, "window", 0);
             if (pid <= 0 && windowArg < 65536L)
             {
-                return McpStdioServer.TextResult("ERROR: pid is required", true);
+                return McpStdioServer.TextResult("ERROR: pid is required when scope='window'", true);
             }
 
             int resolvedIdx;
@@ -304,14 +379,24 @@ namespace QuietComputerUse.DesktopMcp
                 return McpStdioServer.TextResult(capture.Error, true);
             }
 
+            Win32Native.RECT winRectCap;
+            Win32Native.GetWindowRect(hWnd, out winRectCap);
+            RegisteredCapture regCap = CaptureRegistry.Register(
+                "window",
+                effectivePid,
+                hWnd,
+                new System.Drawing.Rectangle(winRectCap.Left, winRectCap.Top, capture.Width, capture.Height),
+                capture.SavedPath);
+
             CursorReporter.ReportWindowAction("shot", effectivePid, hWnd, "静默截图");
             string summary = string.Format(
-                "saved: {0} (wid={1} 0x{2:X}, {3}x{4}, silent, not raised)",
+                "saved: {0} (wid={1} 0x{2:X}, {3}x{4}, capture_id={5}, silent, not raised)",
                 capture.SavedPath,
                 hWnd.ToInt64(),
                 hWnd.ToInt64(),
                 capture.Width,
-                capture.Height);
+                capture.Height,
+                regCap.CaptureId);
 
             if (!runOcr)
             {
@@ -678,9 +763,10 @@ namespace QuietComputerUse.DesktopMcp
                 new string[] { "pid" }));
 
             list.Add(MakeTool("press",
-                "Silently invoke or click a control by @aN ref or background window coordinates `(pid, x, y)` without raising windows or moving the physical mouse. On @ref: auto-scrolls offscreen items via ScrollItemPattern, enforces optional `expect`, tries UIA patterns (Invoke/Toggle/Select/ExpandCollapse), and falls back to silent window-targeted PostMessageW click (`fallback_click:true`) when UIA patterns fail.",
+                "Silently invoke or click a control by @aN or @vN ref or background window coordinates `(pid, x, y)` without raising windows or moving the physical mouse. Supports optional `capture_id` freshness guard.",
                 Props(
-                    Prop("ref", "string", "Ref such as a12 or @a12 (optional when `pid`, `x`, `y` are given)"),
+                    Prop("ref", "string", "Ref such as a12/@a12 (from `tree`/`find`) or @v5 (from `perceive`), optional when `pid`, `x`, `y` are given"),
+                    Prop("capture_id", "string", "Optional freshness capture_id from `observe`/`perceive`/`shot` to reject stale visual clicks"),
                     Prop("pid", "number", "Process id for direct coordinate click when omitting `ref`"),
                     PropWindow(),
                     Prop("x", "number", "Target X coordinate when omitting `ref` (window-local by default)"),
@@ -720,6 +806,7 @@ namespace QuietComputerUse.DesktopMcp
                     Prop("axis", "string", "vertical (default) | horizontal"),
                     Prop("to", "number", "Target normalized scroll position 0.0..1.0 (for mode='uia')"),
                     Prop("amount", "number", "Wheel notches (default 3) or page_key repeat count (default 1)"),
+                    Prop("pages", "number", "Alias for `amount` (cross-platform compatibility with quiet-mac)"),
                     Prop("pixels", "number", "Explicit wheel scroll delta magnitude (overrides `amount` in wheel mode)"),
                     Prop("x", "number", "Optional target X coordinate inside scrollable pane"),
                     Prop("y", "number", "Optional target Y coordinate inside scrollable pane"),
@@ -747,14 +834,15 @@ namespace QuietComputerUse.DesktopMcp
                 new string[0]));
 
             list.Add(MakeTool("shot",
-                "Silently capture a single background or virtual-desktop window by index or `wid` HWND via PrintWindow without raising it. When reading terminals, custom-drawn canvases, or controls without UIA text, pass `ocr: true` (or `ocr_boxes: true` for screen bounding boxes).",
+                "Silently capture a single background/sandbox window (`scope:'window'`, default, via PrintWindow) or the full primary desktop (`scope:'desktop'`). Registers a fresh `capture_id` and optionally runs local Windows WinRT OCR (`ocr:true` or `ocr_boxes:true`).",
                 Props(
-                    Prop("pid", "number", "Process id from `apps`"),
+                    Prop("scope", "string", "window (default: single window by pid) | desktop (full primary display)"),
+                    Prop("pid", "number", "Process id from `apps` (required when scope='window')"),
                     PropWindow(),
                     Prop("path", "string", "Optional PNG output path, default %TEMP%\\quiet-win-<pid>-<wid>.png"),
                     Prop("ocr", "boolean", "If true, runs local Windows WinRT OCR on the captured window and returns extracted text."),
                     Prop("ocr_boxes", "boolean", "If true, enables OCR and outputs each line with physical screen bounding box [screenX,screenY,w,h].")),
-                new string[] { "pid" }));
+                new string[0]));
 
             list.Add(MakeTool("cursor",
                 "Control the zero-intrusion dedicated AI visual cursor & status capsule overlay (`quiet-cursor`): check status, turn on/off, hide, configure appearance/layers, or quit the daemon.",
@@ -772,11 +860,14 @@ namespace QuietComputerUse.DesktopMcp
                 new string[0]));
 
             list.Add(MakeTool("control",
-                "Manage safety controls: check status, trigger/clear cross-process emergency stop (`abort` / `resume`), or manage sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`).",
+                "Manage safety controls: check status, trigger/clear cross-process emergency stop (`abort` / `resume`), manage sensitive-app guard (`allow_app` / `block_app` / `guard_on` / `guard_off`), or manage the high-risk VM/Sandbox isolation gate (`risk_status` / `confirm_risk` / `clear_risk_grants` / `risk_guard_on` / `risk_guard_off`).",
                 Props(
-                    Prop("action", "string", "status (default) | abort | resume | allow_app | block_app | guard_on | guard_off"),
-                    Prop("reason", "string", "Optional reason when action=abort"),
-                    Prop("target", "string", "Process name or title keyword when action=allow_app or block_app")),
+                    Prop("action", "string", "status (default) | abort | resume | allow_app | block_app | guard_on | guard_off | risk_status | confirm_risk | clear_risk_grants | risk_guard_on | risk_guard_off"),
+                    Prop("reason", "string", "Optional reason when action=abort or confirm_risk"),
+                    Prop("target", "string", "Process name or title keyword when action=allow_app or block_app"),
+                    Prop("decision", "string", "User decision when action=confirm_risk: host | vm"),
+                    Prop("scope", "string", "Risk scope when action=confirm_risk: installer | system_settings | terminal_exec | all"),
+                    Prop("ttl_minutes", "number", "Grant validity in minutes for action=confirm_risk (default 60)")),
                 new string[0]));
 
             list.Add(MakeTool("pip",
@@ -793,6 +884,97 @@ namespace QuietComputerUse.DesktopMcp
                     Prop("pinned", "boolean", "Keep PiP open without idle auto-hide"),
                     Prop("auto_follow", "boolean", "Automatically switch Focus preview to the most recently operated window")),
                 new string[0]));
+
+            // 7 Cua-parity tools matching quiet-mac 23-tool schema
+            list.Add(MakeTool("key",
+                "Silently send a key press, modifier hotkey chord (e.g. `ctrl+s`, `ctrl+shift+p`), or background Unicode text directly to a target window via PostMessageW (0 focus stolen, 0 physical keyboard hijack). Strictly never raises or activates windows.",
+                Props(
+                    Prop("pid", "number", "Process id from `apps` (optional if `ref` is provided)"),
+                    Prop("ref", "string", "Optional @aN or @vN ref to infer target pid/window"),
+                    PropWindow(),
+                    Prop("key", "string", "Single key name (enter/return, escape, tab, space, backspace/delete, up/down/left/right, pageup/pagedown, home, end, f1..f12, a..z, 0..9, or hex 0x..)"),
+                    Prop("hotkey", "string", "Shorthand chord string such as 'ctrl+s' or 'ctrl+shift+p' (cmd automatically maps to ctrl on Windows)"),
+                    Prop("modifiers", "array", "Optional modifier list: ctrl, shift, alt, win"),
+                    Prop("text", "string", "Optional background Unicode text to type silently via chunked WM_CHAR"),
+                    Prop("count", "number", "Repeat count (1-20, default 1)"),
+                    Prop("hold_ms", "number", "Key hold duration in ms (default 20)")),
+                new string[0]));
+
+            list.Add(MakeTool("clipboard",
+                "Read, write, inspect, or atomically snapshot/restore the Windows system clipboard (text, image files, and file drop lists) without disturbing active windows.",
+                Props(
+                    Prop("action", "string", "read (default) | write | types | snapshot | restore | clear"),
+                    Prop("text", "string", "Plain text to write when action=write"),
+                    Prop("image_path", "string", "Absolute local image path to write when action=write"),
+                    Prop("file_path", "string", "Absolute local file path to write as file drop when action=write"),
+                    Prop("auto_snapshot", "boolean", "If true on action=write, automatically captures previous clipboard snapshot so action=restore recovers it"),
+                    Prop("max_chars", "number", "Maximum text chars to return on action=read (default 16000)")),
+                new string[0]));
+
+            list.Add(MakeTool("hover",
+                "Silently hover over an `@aN`/`@vN` element or window coordinates without moving the physical mouse cursor or raising the window via PostMessageW WM_MOUSEMOVE + WM_MOUSEHOVER.",
+                Props(
+                    Prop("ref", "string", "Element ref from `tree`/`find`/`observe`/`perceive`"),
+                    Prop("pid", "number", "Target process id when hovering by coordinates"),
+                    PropWindow(),
+                    Prop("x", "number", "Hover X coordinate (window-local by default, or screen when coord_space='screen')"),
+                    Prop("y", "number", "Hover Y coordinate"),
+                    Prop("coord_space", "string", "window (default) | screen"),
+                    Prop("dwell_ms", "number", "Hover dwell duration in ms (default 120)"),
+                    Prop("reveal_alternate_ui", "boolean", "Keep parity with quiet-mac hover contract (default true)")),
+                new string[0]));
+
+            list.Add(MakeTool("observe",
+                "Single-call bimodal window observation: silently captures both the compact UI Automation tree (`@aN` refs) and a silent window screenshot registered under a fresh `capture_id`, with optional local WinRT OCR.",
+                Props(
+                    Prop("pid", "number", "Process id from `apps`"),
+                    PropWindow(),
+                    Prop("limit", "number", "Max UIA nodes (default 160)"),
+                    Prop("depth", "number", "Max UIA tree depth (default 10)"),
+                    Prop("bounds", "boolean", "Include element bounding boxes (default true)"),
+                    Prop("include_screenshot", "boolean", "Capture silent window PNG and mint capture_id (default true)"),
+                    Prop("include_ocr", "boolean", "Also run offline WinRT OCR on the captured window (default false)"),
+                    Prop("path", "string", "Optional PNG path for the captured screenshot")),
+                new string[] { "pid" }));
+
+            list.Add(MakeTool("perceive",
+                "Zero-dependency native visual & icon region detector for Windows. Fuses WinRT OCR, native luminance-gradient icon/button clusters, and actionable UIA controls into numbered `@v1..@vN` regions, mints a fresh `capture_id`, and saves a Set-of-Mark (SoM) annotated PNG so pure icon / custom-canvas buttons can be clicked directly via `press(ref: '@vN')`.",
+                Props(
+                    Prop("scope", "string", "window (default) | desktop"),
+                    Prop("pid", "number", "Process id from `apps` (required when scope='window')"),
+                    PropWindow(),
+                    Prop("path", "string", "Optional output PNG path"),
+                    Prop("include_icons", "boolean", "Detect icon/button visual regions via native luminance gradient clusters (default true)"),
+                    Prop("include_ax", "boolean", "Fuse actionable UIA control bounds with visual detections (default true)"),
+                    Prop("annotate", "boolean", "Draw high-contrast Set-of-Mark numbered boxes onto output PNG (default true)"),
+                    Prop("max_regions", "number", "Max fused regions to return (10-150, default 60)"),
+                    Prop("backend", "string", "native (default) | hybrid | external (uses QUIET_PERCEPTION_ENDPOINT)"),
+                    Prop("endpoint", "string", "Optional external detector HTTP endpoint override")),
+                new string[0]));
+
+            list.Add(MakeTool("record",
+                "Opt-in trajectory recorder with automatic privacy redaction and automatic periodic retention cleanup (TTL expiration + disk/session-count budget pruning). Default OFF (zero runtime overhead).",
+                Props(
+                    Prop("action", "string", "status (default) | start | stop | list | inspect | export | config | prune | delete"),
+                    Prop("name", "string", "Optional human-readable recording name for action=start"),
+                    Prop("session_id", "string", "Target recording session id (or 'all' for action=delete)"),
+                    Prop("capture_screenshots", "boolean", "Save silent window PNG after each mutating action (default false)"),
+                    Prop("ttl_days", "number", "Auto-expiration TTL in days (default 7)"),
+                    Prop("ttl_hours", "number", "Optional fine-grained auto-expiration TTL in hours"),
+                    Prop("max_sessions", "number", "Max stored sessions for action=config (default 100)"),
+                    Prop("max_total_mb", "number", "Disk budget cap in MB for action=config (default 500)"),
+                    Prop("limit", "number", "Max steps shown for action=inspect (default 40)")),
+                new string[0]));
+
+            list.Add(MakeTool("replay",
+                "Replay a recorded trajectory session step-by-step with configurable speed, emergency-stop checking, redacted-secret skipping, and optional PID remapping (`target_pid`).",
+                Props(
+                    Prop("session_id", "string", "Session id from `record(action:'list')`"),
+                    Prop("dry_run", "boolean", "If true, preview recorded steps without executing them"),
+                    Prop("speed", "number", "Playback speed multiplier (0.25-20.0, default 2.0)"),
+                    Prop("stop_on_error", "boolean", "Stop replay on first failed step (default true)"),
+                    Prop("target_pid", "number", "Optional new PID to remap recorded actions onto a restarted app instance")),
+                new string[] { "session_id" }));
 
             return list;
         }
