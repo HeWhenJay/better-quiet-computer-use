@@ -80,10 +80,12 @@
 
 | 组件 | macOS 实现 | Windows 实现 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| **`quiet-mac` / `quiet-win`** | `src/mac/QuietMac.swift` → `bin/quiet-mac`（16 工具） | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe`（16 工具） | 双端对称原生桌面无障碍 / UIA MCP 服务。 |
-| **`quiet-cursor`** | `src/mac/QuietCursor.swift` + `src/mac/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | 穿透 AI 光标覆层、状态胶囊、被动双击 ESC 急停与多窗实况画中画。 |
+| **`quiet-mac` / `quiet-win`** | `src/mac/QuietMac*.swift` → `bin/quiet-mac`（23 工具） | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe`（23 工具） | 双端对称原生桌面无障碍 / UIA MCP（含 `key`、`clipboard`、`hover`、`observe`、`perceive`、`record`/`replay` 与风险门禁）。 |
+| **`quiet-cursor`** | `src/mac/QuietCursor.swift` + `src/mac/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | 穿透 AI 光标覆层、状态胶囊（拖拽/定位/隐藏/复位）、被动双击 ESC 急停与多窗实况画中画。 |
 | **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/mac/vdisplay.m` + `src/mac/quietwin.swift`（8 工具） | `mcp/quiet-display-mcp.mjs` + `src/win/WindowSandbox/*.cs`（`bin/quietwin.exe`，8 工具） | 斜对角虚拟屏 / 离屏沙盒、Chrome/Edge 切换、零置顶启动/原子重启与自动召回。 |
-| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs`（14 工具） | `mcp/quiet-browser-mcp.mjs`（14 工具） | 零依赖可信 CDP 浏览器 MCP（`click`、`scroll`、`drag`、`screenshot`、`batch`、页内光标与画中画同步）。 |
+| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs`（17 工具） | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs`（17 工具） | 零依赖可信 CDP 浏览器 MCP + 免扩展宿主机日常 Chrome/Edge/Brave/Safari 附着（`host_tabs` / `attach_host_browser` / `host_eval`）。 |
+| **`quiet-vm`** | `mcp/quiet-vm-mcp.mjs` + `src/mac/QuietVM.swift`（8 工具） | `mcp/quiet-vm-mcp.mjs`（WSL2 / Windows Sandbox / Hyper-V，8 工具） | 默认关闭的按需强隔离引擎与高风险任务确认门禁（`NEEDS_ISOLATION_CONFIRMATION`）。 |
+| **`gemini-web`** | `mcp/gemini-web-mcp.mjs`（10 工具，支持降级 `gemini-desktop`） | `mcp/gemini-web-mcp.mjs`（10 工具，纯网页通道） | 跨平台网页优先 Gemini 静默操控（`host-first` 复用日常浏览器登录态 + `quiet-display` 回退）。 |
 | **`gemini-desktop`** *(macOS 可选)* | `src/mac/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp`（15 工具） | *Windows 自动跳过，零报错零干扰* | 原生 macOS `Gemini.app` 全能力静默 MCP + `NSMenu` 虚拟屏自动防置顶护盾。 |
 
 ```text
@@ -141,7 +143,7 @@ cd "$HOME\.gemini\config\plugins\quiet-computer-use"
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-`install.ps1` 自动调用系统自带 `csc.exe` 零警告编译 `bin\quietwin.exe`、`bin\quiet-win.exe` 与无黑框 GUI 守护进程 `bin\quiet-cursor.exe`，并生成 `mcp_config.json`（仅注册 `quiet-win`、`quiet-display`、`quiet-browser`）。可随时运行自检：
+`install.ps1` 自动调用系统自带 `csc.exe` 零警告编译 `bin\quietwin.exe`、`bin\quiet-win.exe` 与无黑框 GUI 守护进程 `bin\quiet-cursor.exe`，并生成 `mcp_config.json`（自动注册 `quiet-win`、`quiet-display`、`quiet-browser`、`quiet-vm`、`gemini-web`；同时可使用 `cli\quiet-cli.cmd` 或零依赖 Python/TS SDK 直接调用）。可随时运行自检：
 
 ```powershell
 .\bin\quiet-win.exe --selftest
@@ -151,22 +153,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 ## MCP 工具清单
 
-### `quiet-mac`（macOS，16 工具）/ `quiet-win`（Windows，16 工具）
-- `info(prompt?)`：检查运行环境、权限状态、本地离线 OCR 语言与光标通道路径。
-- `apps()` / `windows(pid)`：列出运行中的桌面应用与窗口（索引、`wid`、坐标、尺寸；Windows 额外包含 `cloaked` 状态）。
-- `tree(pid, window?, limit?, depth?, query?, role?, interactive_only?)`：导出紧凑控件树并分配 `@aN` 引用。
-- `find(pid, window?, query, role?, visible_only?, limit?)`：按可见优先、精确/前缀匹配优先秒级检索控件 `@aN`。
-- `ocr_find(pid, window?, query, match_index?, resolve_ax?, highlight?, limit?)`：本地离线 OCR 检索文本坐标并静默反查 `@aN` 引用。
-- `press(ref?, pid?, window?, x?, y?, action?, button?, click_count?, fallback_click?, expect?)`：原地触发无障碍/UIA 动作，支持 `expect` 防误点校验与后台窗口坐标点击兜底。
-- `set(ref, text, auto_fallback?, expect?)`：原地写入文本并自动回读校验（macOS `AXValue` / Windows `ValuePattern` + `WM_SETTEXT`）。
-- `menu(pid, window?, click_path?)`：列出或后台触发顶部菜单命令。
-- `scroll(ref?, pid?, window?, direction?, pages?, amount?, axis?, pixels?, to?, mode?, x?, y?)`：后台静默鼠标滚轮翻页（WPS/PDF 视觉翻页主力）、`page_key` 翻页及无障碍/UIA 滚动。
-- `drag(pid?, window?, from_ref?, to_ref?, from_x?, from_y?, to_x?, to_y?, dx?, dy?, steps?, duration_ms?)`：零焦点抢占后台左键按住拖拽（滑块、滚动条、画布平移、框选）。
-- `batch(pid?, window?, steps, stop_on_error?, step_delay_ms?)`：单次最多执行 50 步操作，支持 `$var` 动态绑定与每步前急停拦截。
-- `shot(pid, window?, path?, ocr?, ocr_boxes?)`：静音单窗截图，支持本地离线 OCR 文本与坐标框。
-- `cursor(...)`：配置穿透 AI 光标与状态胶囊（`layer_mode`、`show_status`、`reset_status_position`）。
-- `pip(...)`：控制多窗口实况画中画（默认 `mode: "auto"`，支持 `focus`/`grid`、`bring_to_main`/`send_to_virtual`）。
-- `control(action?, reason?, target?)`：管理跨进程急停（`abort`/`resume`）与敏感应用拦截规则。
+### `quiet-mac`（macOS，23 工具）/ `quiet-win`（Windows，23 工具）
+- **基础控制与定位（16 工具）**：`info`、`apps`、`windows`、`tree`（支持 `depth` / `max_depth`）、`find`、`ocr_find`（支持 `match_index` 消歧）、`press`（支持 `@aN` / `@vN` 与 `capture_id` 校验）、`set`、`menu`（支持 `window`）、`scroll`（支持 `pages` / `amount` / `pixels` / `page_key`）、`drag`（支持 `@aN` / `@vN`）、`batch`（50 步 `$var` / `save_as` / `as`）、`shot`（支持 `scope: "window" | "desktop"` + `capture_id` + OCR）、`cursor`（含状态胶囊拖拽与 `reset_status_position`）、`pip`、`control`（含急停、敏感应用守卫与 `risk_status`/`confirm_risk` 高风险隔离门禁）。
+- **Cua 对齐扩展（7 工具，双端全量对称）**：
+  - `key(pid?, ref?, key?, hotkey?, modifiers?, text?, count?, hold_ms?)`：零抢焦后台按键/快捷键/Unicode 输入（macOS `postToPid` / Windows `PostMessageW`）。
+  - `clipboard(action?, text?, image_path?, file_path?, auto_snapshot?, max_chars?)`：原子剪贴板读写与快照/恢复（支持文本、图片、文件）。
+  - `hover(ref?, pid?, x?, y?, dwell_ms?, reveal_alternate_ui?)`：零鼠标抢占后台悬停（macOS 支持 `AXShowAlternateUI` / Windows `WM_MOUSEMOVE` + `WM_MOUSEHOVER`）。
+  - `observe(pid, window?, limit?, depth?, include_screenshot?, include_ocr?)`：单次调用同步返回紧凑无障碍/UIA 树、静默截图（带 `capture_id`）及可选 OCR。
+  - `perceive(scope?, pid?, window?, include_icons?, include_ax?, annotate?, max_regions?, backend?)`：零依赖本地视觉+图标区域感知，融合 OCR/控件/轮廓簇并输出 `@v1..@vN` Set-of-Mark 标注图，可直接 `press(ref: "@vN")`。
+  - `record(action?, name?, session_id?, capture_screenshots?, ttl_days?, max_sessions?, max_total_mb?)` / `replay(session_id, dry_run?, speed?, stop_on_error?, target_pid?)`：默认关闭的可选轨迹录制与回放，内置密码/令牌自动脱敏（`[REDACTED]`）与 TTL/磁盘预算清理。
 
 ### `quiet-display`（8 工具）
 - `quiet_status()` / `quiet_check()`：检查隔离区安全坐标、`browserKind`、浏览器 60fps 渲染健康度与暂停标记状态。
@@ -175,8 +170,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 - `quiet_restart_app(target, confine?, args?, graceMs?)`：原子静默重启任意桌面应用，彻底杜绝重启跳到最顶层抢焦点。
 - `quiet_confine_app(target)` / `quiet_release_app(target)`：将已运行应用关入隔离区或解除守护安全移回主屏。
 
-### `quiet-browser`（14 工具）
-- `navigate`、`snapshot`、`click`、`type`、`press`、`scroll`（支持 `pages?` / `pixels?`）、`drag`、`screenshot`（支持 `full_page?`）、`batch`、`wait`、`eval`、`back`、`tabs`、`quit`。
+### `quiet-browser`（17 工具）
+- 沙盒可信 CDP：`navigate`、`snapshot`、`click`、`type`、`press`、`scroll`（支持 `pages?` / `pixels?`）、`drag`、`screenshot`（支持 `full_page?`）、`batch`、`wait`、`eval`、`back`、`tabs`、`quit`。
+- 免扩展宿主机日常浏览器附着（macOS Chrome/Safari/Edge/Brave & Windows Chrome/Edge/Brave）：`host_tabs`、`attach_host_browser`、`host_eval`。
+
+### `quiet-vm`（8 工具，跨平台按需强隔离）
+- `vm_status`、`vm_assess_risk`、`vm_list`、`vm_create`、`vm_start`、`vm_stop`、`vm_exec`、`vm_destroy`（macOS 支持 `Virtualization.framework` / Lume；Windows 支持 WSL2 / Windows Sandbox `.wsb` / Hyper-V 探测与安全路由）。
+
+### `gemini-web`（10 工具，跨平台网页优先）
+- `gemini_web_status`、`gemini_web_open`、`gemini_web_new_chat`、`gemini_web_set_model`、`gemini_web_set_tool`、`gemini_web_send`、`gemini_web_read_reply`、`gemini_web_control`、`gemini_web_chats`、`gemini_web_upload`。
 
 ### `gemini-desktop`（macOS 可选，15 工具）
 - `gemini_status`、`gemini_launch`、`gemini_new_chat`、`gemini_set_mode`、`gemini_set_model`、`gemini_set_tool`、`gemini_attach`、`gemini_screen_share`、`gemini_send`、`gemini_read_reply`、`gemini_control_generation`、`gemini_chats`、`gemini_navigate`、`gemini_window_mode`、`gemini_menu`。
