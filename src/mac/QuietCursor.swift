@@ -1119,13 +1119,21 @@ final class StatusCapsuleView: NSView {
     var onButtonTap: (() -> Void)?
     var onJumpTap: (() -> Void)?
     var onPiPTap: (() -> Void)?
+    var onHideTap: (() -> Void)?
+    var onPositionChanged: ((CGPoint) -> Void)?
 
     private var buttonRect: CGRect = .zero
     private var pipButtonRect: CGRect = .zero
+    private var locateButtonRect: CGRect = .zero
+    private var hideButtonRect: CGRect = .zero
     private var jumpRect: CGRect = .zero
-    private var hoverZone: Int = 0 // 0=none, 1=jump, 2=stop/resume, 3=pip toggle
-    var isHovered: Bool { hoverZone != 0 }
+    private var hoverZone: Int = 0 // 0=none, 1=body/jump, 2=stop/resume, 3=pip, 4=locate, 5=hide
+    var isHovered: Bool { hoverZone != 0 || isDraggingCapsule }
     private var tracking: NSTrackingArea?
+    private var isDraggingCapsule: Bool = false
+    private var dragMoved: Bool = false
+    private var dragStartScreen: CGPoint = .zero
+    private var dragStartOrigin: CGPoint = .zero
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1154,19 +1162,25 @@ final class StatusCapsuleView: NSView {
 
     private func updateHover(at pt: CGPoint) {
         let next: Int
-        if buttonRect.insetBy(dx: -3, dy: -3).contains(pt) {
+        if hideButtonRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            next = 5
+        } else if buttonRect.insetBy(dx: -3, dy: -3).contains(pt) {
             next = 2
         } else if pipEnabled && pipButtonRect.insetBy(dx: -2, dy: -2).contains(pt) {
             next = 3
-        } else if hasJumpTarget && jumpRect.contains(pt) {
+        } else if hasJumpTarget && locateButtonRect.insetBy(dx: -2, dy: -2).contains(pt) {
+            next = 4
+        } else if bounds.contains(pt) {
             next = 1
         } else {
             next = 0
         }
         if next != hoverZone {
             hoverZone = next
-            if next != 0 {
+            if next == 2 || next == 3 || next == 4 || next == 5 {
                 NSCursor.pointingHand.set()
+            } else if next == 1 {
+                NSCursor.openHand.set()
             } else {
                 NSCursor.arrow.set()
             }
@@ -1192,13 +1206,47 @@ final class StatusCapsuleView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if buttonRect.insetBy(dx: -4, dy: -4).contains(pt) {
+        if hideButtonRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            onHideTap?()
+        } else if buttonRect.insetBy(dx: -4, dy: -4).contains(pt) {
             onButtonTap?()
         } else if pipEnabled && pipButtonRect.insetBy(dx: -3, dy: -3).contains(pt) {
             onPiPTap?()
-        } else if hasJumpTarget && bounds.contains(pt) {
+        } else if hasJumpTarget && locateButtonRect.insetBy(dx: -3, dy: -3).contains(pt) {
+            onJumpTap?()
+        } else if let win = window {
+            isDraggingCapsule = true
+            dragMoved = false
+            dragStartScreen = NSEvent.mouseLocation
+            dragStartOrigin = win.frame.origin
+            NSCursor.closedHand.set()
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDraggingCapsule, let win = window else { return }
+        let cur = NSEvent.mouseLocation
+        let dx = cur.x - dragStartScreen.x
+        let dy = cur.y - dragStartScreen.y
+        if !dragMoved && hypot(dx, dy) < 3.5 { return }
+        dragMoved = true
+        let newOrigin = CGPoint(x: dragStartOrigin.x + dx, y: dragStartOrigin.y + dy)
+        win.setFrameOrigin(newOrigin)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDraggingCapsule else { return }
+        isDraggingCapsule = false
+        NSCursor.arrow.set()
+        if dragMoved, let win = window {
+            onPositionChanged?(win.frame.origin)
+        } else if hasJumpTarget {
             onJumpTap?()
         }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onHideTap?()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1223,7 +1271,23 @@ final class StatusCapsuleView: NSView {
         ctx.setLineWidth(hoverZone == 1 ? 1.5 : 1.2)
         ctx.strokePath()
 
-        // Action button pill on right
+        // Compact right-most hide button ("×", also right-click anywhere on capsule to hide)
+        let btnH = b.height - 10
+        let hideSz = btnH
+        hideButtonRect = CGRect(x: b.maxX - hideSz - 6, y: b.midY - hideSz / 2, width: hideSz, height: hideSz)
+        let hidePath = CGPath(ellipseIn: hideButtonRect, transform: nil)
+        ctx.addPath(hidePath)
+        ctx.setFillColor(NSColor.white.withAlphaComponent(hoverZone == 5 ? 0.28 : 0.12).cgColor)
+        ctx.fillPath()
+        let hideAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .bold),
+            .foregroundColor: NSColor.white.withAlphaComponent(hoverZone == 5 ? 1.0 : 0.78),
+        ]
+        let hideStr = NSAttributedString(string: "×", attributes: hideAttrs)
+        let hStrSz = hideStr.size()
+        hideStr.draw(at: CGPoint(x: hideButtonRect.midX - hStrSz.width / 2, y: hideButtonRect.midY - hStrSz.height / 2 + 0.5))
+
+        // Action button pill immediately left of Hide button
         let btnTitle = aborted ? "恢复" : "急停 ESC×2"
         let btnAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
@@ -1232,8 +1296,7 @@ final class StatusCapsuleView: NSView {
         let btnStr = NSAttributedString(string: btnTitle, attributes: btnAttrs)
         let btnTextSize = btnStr.size()
         let btnW = btnTextSize.width + 16
-        let btnH = b.height - 10
-        buttonRect = CGRect(x: b.maxX - btnW - 6, y: b.midY - btnH / 2, width: btnW, height: btnH)
+        buttonRect = CGRect(x: hideButtonRect.minX - btnW - 5, y: b.midY - btnH / 2, width: btnW, height: btnH)
 
         // Optional PiP toggle button immediately left of Stop button
         var rightEdgeForJump = buttonRect.minX - 6
@@ -1270,12 +1333,39 @@ final class StatusCapsuleView: NSView {
             pipButtonRect = .zero
         }
 
-        // Clickable jump zone on left/middle
+        // Explicit Locate Window button immediately left of PiP button (matches Windows StatusCapsuleForm)
+        if hasJumpTarget {
+            let locTitle = "定位窗口"
+            let locAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+                .foregroundColor: NSColor.white.withAlphaComponent(hoverZone == 4 ? 1.0 : 0.92),
+            ]
+            let locStr = NSAttributedString(string: locTitle, attributes: locAttrs)
+            let locSz = locStr.size()
+            let locW = locSz.width + 14
+            locateButtonRect = CGRect(x: rightEdgeForJump - locW + 1, y: b.midY - btnH / 2, width: locW, height: btnH)
+            rightEdgeForJump = locateButtonRect.minX - 6
+
+            let lp = CGPath(roundedRect: locateButtonRect, cornerWidth: btnH / 2, cornerHeight: btnH / 2, transform: nil)
+            let locFill = accent.withAlphaComponent(hoverZone == 4 ? 0.45 : 0.22)
+            ctx.addPath(lp)
+            ctx.setFillColor(locFill.cgColor)
+            ctx.fillPath()
+            ctx.addPath(lp)
+            ctx.setStrokeColor(accent.withAlphaComponent(hoverZone == 4 ? 0.95 : 0.55).cgColor)
+            ctx.setLineWidth(0.9)
+            ctx.strokePath()
+            locStr.draw(at: CGPoint(x: locateButtonRect.midX - locSz.width / 2, y: locateButtonRect.midY - locSz.height / 2 + 0.5))
+        } else {
+            locateButtonRect = .zero
+        }
+
+        // Draggable/clickable status body zone on left
         jumpRect = CGRect(x: b.minX + 3, y: b.minY + 3, width: max(20, rightEdgeForJump - b.minX - 3), height: b.height - 6)
-        if hasJumpTarget && hoverZone == 1 {
+        if hoverZone == 1 {
             let hoverPath = CGPath(roundedRect: jumpRect, cornerWidth: jumpRect.height / 2, cornerHeight: jumpRect.height / 2, transform: nil)
             ctx.addPath(hoverPath)
-            ctx.setFillColor(accent.withAlphaComponent(0.18).cgColor)
+            ctx.setFillColor(accent.withAlphaComponent(0.12).cgColor)
             ctx.fillPath()
         }
 
@@ -1349,6 +1439,12 @@ final class OverlayController: NSObject {
     var statusView: StatusCapsuleView?
     var statusShown: Bool = false
     var statusExpireTime: CFTimeInterval = -100
+    var statusExplicitHidden: Bool = false
+    var hasCustomStatusPosition: Bool = false
+    var customStatusOrigin: CGPoint = .zero
+    private let statusPosXKey = "QuietCursorStatusOriginX"
+    private let statusPosYKey = "QuietCursorStatusOriginY"
+    private let statusPosSetKey = "QuietCursorStatusOriginSet"
     var globalKeyMonitor: Any?
     var globalDockClickMonitor: Any?
     var workspaceActivateObserver: Any?
@@ -1442,6 +1538,36 @@ final class OverlayController: NSObject {
         }
     }
 
+    private func defaultStatusCapsuleOrigin(width w: CGFloat, height h: CGFloat) -> CGPoint {
+        let mainFrame = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        return CGPoint(x: mainFrame.midX - w / 2, y: mainFrame.maxY - h - 10)
+    }
+
+    private func clampCapsuleOrigin(_ origin: CGPoint, width w: CGFloat, height h: CGFloat) -> CGPoint {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return origin }
+        var unionRect = screens[0].visibleFrame
+        for s in screens.dropFirst() { unionRect = unionRect.union(s.visibleFrame) }
+        let cx = max(unionRect.minX + 6, min(unionRect.maxX - w - 6, origin.x))
+        let cy = max(unionRect.minY + 6, min(unionRect.maxY - h - 6, origin.y))
+        return CGPoint(x: cx, y: cy)
+    }
+
+    func resetStatusCapsulePosition() {
+        hasCustomStatusPosition = false
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: statusPosSetKey)
+        defaults.removeObject(forKey: statusPosXKey)
+        defaults.removeObject(forKey: statusPosYKey)
+        if let panel = statusPanel {
+            let sz = panel.frame.size
+            let origin = defaultStatusCapsuleOrigin(width: sz.width, height: sz.height)
+            panel.setFrameOrigin(origin)
+        }
+    }
+
     func rebuildStatusCapsule() {
         statusPanel?.orderOut(nil)
         statusPanel?.close()
@@ -1449,14 +1575,20 @@ final class OverlayController: NSObject {
         statusView = nil
         statusShown = false
 
-        let mainFrame = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.visibleFrame
-            ?? NSScreen.main?.visibleFrame
-            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let w: CGFloat = 452
-        let h: CGFloat = 34
-        let x = mainFrame.midX - w / 2
-        let y = mainFrame.maxY - h - 10
-        let panel = StatusCapsulePanel(frame: CGRect(x: x, y: y, width: w, height: h))
+        let w: CGFloat = 532
+        let h: CGFloat = 36
+        let defaults = UserDefaults.standard
+        if !hasCustomStatusPosition && defaults.bool(forKey: statusPosSetKey) {
+            hasCustomStatusPosition = true
+            customStatusOrigin = CGPoint(
+                x: defaults.double(forKey: statusPosXKey),
+                y: defaults.double(forKey: statusPosYKey)
+            )
+        }
+        let origin: CGPoint = hasCustomStatusPosition
+            ? clampCapsuleOrigin(customStatusOrigin, width: w, height: h)
+            : defaultStatusCapsuleOrigin(width: w, height: h)
+        let panel = StatusCapsulePanel(frame: CGRect(origin: origin, size: CGSize(width: w, height: h)))
         let view = StatusCapsuleView(frame: CGRect(origin: .zero, size: CGSize(width: w, height: h)))
         view.onButtonTap = { [weak self] in
             guard let self = self else { return }
@@ -1471,6 +1603,22 @@ final class OverlayController: NSObject {
         }
         view.onPiPTap = { [weak self] in
             self?.pip.toggle()
+        }
+        view.onHideTap = { [weak self] in
+            guard let self = self else { return }
+            self.statusExplicitHidden = true
+            self.hideStatusCapsuleIfNeeded()
+        }
+        view.onPositionChanged = { [weak self] rawOrigin in
+            guard let self = self else { return }
+            let clamped = self.clampCapsuleOrigin(rawOrigin, width: w, height: h)
+            self.statusPanel?.setFrameOrigin(clamped)
+            self.hasCustomStatusPosition = true
+            self.customStatusOrigin = clamped
+            let d = UserDefaults.standard
+            d.set(true, forKey: self.statusPosSetKey)
+            d.set(Double(clamped.x), forKey: self.statusPosXKey)
+            d.set(Double(clamped.y), forKey: self.statusPosYKey)
         }
         panel.contentView = view
         statusPanel = panel
@@ -1689,7 +1837,8 @@ final class OverlayController: NSObject {
     }
 
     func showStatusCapsule(text: String, aborted: Bool, holdSeconds: Double) {
-        guard model.config.showStatus || aborted else { return }
+        if aborted { statusExplicitHidden = false }
+        guard (model.config.showStatus && !statusExplicitHidden) || aborted else { return }
         guard let panel = statusPanel, let view = statusView else { return }
         view.text = text
         view.aborted = aborted
@@ -2324,6 +2473,7 @@ final class OverlayController: NSObject {
                 "showTrail": model.config.showTrail,
                 "showBox": model.config.showBox,
                 "showStatus": model.config.showStatus,
+                "customStatusPosition": hasCustomStatusPosition,
                 "escAbort": model.config.escAbort,
                 "idleTimeout": model.config.idleTimeout,
                 "screens": panels.count,
@@ -2350,7 +2500,15 @@ final class OverlayController: NSObject {
             if let v = obj["showBox"] as? Bool { model.config.showBox = v }
             if let v = obj["showStatus"] as? Bool {
                 model.config.showStatus = v
-                if !v { hideStatusCapsuleIfNeeded() }
+                if v {
+                    statusExplicitHidden = false
+                } else {
+                    hideStatusCapsuleIfNeeded()
+                }
+            }
+            if let r = obj["resetStatusPosition"] as? Bool, r {
+                statusExplicitHidden = false
+                resetStatusCapsulePosition()
             }
             if let v = obj["escAbort"] as? Bool { model.config.escAbort = v }
             if let v = (obj["idleTimeout"] as? NSNumber)?.doubleValue, v >= 0.3, v <= 30.0 {
@@ -2365,6 +2523,7 @@ final class OverlayController: NSObject {
                 "showTrail": model.config.showTrail,
                 "showBox": model.config.showBox,
                 "showStatus": model.config.showStatus,
+                "customStatusPosition": hasCustomStatusPosition,
                 "escAbort": model.config.escAbort,
                 "idleTimeout": model.config.idleTimeout,
             ]

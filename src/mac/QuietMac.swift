@@ -1106,6 +1106,7 @@ let TOOLS: [[String: Any]] = [
                 "window": ["type": "number", "description": "Window index from `windows`, default 0"],
                 "limit": ["type": "number", "description": "Max elements, default 300"],
                 "depth": ["type": "number", "description": "Max nesting depth, default 12"],
+                "max_depth": ["type": "number", "description": "Alias for depth (cross-platform compatibility with quiet-win)"],
                 "query": ["type": "string", "description": "Optional case-insensitive substring filter; returns only matching nodes"],
                 "role": ["type": "string", "description": "Optional AX role filter (e.g. Button, TextField, AXMenuItem)"],
                 "bounds": ["type": "boolean", "description": "If true, appends screen coordinates and size to each node"],
@@ -1161,6 +1162,7 @@ let TOOLS: [[String: Any]] = [
                 "pid": ["type": "number", "description": "Process id from `apps`"],
                 "window": ["type": "number", "description": "Window index (0-based), default 0"],
                 "query": ["type": "string", "description": "Case-insensitive text to locate (omit to list all OCR text boxes with screen coordinates)"],
+                "match_index": ["type": "number", "description": "0-based match index to select when multiple matches exist (default 0; aligns with quiet-win)"],
                 "resolve_ax": ["type": "boolean", "description": "If true (default), silently resolves underlying AX element at match center into an @aN ref"],
                 "highlight": ["type": "boolean", "description": "If true (default), highlights the first match with quiet-cursor"],
                 "limit": ["type": "number", "description": "Max matches to return, default 15"],
@@ -1212,6 +1214,7 @@ let TOOLS: [[String: Any]] = [
             "type": "object",
             "properties": [
                 "pid": ["type": "number", "description": "Process id from `apps`"],
+                "window": ["type": "number", "description": "Optional window index (kept for cross-platform compatibility with quiet-win; macOS menu bar is app-level)"],
                 "click_path": ["type": "string", "description": "Optional '>' separated menu path to invoke, e.g. 'File > Export…'"],
             ],
             "required": ["pid"],
@@ -1228,10 +1231,11 @@ let TOOLS: [[String: Any]] = [
                 "window": ["type": "number", "description": "Window index (0-based, default 0) when using `pid`"],
                 "direction": ["type": "string", "description": "down (default) | up | left | right | top | bottom | visible (AXScrollToVisible on `ref`)"],
                 "pages": ["type": "number", "description": "Page multiplier (e.g. 0.5 = half page, 1.0 = full page; default 0.85 for wheel, 1 for page_key)"],
-                "pixels": ["type": "number", "description": "Explicit pixel distance to scroll (overrides `pages`, e.g. 500)"],
+                "amount": ["type": "number", "description": "Wheel notches (~120px each) or page_key repeat count (cross-platform alias compatible with quiet-win)"],
+                "pixels": ["type": "number", "description": "Explicit pixel distance to scroll (overrides `pages` and `amount`, e.g. 500)"],
                 "to": ["type": "number", "description": "Target normalized AXScrollBar position between 0.0 and 1.0 (uses AX scrollbar directly)"],
                 "axis": ["type": "string", "description": "vertical (default) | horizontal"],
-                "mode": ["type": "string", "description": "auto (default: smooth continuous pixel wheel with AX fallback) | wheel (pixel wheel) | wheel_line (discrete line wheel) | ax (AXScrollBar/AXScrollByPage only) | page_key (silent background PageDown/PageUp/Home/End keys for PDF/PPT/WPS strict paging)"],
+                "mode": ["type": "string", "description": "auto (default: smooth continuous pixel wheel with AX fallback) | wheel (pixel wheel) | wheel_line (discrete line wheel) | ax | uia (alias for ax: AXScrollBar/AXScrollByPage only) | page_key (silent background PageDown/PageUp/Home/End keys for PDF/PPT/WPS strict paging)"],
                 "x": ["type": "number", "description": "Optional hover X coordinate inside the target scrollable pane (window-local by default)"],
                 "y": ["type": "number", "description": "Optional hover Y coordinate inside the target scrollable pane (window-local by default)"],
                 "coord_space": ["type": "string", "description": "window (default) | screen"],
@@ -1288,7 +1292,8 @@ let TOOLS: [[String: Any]] = [
                 "show_label": ["type": "boolean", "description": "Show short floating action badge beside the AI cursor"],
                 "show_trail": ["type": "boolean", "description": "Show fading trajectory ribbon behind AI cursor motion"],
                 "show_box": ["type": "boolean", "description": "Show target element highlight box"],
-                "show_status": ["type": "boolean", "description": "Show compact top-center status capsule with emergency-stop button"],
+                "show_status": ["type": "boolean", "description": "Show compact floating status capsule with locate, PiP, emergency-stop, and hide buttons (freely draggable, right-click to hide)"],
+                "reset_status_position": ["type": "boolean", "description": "Reset the floating status capsule back to its default top-center position (aligns with quiet-win)"],
                 "esc_abort": ["type": "boolean", "description": "Enable global passive double-ESC emergency stop while AI is active"],
                 "layer_mode": ["type": "string", "description": "window (default: sandwich directly above target window & hide when occluded behind your foreground window) | visible_only | always_top"],
                 "idle_timeout": ["type": "number", "description": "Seconds before idle cursor auto-fades out (0.3-30.0)"],
@@ -1723,11 +1728,12 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
             let axis = (step["axis"] as? String) ?? "vertical"
             let mode = (step["mode"] as? String) ?? "auto"
             let pages = (step["pages"] as? NSNumber)?.doubleValue
+            let amount = (step["amount"] as? NSNumber)?.doubleValue
             let pixels = (step["pixels"] as? NSNumber)?.intValue
             let x = (step["x"] as? NSNumber)?.doubleValue
             let y = (step["y"] as? NSNumber)?.doubleValue
             let cs = (step["coord_space"] as? String) ?? "window"
-            res = toolScroll(ref, to: to, direction: dir, axis: axis, pid: pid, window: win, mode: mode, pages: pages, pixels: pixels, x: x, y: y, coordSpace: cs)
+            res = toolScroll(ref, to: to, direction: dir, axis: axis, pid: pid, window: win, mode: mode, pages: pages, amount: amount, pixels: pixels, x: x, y: y, coordSpace: cs)
         case "drag":
             let pid = stepPid(step)
             let win = stepWin(step)
@@ -1773,9 +1779,10 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
                 res = err
             } else if let first = f.matches.first {
                 let boundRef = "@\(first.ref)"
-                if let asName = (step["as"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !asName.isEmpty {
-                    vars[asName] = boundRef
-                    res = "ok: found \(boundRef) -> $\(asName) (\(first.desc))"
+                let rawAs = ((step["as"] as? String) ?? (step["save_as"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "$", with: "")
+                if !rawAs.isEmpty {
+                    vars[rawAs] = boundRef
+                    res = "ok: found \(boundRef) -> $\(rawAs) (\(first.desc))"
                 } else {
                     res = "ok: found \(boundRef) (\(first.desc))"
                 }
@@ -1835,15 +1842,17 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
             guard pid > 0 else { res = "ERROR: pid is required for ocr_find (pass step.pid or top-level batch.pid)"; break }
             let win = stepWin(step)
             let q = (step["query"] as? String) ?? ""
+            let matchIdx = (step["match_index"] as? NSNumber)?.intValue ?? 0
             let resolveAX = (step["resolve_ax"] as? Bool) ?? true
             let highlight = (step["highlight"] as? Bool) ?? true
-            let ocrRes = ocrFindMatches(pid, windowIdx: win, query: q, resolveAX: resolveAX, highlight: highlight, limit: 5)
+            let ocrRes = ocrFindMatches(pid, windowIdx: win, query: q, matchIndex: matchIdx, resolveAX: resolveAX, highlight: highlight, limit: max(5, matchIdx + 1))
             if let err = ocrRes.error {
                 res = err
             } else if let firstRef = ocrRes.firstRef {
-                if let asName = (step["as"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !asName.isEmpty {
-                    vars[asName] = firstRef
-                    res = "ok: ocr_find matched \(firstRef) -> $\(asName) (\(ocrRes.summaryLine))"
+                let rawAs = ((step["as"] as? String) ?? (step["save_as"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "$", with: "")
+                if !rawAs.isEmpty {
+                    vars[rawAs] = firstRef
+                    res = "ok: ocr_find matched \(firstRef) -> $\(rawAs) (\(ocrRes.summaryLine))"
                 } else {
                     res = "ok: ocr_find matched \(firstRef) (\(ocrRes.summaryLine))"
                 }
@@ -2338,6 +2347,7 @@ func toolScroll(
     window: Int = 0,
     mode: String = "auto",
     pages: Double? = nil,
+    amount: Double? = nil,
     pixels: Int? = nil,
     x: Double? = nil,
     y: Double? = nil,
@@ -2368,7 +2378,8 @@ func toolScroll(
     let ownerApp = appName(ownerPid)
 
     var dirLower = direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let modeLower = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let rawMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let modeLower = (rawMode == "uia") ? "ax" : rawMode
     let horizontal = axis.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("h") || dirLower == "left" || dirLower == "right"
     if dirLower.isEmpty && to == nil {
         dirLower = horizontal ? "right" : "down"
@@ -2464,7 +2475,7 @@ func toolScroll(
         case "bottom": keyCode = 0x77; keyLabel = "End"
         default: keyCode = 0x79; keyLabel = "PageDown"
         }
-        let reps = (dirLower == "top" || dirLower == "bottom") ? 1 : max(1, Int(round(pages ?? 1.0)))
+        let reps = (dirLower == "top" || dirLower == "bottom") ? 1 : max(1, Int(round(pages ?? amount ?? 1.0)))
         CursorBridge.shared.emit(kind: "scroll", rect: nil, point: hoverPt, wheelDir: dirLower, label: "翻页 \(keyLabel) ×\(reps)", app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
         QuietBackgroundDispatcher.shared.postSilentKey(pid: ownerPid, keyCode: keyCode, count: reps)
         return "ok: silently sent \(keyLabel) x\(reps) to \(ownerApp) (pid=\(ownerPid))"
@@ -2486,6 +2497,8 @@ func toolScroll(
     let rawPx: Int
     if let p = pixels {
         rawPx = max(20, min(6000, abs(p)))
+    } else if let amt = amount, pages == nil {
+        rawPx = max(40, min(6000, Int(round(abs(amt) * 120.0))))
     } else if dirLower == "top" || dirLower == "bottom" {
         rawPx = 3600
     } else {
@@ -2752,7 +2765,7 @@ func normalizeOCRText(_ s: String) -> String {
     return String(s.lowercased().unicodeScalars.filter { !stripSet.contains($0) })
 }
 
-func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool, highlight: Bool, limit: Int) -> (lines: [String], firstRef: String?, summaryLine: String, totalBoxes: Int, sampleTexts: [String], error: String?) {
+func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, matchIndex: Int = 0, resolveAX: Bool, highlight: Bool, limit: Int) -> (lines: [String], firstRef: String?, summaryLine: String, totalBoxes: Int, sampleTexts: [String], error: String?) {
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return ([], nil, "", 0, [], err) }
     let tmpPath = "/tmp/quiet-mac-ocrfind-\(pid)-\(windowIdx).png"
     let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: tmpPath)
@@ -2772,7 +2785,9 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
             return false
         }
     }
-    let capped = Array(matched.prefix(max(1, min(limit, 80))))
+    let effLimit = max(1, min(max(limit, matchIndex + 1), 80))
+    let capped = Array(matched.prefix(effLimit))
+    let selectedIdx = capped.isEmpty ? 0 : max(0, min(matchIndex, capped.count - 1))
     let sampleTexts = allBoxes.prefix(10).map { oneLine(clamp($0.text, 48)) }
 
     let appEl = axApp(pid)
@@ -2780,14 +2795,15 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
     if canAX { _ = ensureAppAccessibilityEnabled(pid, appEl: appEl) }
 
     var outLines: [String] = []
-    var firstRef: String?
-    var firstRect: CGRect?
+    var selectedRef: String?
+    var fallbackRef: String?
+    var selectedRect: CGRect?
 
-    for box in capped {
+    for (idx, box) in capped.enumerated() {
         let sr = box.screenRect
         let cx = sr.midX
         let cy = sr.midY
-        if firstRect == nil { firstRect = sr }
+        if idx == selectedIdx { selectedRect = sr }
 
         var axTag = ""
         if canAX {
@@ -2796,8 +2812,9 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
                 let resolved = nearestActionableElement(hit, maxHops: 4)
                 let desc = describe(resolved.element).text
                 let ref = registerRef(resolved.element, desc: desc, pid: pid, wid: cap.wid)
-                if firstRef == nil && (!resolved.actions.isEmpty || resolved.settable) {
-                    firstRef = "@\(ref)"
+                if !resolved.actions.isEmpty || resolved.settable {
+                    if idx == selectedIdx { selectedRef = "@\(ref)" }
+                    if fallbackRef == nil { fallbackRef = "@\(ref)" }
                 }
                 var caps: [String] = []
                 if !resolved.actions.isEmpty { caps.append("actions=" + resolved.actions.prefix(3).joined(separator: ",")) }
@@ -2809,10 +2826,11 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
                 axTag = " -> (no AX element at point; pure custom-drawn/canvas)"
             }
         }
-        outLines.append("\"\(oneLine(box.text))\" center=(\(Int(cx)),\(Int(cy))) box=@\(Int(sr.origin.x)),\(Int(sr.origin.y)) \(Int(sr.size.width))x\(Int(sr.size.height))\(axTag)")
+        let selMark = (matchIndex > 0 && idx == selectedIdx) ? " [selected]" : ""
+        outLines.append("[\(idx)] \"\(oneLine(box.text))\" center=(\(Int(cx)),\(Int(cy))) box=@\(Int(sr.origin.x)),\(Int(sr.origin.y)) \(Int(sr.size.width))x\(Int(sr.size.height))\(axTag)\(selMark)")
     }
 
-    if highlight, let r = firstRect {
+    if highlight, let r = selectedRect {
         CursorBridge.shared.emit(
             kind: "highlight",
             rect: r,
@@ -2832,12 +2850,12 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool
         )
     }
 
-    let summary = outLines.first ?? "(0 matches; total_ocr_boxes=\(allBoxes.count))"
-    return (outLines, firstRef, summary, allBoxes.count, sampleTexts, nil)
+    let summary = outLines.indices.contains(selectedIdx) ? outLines[selectedIdx] : (outLines.first ?? "(0 matches; total_ocr_boxes=\(allBoxes.count))")
+    return (outLines, selectedRef ?? fallbackRef, summary, allBoxes.count, sampleTexts, nil)
 }
 
-func toolOCRFind(_ pid: pid_t, windowIdx: Int, query: String, resolveAX: Bool, highlight: Bool, limit: Int) -> String {
-    let res = ocrFindMatches(pid, windowIdx: windowIdx, query: query, resolveAX: resolveAX, highlight: highlight, limit: limit)
+func toolOCRFind(_ pid: pid_t, windowIdx: Int, query: String, matchIndex: Int = 0, resolveAX: Bool, highlight: Bool, limit: Int) -> String {
+    let res = ocrFindMatches(pid, windowIdx: windowIdx, query: query, matchIndex: matchIndex, resolveAX: resolveAX, highlight: highlight, limit: limit)
     if let err = res.error { return err }
     var out = ["app: \(appName(pid)) (\(pid)) window \(windowIdx) [ocr_matches=\(res.lines.count), total_ocr_boxes=\(res.totalBoxes)]"]
     if res.lines.isEmpty {
@@ -2877,6 +2895,7 @@ func toolCursor(_ a: [String: Any]) -> String {
         if let v = a["show_trail"] as? Bool { cmd["showTrail"] = v }
         if let v = a["show_box"] as? Bool { cmd["showBox"] = v }
         if let v = a["show_status"] as? Bool { cmd["showStatus"] = v }
+        if let v = a["reset_status_position"] as? Bool { cmd["resetStatusPosition"] = v }
         if let v = a["esc_abort"] as? Bool { cmd["escAbort"] = v }
         if let lm = a["layer_mode"] as? String, !lm.isEmpty { cmd["layerMode"] = lm }
         if let v = (a["idle_timeout"] as? NSNumber)?.doubleValue { cmd["idleTimeout"] = v }
@@ -2969,7 +2988,8 @@ func executeCoreTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
     case "tree":
         let pid = pid_t(num("pid", 0))
         guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
-        let r = toolTree(pid, window: num("window", 0), limit: num("limit", 300), depth: num("depth", 12),
+        let depthVal = (a["depth"] as? NSNumber)?.intValue ?? (a["max_depth"] as? NSNumber)?.intValue ?? 12
+        let r = toolTree(pid, window: num("window", 0), limit: num("limit", 300), depth: depthVal,
                          query: str("query"), role: str("role"), bounds: flag("bounds"))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "find":
@@ -2993,7 +3013,7 @@ func executeCoreTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
         let resolveAX = (a["resolve_ax"] as? Bool) ?? true
         let highlight = (a["highlight"] as? Bool) ?? true
-        let r = toolOCRFind(pid, windowIdx: num("window", 0), query: str("query"),
+        let r = toolOCRFind(pid, windowIdx: num("window", 0), query: str("query"), matchIndex: num("match_index", 0),
                             resolveAX: resolveAX, highlight: highlight, limit: num("limit", 15))
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "press":
@@ -3035,6 +3055,7 @@ func executeCoreTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
             window: num("window", 0),
             mode: str("mode").isEmpty ? "auto" : str("mode"),
             pages: dbl("pages"),
+            amount: dbl("amount"),
             pixels: pixels,
             x: dbl("x"),
             y: dbl("y"),
