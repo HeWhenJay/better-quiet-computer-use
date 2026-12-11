@@ -107,6 +107,59 @@ namespace QuietComputerUse.Common
                 string.Format("quiet-win-pause-{0}-{1}.json", GetNormalizedUserName(), safeKey));
         }
 
+        public static string GetActionShieldFilePath()
+        {
+            return Path.Combine(
+                Path.GetTempPath(),
+                "quiet-computer-use-action-shield-" + GetNormalizedUserName() + ".json");
+        }
+
+        public static bool IsActionShieldActive(int targetPid)
+        {
+            string shieldPath = GetActionShieldFilePath();
+            Dictionary<string, object> dict = ReadJsonDictionary(shieldPath);
+            if (dict == null)
+            {
+                return false;
+            }
+
+            object untilObj;
+            if (!dict.TryGetValue("untilMs", out untilObj) || untilObj == null)
+            {
+                return false;
+            }
+
+            long untilMs;
+            if (!long.TryParse(Convert.ToString(untilObj), out untilMs))
+            {
+                double untilDouble;
+                if (!double.TryParse(Convert.ToString(untilObj), out untilDouble))
+                {
+                    return false;
+                }
+                untilMs = (long)untilDouble;
+            }
+
+            DateTime unixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            long nowMs = (long)(DateTime.UtcNow - unixEpoch).TotalMilliseconds;
+            if (nowMs > untilMs)
+            {
+                return false;
+            }
+
+            object pidObj;
+            if (targetPid > 0 && dict.TryGetValue("pid", out pidObj) && pidObj != null)
+            {
+                int shieldPid;
+                if (int.TryParse(Convert.ToString(pidObj), out shieldPid) && shieldPid > 0 && shieldPid != targetPid)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         public static string GetConfinedAppsStatePath()
         {
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -42,6 +43,13 @@ namespace QuietComputerUse.WindowSandbox
             private bool _wasPaused;
             private DateTime _graceBaselineUtc = DateTime.UtcNow;
             private DateTime? _firstConfinedUtc;
+            private IntPtr _lastUserForegroundHwnd = IntPtr.Zero;
+            private DateTime _lastShellSwitchUtc = DateTime.MinValue;
+
+            public IntPtr LastUserForegroundHwnd
+            {
+                get { return _lastUserForegroundHwnd; }
+            }
 
             public void MarkPaused()
             {
@@ -78,14 +86,71 @@ namespace QuietComputerUse.WindowSandbox
                 return (DateTime.UtcNow - _graceBaselineUtc).TotalSeconds < StartupGraceSeconds;
             }
 
-            public IntPtr DetectRecallWindow(List<IntPtr> windows)
+            public bool IsGenuineUserRecallGesture()
             {
-                if (windows == null || windows.Count == 0 || IsInGracePeriod())
+                // Gate 1: Require recent physical HID input (CDP Input.dispatchMouseEvent does NOT update GetLastInputInfo)
+                Win32Native.LASTINPUTINFO lii = new Win32Native.LASTINPUTINFO();
+                lii.cbSize = (uint)Marshal.SizeOf(typeof(Win32Native.LASTINPUTINFO));
+                if (Win32Native.GetLastInputInfo(ref lii))
+                {
+                    uint nowTick = Win32Native.GetTickCount();
+                    uint idleMs = unchecked(nowTick - lii.dwTime);
+                    if (idleMs > 600)
+                    {
+                        return false;
+                    }
+                }
+
+                // Gate 2: Keyboard window-switching modifiers (Alt+Tab / Alt+Esc / Win+Tab / Win+Number)
+                bool altDown = (Win32Native.GetAsyncKeyState(Win32Native.VK_MENU) & 0x8000) != 0;
+                bool lwinDown = (Win32Native.GetAsyncKeyState(Win32Native.VK_LWIN) & 0x8000) != 0;
+                bool rwinDown = (Win32Native.GetAsyncKeyState(Win32Native.VK_RWIN) & 0x8000) != 0;
+                if (altDown || lwinDown || rwinDown)
+                {
+                    return true;
+                }
+
+                // Gate 3: Just switched from Windows Taskbar / Alt+Tab / Win+Tab / Start Search shell UI
+                if (_lastShellSwitchUtc != DateTime.MinValue
+                    && (DateTime.UtcNow - _lastShellSwitchUtc).TotalMilliseconds < 950)
+                {
+                    return true;
+                }
+
+                // Gate 4: Physical mouse cursor is on Taskbar / Win11 thumbnail preview island
+                Win32Native.POINT pt;
+                if (Win32Native.GetCursorPos(out pt))
+                {
+                    IntPtr hoverHwnd = Win32Native.WindowFromPoint(pt);
+                    if (hoverHwnd != IntPtr.Zero)
+                    {
+                        IntPtr rootHwnd = Win32Native.GetAncestor(hoverHwnd, Win32Native.GA_ROOT);
+                        if (rootHwnd == IntPtr.Zero)
+                        {
+                            rootHwnd = hoverHwnd;
+                        }
+                        if (IsTaskbarOrSwitcherWindow(rootHwnd) || IsTaskbarOrSwitcherWindow(hoverHwnd))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            }
+
+            public IntPtr DetectRecallWindow(List<IntPtr> windows, int primaryPid, out IntPtr suppressedSelfActivationHwnd)
+            {
+                suppressedSelfActivationHwnd = IntPtr.Zero;
+                if (windows == null || windows.Count == 0)
                 {
                     return IntPtr.Zero;
                 }
 
+                bool inGrace = IsInGracePeriod();
+                bool shieldActive = IpcPaths.IsActionShieldActive(primaryPid);
                 IntPtr foreground = Win32Native.GetForegroundWindow();
+
                 for (int i = 0; i < windows.Count; i++)
                 {
                     IntPtr hWnd = windows[i];
@@ -98,15 +163,26 @@ namespace QuietComputerUse.WindowSandbox
                     bool wasForeground;
                     bool hadFg = _prevForeground.TryGetValue(key, out wasForeground);
                     bool isForeground = foreground == hWnd;
-                    if (hadFg && _hasSeenNonTargetForeground && !wasForeground && isForeground)
+
+                    if (isForeground)
                     {
-                        return hWnd;
+                        bool isRisingEdge = hadFg && _hasSeenNonTargetForeground && !wasForeground;
+                        bool genuineRecall = !inGrace && IsGenuineUserRecallGesture();
+                        if (isRisingEdge && genuineRecall)
+                        {
+                            return hWnd;
+                        }
+                        if (inGrace || shieldActive || !genuineRecall)
+                        {
+                            suppressedSelfActivationHwnd = hWnd;
+                            return IntPtr.Zero;
+                        }
                     }
 
                     bool wasIconic;
                     bool hadIconic = _prevIconic.TryGetValue(key, out wasIconic);
                     bool isIconic = Win32Native.IsIconic(hWnd);
-                    if (hadIconic && !wasIconic && isIconic)
+                    if (!inGrace && !shieldActive && hadIconic && !wasIconic && isIconic && IsGenuineUserRecallGesture())
                     {
                         return hWnd;
                     }
@@ -140,12 +216,74 @@ namespace QuietComputerUse.WindowSandbox
                     _prevIconic[key] = Win32Native.IsIconic(hWnd);
                 }
 
-                if (foreground != IntPtr.Zero && !foregroundIsTarget && windows.Count > 0)
+                if (foreground != IntPtr.Zero && !foregroundIsTarget)
                 {
-                    _hasSeenNonTargetForeground = true;
+                    if (windows.Count > 0)
+                    {
+                        _hasSeenNonTargetForeground = true;
+                    }
+                    if (IsTaskbarOrSwitcherWindow(foreground))
+                    {
+                        _lastShellSwitchUtc = DateTime.UtcNow;
+                    }
+                    else if (Win32Native.IsWindow(foreground) && Win32Native.IsWindowVisible(foreground) && !Win32Native.IsIconic(foreground))
+                    {
+                        _lastUserForegroundHwnd = foreground;
+                    }
                 }
 
                 PruneClosedWindows(activeKeys);
+            }
+
+            private static bool IsTaskbarOrSwitcherWindow(IntPtr hWnd)
+            {
+                if (hWnd == IntPtr.Zero || !Win32Native.IsWindow(hWnd))
+                {
+                    return false;
+                }
+
+                string cls = Win32Native.GetWindowClassName(hWnd);
+                if (string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "MSTaskSwWClass", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "MSTaskListWClass", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "MultitaskingViewFrame", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "TaskListThumbnailWnd", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                // Fallback for future Win11 shell islands hosted by explorer.exe (excluding desktop & File Explorer)
+                if (string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "CabinetWClass", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(cls, "ExploreWClass", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                uint pid;
+                Win32Native.GetWindowThreadProcessId(hWnd, out pid);
+                if (pid > 0)
+                {
+                    try
+                    {
+                        using (Process proc = Process.GetProcessById((int)pid))
+                        {
+                            if (string.Equals(proc.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                return false;
             }
 
             private void ResetEdgeState()
@@ -553,7 +691,9 @@ namespace QuietComputerUse.WindowSandbox
                     return 0;
                 }
 
-                Thread.Sleep(sleepMs);
+                bool shieldActive = IpcPaths.IsActionShieldActive(res.PrimaryPid);
+                int effectiveSleepMs = shieldActive ? Math.Min(sleepMs, 35) : sleepMs;
+                Thread.Sleep(effectiveSleepMs);
             }
         }
 
@@ -633,6 +773,65 @@ namespace QuietComputerUse.WindowSandbox
             }
         }
 
+        private static void SuppressSelfActivation(IntPtr targetHwnd, IntPtr lastUserHwnd, SandboxBounds bounds)
+        {
+            if (targetHwnd == IntPtr.Zero || !Win32Native.IsWindow(targetHwnd))
+            {
+                return;
+            }
+
+            // 1. Return foreground focus to the user's previous active window via AttachThreadInput
+            if (lastUserHwnd != IntPtr.Zero
+                && lastUserHwnd != targetHwnd
+                && Win32Native.IsWindow(lastUserHwnd)
+                && Win32Native.IsWindowVisible(lastUserHwnd)
+                && !Win32Native.IsIconic(lastUserHwnd))
+            {
+                uint curTid = Win32Native.GetCurrentThreadId();
+                uint fgPid;
+                IntPtr fgHwnd = Win32Native.GetForegroundWindow();
+                uint fgTid = fgHwnd != IntPtr.Zero ? Win32Native.GetWindowThreadProcessId(fgHwnd, out fgPid) : 0;
+                bool attached = false;
+                if (fgTid != 0 && fgTid != curTid)
+                {
+                    attached = Win32Native.AttachThreadInput(curTid, fgTid, true);
+                }
+                try
+                {
+                    Win32Native.SetForegroundWindow(lastUserHwnd);
+                }
+                finally
+                {
+                    if (attached)
+                    {
+                        Win32Native.AttachThreadInput(curTid, fgTid, false);
+                    }
+                }
+            }
+
+            // 2. Push the self-activated window to the bottom of the Z-order without activating it
+            Win32Native.SetWindowPos(
+                targetHwnd,
+                Win32Native.HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                Win32Native.SWP_NOMOVE | Win32Native.SWP_NOSIZE | Win32Native.SWP_NOACTIVATE | Win32Native.SWP_ASYNCWINDOWPOS);
+
+            // 3. Stop orange taskbar flashing caused by blocked foreground activation
+            Win32Native.FLASHWINFO fwi = new Win32Native.FLASHWINFO();
+            fwi.cbSize = (uint)Marshal.SizeOf(typeof(Win32Native.FLASHWINFO));
+            fwi.hwnd = targetHwnd;
+            fwi.dwFlags = Win32Native.FLASHW_STOP;
+            fwi.uCount = 0;
+            fwi.dwTimeout = 0;
+            Win32Native.FlashWindowEx(ref fwi);
+
+            int moveErr;
+            MoveWindowInto(targetHwnd, bounds, out moveErr);
+        }
+
         private static void HandleUnpausedWatchTick(
             string rawTarget,
             string resolvedTarget,
@@ -643,7 +842,12 @@ namespace QuietComputerUse.WindowSandbox
         {
             edgeTracker.OnUnpausedTick(res.Windows.Count);
 
-            IntPtr recalledHwnd = edgeTracker.DetectRecallWindow(res.Windows);
+            IntPtr suppressedHwnd;
+            IntPtr recalledHwnd = edgeTracker.DetectRecallWindow(res.Windows, res.PrimaryPid, out suppressedHwnd);
+            if (suppressedHwnd != IntPtr.Zero)
+            {
+                SuppressSelfActivation(suppressedHwnd, edgeTracker.LastUserForegroundHwnd, bounds);
+            }
             if (recalledHwnd != IntPtr.Zero)
             {
                 int notifyPid = res.PrimaryPid > 0 ? res.PrimaryPid : GetWindowProcessId(recalledHwnd);

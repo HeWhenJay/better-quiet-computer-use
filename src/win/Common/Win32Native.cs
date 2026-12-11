@@ -94,6 +94,7 @@ namespace QuietComputerUse.Common
         public const int MK_MBUTTON = 0x0010;
         public const int WHEEL_DELTA = 120;
 
+        public const int VK_TAB = 0x09;
         public const int VK_RETURN = 0x0D;
         public const int VK_SHIFT = 0x10;
         public const int VK_CONTROL = 0x11;
@@ -104,6 +105,9 @@ namespace QuietComputerUse.Common
         public const int VK_END = 0x23;
         public const int VK_HOME = 0x24;
         public const int VK_LWIN = 0x5B;
+        public const int VK_RWIN = 0x5C;
+
+        public const uint FLASHW_STOP = 0;
 
         public const uint CWP_ALL = 0x0000;
         public const uint CWP_SKIPINVISIBLE = 0x0001;
@@ -254,6 +258,23 @@ namespace QuietComputerUse.Common
             public uint bmiColors;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FLASHWINFO
+        {
+            public uint cbSize;
+            public IntPtr hwnd;
+            public uint dwFlags;
+            public uint uCount;
+            public uint dwTimeout;
+        }
+
         [DllImport("user32.dll")]
         public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
 
@@ -360,6 +381,24 @@ namespace QuietComputerUse.Common
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [DllImport("user32.dll")]
+        public static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetTickCount();
 
         [DllImport("user32.dll")]
         public static extern bool LockSetForegroundWindow(uint uLockCode);

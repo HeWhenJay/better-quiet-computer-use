@@ -88,7 +88,26 @@ struct LaunchGuardLease: Codable {
     let reason: String
 }
 
+struct ActionShieldLease: Codable {
+    let version: Int
+    let pid: Int32
+    let bundleId: String
+    let startedAtMs: Int64
+    let untilMs: Int64
+    let reason: String
+}
+
 enum QuietLaunchGuard {
+    static let switcherBundleIds: Set<String> = [
+        "com.apple.dock",
+        "com.apple.Spotlight",
+        "com.apple.systemuiserver",
+        "com.apple.controlcenter",
+        "com.raycast.macos",
+        "com.runningwithcrayons.Alfred",
+        "com.runningwithcrayons.Alfred-3",
+    ]
+
     static var dirURL: URL {
         let dir = URL(fileURLWithPath: "/tmp/quiet-win-guard-\(getuid())", isDirectory: true)
         try? FileManager.default.createDirectory(
@@ -97,6 +116,10 @@ enum QuietLaunchGuard {
             attributes: [.posixPermissions: 0o700]
         )
         return dir
+    }
+
+    static var actionShieldURL: URL {
+        return dirURL.appendingPathComponent("cdp-action-shield.json")
     }
 
     static func leaseURL(for bundleId: String) -> URL {
@@ -129,31 +152,73 @@ enum QuietLaunchGuard {
         return lease
     }
 
+    static func readActiveActionShield(forPid pid: pid_t, bundleId: String) -> ActionShieldLease? {
+        guard let data = try? Data(contentsOf: actionShieldURL),
+              let lease = try? JSONDecoder().decode(ActionShieldLease.self, from: data) else {
+            return nil
+        }
+        if nowMs() > lease.untilMs {
+            return nil
+        }
+        if lease.pid > 0 && pid > 0 && lease.pid != pid {
+            if bundleId.isEmpty || lease.bundleId.isEmpty || lease.bundleId != bundleId {
+                return nil
+            }
+        } else if lease.pid <= 0 && !lease.bundleId.isEmpty && !bundleId.isEmpty && lease.bundleId != bundleId {
+            return nil
+        }
+        return lease
+    }
+
     static func clearLease(for bundleId: String) {
         guard !bundleId.isEmpty else { return }
         try? FileManager.default.removeItem(at: leaseURL(for: bundleId))
     }
 
-    /// 正交信号判定本次激活是否源于真实物理用户的切窗操作（Dock 点击 / 菜单栏 / Cmd+Tab），
-    /// 通过 .hidSystemState 严格隔离后台静默注入事件与前台正常打字。
-    static func isGenuineUserSwitchGesture() -> Bool {
+    /// 正交信号判定本次激活是否源于真实物理用户的切窗操作（Dock 点击 / 菜单栏 / Cmd+Tab / Mission Control / Spotlight），
+    /// 通过 .hidSystemState 严格隔离 CDP 合成事件、后台静默注入与前台在别的 App 内正常打字。
+    static func isGenuineUserSwitchGesture(targetPid: pid_t = 0, recentSwitcherAtMs: Int64 = 0) -> Bool {
         let src = CGEventSourceStateID.hidSystemState
         let mouseDownAge = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseDown)
         let mouseUpAge   = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseUp)
         let flagsAge     = CGEventSource.secondsSinceLastEventType(src, eventType: .flagsChanged)
         let keyDownAge   = CGEventSource.secondsSinceLastEventType(src, eventType: .keyDown)
 
-        // Path A: recent physical click on Dock / Cmd+Tab switcher / Stage Manager / Menu Bar
-        if min(mouseDownAge, mouseUpAge) < 0.55 {
+        // Path A: recent physical click on Dock / Cmd+Tab switcher / Stage Manager / Menu Bar / target window
+        if min(mouseDownAge, mouseUpAge) < 0.65 {
             if let mouseLoc = CGEvent(source: nil)?.location {
-                if mouseLoc.y <= 38.0 || isPointInSystemSwitcher(mouseLoc) {
+                if mouseLoc.y <= 38.0
+                    || isPointInSystemSwitcher(mouseLoc)
+                    || (targetPid > 0 && isPointInPidWindow(mouseLoc, pid: targetPid)) {
                     return true
                 }
             }
         }
-        // Path B: keyboard Cmd+Tab release (modifier transition right before activation)
-        if flagsAge < 0.45 && keyDownAge < 1.20 {
+        // Path B: keyboard Cmd+Tab / Cmd+~ release (modifier transition right before activation)
+        if flagsAge < 0.55 && keyDownAge < 1.20 {
             return true
+        }
+        // Path C: just switched from Spotlight / Raycast / Alfred / Dock (Mission Control) with recent physical input
+        if recentSwitcherAtMs > 0
+            && (nowMs() - recentSwitcherAtMs) < 900
+            && min(min(mouseDownAge, mouseUpAge), min(keyDownAge, flagsAge)) < 0.90 {
+            return true
+        }
+        return false
+    }
+
+    private static func isPointInPidWindow(_ pt: CGPoint, pid: pid_t) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for info in list {
+            guard let ownerPid = info[kCGWindowOwnerPID as String] as? Int32,
+                  ownerPid == pid,
+                  let b = info[kCGWindowBounds as String] as? [String: Double] else { continue }
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            if rect.width >= 60 && rect.height >= 40 && rect.contains(pt) {
+                return true
+            }
         }
         return false
     }
@@ -177,24 +242,51 @@ enum QuietLaunchGuard {
         return false
     }
 
-    static func shouldAllowRecallOnActivation(app: NSRunningApplication) -> Bool {
+    static func evaluateRecallOnActivation(
+        app: NSRunningApplication,
+        enforceFullLifecycle: Bool = false,
+        recentSwitcherAtMs: Int64 = 0
+    ) -> (allow: Bool, reason: String) {
         let bundleId = app.bundleIdentifier ?? ""
-        let userSwitch = isGenuineUserSwitchGesture()
+        let pid = app.processIdentifier
+        let userSwitch = isGenuineUserSwitchGesture(targetPid: pid, recentSwitcherAtMs: recentSwitcherAtMs)
 
         // Gate 1: Active silent launch/restart shield lease
         if !bundleId.isEmpty, readActiveLease(for: bundleId) != nil {
             if userSwitch {
                 clearLease(for: bundleId)
-                return true
+                return (true, "user_switch_during_launch_lease")
             }
-            return false
+            return (false, "launch_guard_lease")
         }
 
-        // Gate 2: Freshly launched process (< 4.5s old) self-activating without user switch gesture
-        if let launched = app.launchDate, Date().timeIntervalSince(launched) < 4.5, !userSwitch {
-            return false
+        // Gate 2: Active cross-process CDP action shield lease (e.g. click/navigate/new-tab)
+        if readActiveActionShield(forPid: pid, bundleId: bundleId) != nil {
+            if userSwitch {
+                return (true, "user_switch_during_cdp_shield")
+            }
+            return (false, "cdp_action_shield")
         }
-        return true
+
+        // Gate 3: Freshly launched process (< 4.5s old) self-activating without user switch gesture
+        if let launched = app.launchDate, Date().timeIntervalSince(launched) < 4.5, !userSwitch {
+            return (false, "fresh_launch_self_activation")
+        }
+
+        // Gate 4: Full-lifecycle HID switch-gesture gate (blocks browser NEW_FOREGROUND_TAB / window.open /
+        // window.focus() self-activation even hours after launch while allowing Dock/Cmd+Tab/Spotlight recall)
+        if enforceFullLifecycle {
+            if userSwitch {
+                return (true, "genuine_user_switch")
+            }
+            return (false, "self_activation_without_user_switch_gesture")
+        }
+
+        return (true, "default_allow")
+    }
+
+    static func shouldAllowRecallOnActivation(app: NSRunningApplication) -> Bool {
+        return evaluateRecallOnActivation(app: app, enforceFullLifecycle: false, recentSwitcherAtMs: 0).allow
     }
 }
 
@@ -204,10 +296,11 @@ struct FocusSnapshot {
     let appAX: AXUIElement
     let focusedWindowAX: AXUIElement?
 
-    static func capture(excludingBundle excludedBundleId: String) -> FocusSnapshot? {
+    static func capture(excludingBundle excludedBundleId: String, excludingPid: pid_t = 0) -> FocusSnapshot? {
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != getpid(),
-              front.bundleIdentifier != excludedBundleId else { return nil }
+              (excludingPid <= 0 || front.processIdentifier != excludingPid),
+              (excludedBundleId.isEmpty || front.bundleIdentifier != excludedBundleId) else { return nil }
         let ax = AXUIElementCreateApplication(front.processIdentifier)
         var winRef: CFTypeRef?
         let ok = AXUIElementCopyAttributeValue(ax, kAXFocusedWindowAttribute as CFString, &winRef) == .success
@@ -1189,7 +1282,24 @@ case "watchdisp":
     var burstUntilMs: Int64 = QuietLaunchGuard.nowMs() + 2500
     var exitGraceUntilMs: Int64 = 0
     var preservedFocusOnExit: FocusSnapshot? = nil
+    var lastUserFrontFocus: FocusSnapshot? = FocusSnapshot.capture(excludingBundle: watchedBundleId, excludingPid: activePid)
+    var lastSwitcherAtMs: Int64 = 0
     var exitSource: DispatchSourceProcess? = nil
+
+    func restorePreviousUserFocus() {
+        if let snap = lastUserFrontFocus, NSRunningApplication(processIdentifier: snap.pid) != nil {
+            snap.restoreImmediately()
+            return
+        }
+        if let snap = preservedFocusOnExit, NSRunningApplication(processIdentifier: snap.pid) != nil {
+            snap.restoreImmediately()
+            return
+        }
+        if let lease = QuietLaunchGuard.readActiveLease(for: watchedBundleId), lease.beforeFrontPid > 0 {
+            let beforeAX = AXUIElementCreateApplication(lease.beforeFrontPid)
+            _ = AXUIElementSetAttributeValue(beforeAX, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+    }
 
     func recallTargetToMain(_ pid: pid_t, reason: String) {
         markPausedOnMain(pid, reason: reason)
@@ -1252,24 +1362,37 @@ case "watchdisp":
     let activateObs = nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
         guard let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         let actPid = activated.processIdentifier
-        let matches = (actPid == activePid) || (!watchedBundleId.isEmpty && activated.bundleIdentifier == watchedBundleId)
-        guard matches else { return }
-
-        // Gate 1 & 2: Ignore launch/restart self-activations and immediately return focus to user!
-        if !QuietLaunchGuard.shouldAllowRecallOnActivation(app: activated) {
-            preservedFocusOnExit?.restoreImmediately()
-            if let lease = QuietLaunchGuard.readActiveLease(for: watchedBundleId), lease.beforeFrontPid > 0 {
-                let beforeAX = AXUIElementCreateApplication(lease.beforeFrontPid)
-                _ = AXUIElementSetAttributeValue(beforeAX, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        let actBundle = activated.bundleIdentifier ?? ""
+        let matches = (actPid == activePid) || (!watchedBundleId.isEmpty && actBundle == watchedBundleId)
+        if !matches {
+            if QuietLaunchGuard.switcherBundleIds.contains(actBundle) {
+                lastSwitcherAtMs = QuietLaunchGuard.nowMs()
+            } else if actPid != getpid() {
+                if let snap = FocusSnapshot.capture(excludingBundle: watchedBundleId, excludingPid: activePid) {
+                    lastUserFrontFocus = snap
+                }
             }
+            return
+        }
+
+        // Full-lifecycle Gate 1-4: suppress launch/restart, CDP action shield, and browser NEW_FOREGROUND_TAB /
+        // window.open / window.focus() self-activations without a genuine physical user switch gesture.
+        let decision = QuietLaunchGuard.evaluateRecallOnActivation(
+            app: activated,
+            enforceFullLifecycle: true,
+            recentSwitcherAtMs: lastSwitcherAtMs
+        )
+        if !decision.allow {
+            restorePreviousUserFocus()
             _ = moveInto(actPid, area: area)
+            out("suppressed self-activation of pid \(actPid) (\(decision.reason)); restored user focus & kept in virtual display")
             return
         }
 
         guard CFAbsoluteTimeGetCurrent() - startedAt >= 1.0 else { return }
         clearParkedOnVirtual(actPid)
         if !isPausedOnMain(actPid) || hasWindowInsideArea(actPid, area: area) {
-            recallTargetToMain(actPid, reason: "user activated app")
+            recallTargetToMain(actPid, reason: "user activated app (\(decision.reason))")
         }
     }
     defer {
@@ -1300,17 +1423,39 @@ case "watchdisp":
         }
 
         let liveApp = NSRunningApplication(processIdentifier: activePid)
-        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let inShield = (!watchedBundleId.isEmpty && QuietLaunchGuard.readActiveLease(for: watchedBundleId) != nil) || (nowMs < burstUntilMs)
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontPid = frontApp?.processIdentifier ?? 0
+        let frontBundle = frontApp?.bundleIdentifier ?? ""
+        if frontPid > 0 && frontPid != activePid && frontPid != getpid() {
+            if QuietLaunchGuard.switcherBundleIds.contains(frontBundle) {
+                lastSwitcherAtMs = nowMs
+            } else if lastUserFrontFocus == nil || lastUserFrontFocus?.pid != frontPid {
+                if let snap = FocusSnapshot.capture(excludingBundle: watchedBundleId, excludingPid: activePid) {
+                    lastUserFrontFocus = snap
+                }
+            }
+        }
+
+        let hasActionShield = QuietLaunchGuard.readActiveActionShield(forPid: activePid, bundleId: watchedBundleId) != nil
+        let inShield = (!watchedBundleId.isEmpty && QuietLaunchGuard.readActiveLease(for: watchedBundleId) != nil)
+            || hasActionShield
+            || (nowMs < burstUntilMs)
 
         if frontPid == activePid && !isParkedOnVirtual(activePid) {
-            if let appObj = liveApp, !inShield && (CFAbsoluteTimeGetCurrent() - startedAt) >= 1.0 && QuietLaunchGuard.shouldAllowRecallOnActivation(app: appObj) {
-                if !isPausedOnMain(activePid) || hasWindowInsideArea(activePid, area: area) {
-                    recallTargetToMain(activePid, reason: "frontmost app check")
+            if let appObj = liveApp {
+                let decision = QuietLaunchGuard.evaluateRecallOnActivation(
+                    app: appObj,
+                    enforceFullLifecycle: true,
+                    recentSwitcherAtMs: lastSwitcherAtMs
+                )
+                if decision.allow && (CFAbsoluteTimeGetCurrent() - startedAt) >= 1.0 {
+                    if !isPausedOnMain(activePid) || hasWindowInsideArea(activePid, area: area) {
+                        recallTargetToMain(activePid, reason: "frontmost app check (\(decision.reason))")
+                    }
+                } else {
+                    restorePreviousUserFocus()
+                    _ = moveInto(activePid, area: area)
                 }
-            } else if inShield && !QuietLaunchGuard.isGenuineUserSwitchGesture() {
-                preservedFocusOnExit?.restoreImmediately()
-                _ = moveInto(activePid, area: area)
             }
         } else if !isPausedOnMain(activePid) {
             let n = moveInto(activePid, area: area)

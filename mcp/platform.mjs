@@ -7,7 +7,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import crypto from "node:crypto";
 import { tmpdir, userInfo } from "node:os";
@@ -176,6 +176,61 @@ export function pauseMarkerPath(targetKey) {
     return join(tmpdir(), `quiet-win-pause-${getNormalizedUserName()}-${safeKey}.json`);
   }
   return `/tmp/quiet-win-pause-${UID_NUM}-${safeKey}`;
+}
+
+export function actionShieldPath() {
+  if (IS_WIN) {
+    return join(tmpdir(), `quiet-computer-use-action-shield-${getNormalizedUserName()}.json`);
+  }
+  return `/tmp/quiet-win-guard-${UID_NUM}/cdp-action-shield.json`;
+}
+
+/**
+ * 写入跨进程短期 CDP 操作护盾租约（供 macOS `quietwin` / Windows `quietwin.exe` 读取）。
+ * 当浏览器因网页新开标签页、`window.open` 或异步 `window.focus()` 自激活时，
+ * 守护进程可据此一票否决误召回，并在毫秒级将焦点归还给用户前一个前台应用。
+ */
+export function writeActionShieldLease({
+  durationMs = 1800,
+  pid = 0,
+  bundleId = "",
+  reason = "cdp_action",
+} = {}) {
+  try {
+    const targetPath = actionShieldPath();
+    const dir = dirname(targetPath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true, mode: IS_WIN ? undefined : 0o700 });
+    }
+    const now = Date.now();
+    const dur = Math.max(200, Math.min(15000, Number(durationMs) || 1800));
+    const payload = JSON.stringify({
+      version: 1,
+      pid: Number(pid) > 0 ? Number(pid) : 0,
+      bundleId: String(bundleId || ""),
+      startedAtMs: now,
+      untilMs: now + dur,
+      reason: String(reason || "cdp_action"),
+    });
+    const tmpPath = `${targetPath}.tmp.${process.pid}.${now}`;
+    writeFileSync(tmpPath, payload, { encoding: "utf8", mode: IS_WIN ? undefined : 0o600 });
+    try {
+      renameSync(tmpPath, targetPath);
+    } catch {
+      writeFileSync(targetPath, payload, "utf8");
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {}
+    }
+    if (!IS_WIN) {
+      try {
+        chmodSync(targetPath, 0o600);
+      } catch {}
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function cursorBinaryPath(rootDir = PLUGIN_ROOT) {

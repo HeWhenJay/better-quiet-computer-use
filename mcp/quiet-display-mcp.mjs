@@ -599,6 +599,8 @@ export async function quietStart(opts = {}) {
       "--disable-features=CalculateNativeWinOcclusion,Translate,MediaRouter,msImplicitSignIn,msEdgeSync,msFre,EdgeFre,SyncPromoAfterSigninIntercept",
       "--disable-sync",
       "--no-service-autorun",
+      "--disable-notifications",
+      "--deny-permission-prompts",
       "--disable-blink-features=AutomationControlled",
       url,
     ];

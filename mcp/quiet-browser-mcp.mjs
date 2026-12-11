@@ -32,6 +32,7 @@ import {
   sendCursorIpc,
   isInternalModalDialogUrl,
   dismissBuiltinBrowserDialogs as dismissPortDialogs,
+  writeActionShieldLease,
 } from "./platform.mjs";
 import {
   HOST_BROWSERS,
@@ -91,7 +92,19 @@ function getBrowserMeta() {
       : QUIET
         ? "Google Chrome"
         : "Chrome";
-  return { pid, kind, app, state: st };
+  const bundleId = kind === "edge" ? "com.microsoft.edgemac" : "com.google.Chrome";
+  return { pid, kind, app, bundleId, state: st };
+}
+
+function armActionShield(reason = "cdp_action", durationMs = 1800) {
+  if (state.attachedMode !== "sandbox") return;
+  const meta = getBrowserMeta();
+  writeActionShieldLease({
+    durationMs,
+    pid: meta.pid || 0,
+    bundleId: meta.bundleId || "",
+    reason,
+  });
 }
 
 async function emitPiPBrowserEvent(kind, label, opts = {}) {
@@ -359,7 +372,7 @@ async function finishAttach(ws) {
     if (pages[0]) state.active = pages[0].targetId;
 
     if (!state.active) {
-      const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+      const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", background: true });
       await attach(targetId, false);
       state.active = targetId;
     }
@@ -528,12 +541,22 @@ async function attach(targetId, makeActive) {
       state.sessions.set(targetId, sessionId);
       await cdp.send("Page.enable", {}, sessionId);
       await cdp.send("Runtime.enable", {}, sessionId);
+      if (state.attachedMode === "sandbox") {
+        try {
+          await cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            { width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: false },
+            sessionId,
+          );
+        } catch {}
+      }
+      // Keep background tabs (e.g. Cmd/Ctrl+Click NEW_BACKGROUND_TAB) active for DOM/Vue/JS
+      // without ever calling Page.bringToFront or Target.activateTarget.
       try {
-        await cdp.send(
-          "Emulation.setDeviceMetricsOverride",
-          { width: VIEWPORT.width, height: VIEWPORT.height, deviceScaleFactor: 1, mobile: false },
-          sessionId,
-        );
+        await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+      } catch {}
+      try {
+        await cdp.send("Page.setWebLifecycleState", { state: "active" }, sessionId);
       } catch {}
       if (makeActive || !state.active) state.active = targetId;
       return sessionId;
@@ -579,7 +602,7 @@ async function activeSession() {
     state.active = targetId;
     return state.sessions.get(targetId);
   }
-  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", background: true });
   const s = await attach(targetId, true);
   if (!s) throw new Error("could not open a browser tab");
   return s;
@@ -724,14 +747,91 @@ function pageResolveTarget(ref, rawX, rawY) {
     ];
   };
 
+  const isNewTabAnchor = (a) => {
+    if (!a || !a.getAttribute) return false;
+    const href = String(a.getAttribute("href") || "").trim();
+    if (!href || href.startsWith("#") || /^javascript:/i.test(href)) return false;
+    const tgt = String(a.getAttribute("target") || "").trim().toLowerCase();
+    return Boolean(tgt && tgt !== "_self" && tgt !== "_parent" && tgt !== "_top");
+  };
+
+  const findCardPrimaryNewTabAnchor = (node) => {
+    if (!node || !node.closest) return null;
+    // Never redirect clicks aimed at explicit buttons/inputs/controls (e.g. "立即沟通", "收藏")
+    if (
+      node.closest(
+        'button,input,textarea,select,label,[role="button"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"]'
+      )
+    ) {
+      return null;
+    }
+    let cur = node;
+    for (let depth = 0; depth <= 4 && cur && cur.nodeType === 1; depth++, cur = cur.parentElement) {
+      const tag = (cur.tagName || "").toLowerCase();
+      if (tag === "body" || tag === "html" || tag === "main" || tag === "ul" || tag === "ol" || tag === "tbody") break;
+      const cr = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+      if (cr && cr.height > 460) break;
+      const preferredList = Array.from(
+        cur.querySelectorAll('a.job-name[href][target="_blank"], a[href*="/job_detail/"][target="_blank"]')
+      ).filter((a) => {
+        if (!isNewTabAnchor(a)) return false;
+        const ar = a.getBoundingClientRect();
+        return ar.width > 2 && ar.height > 2;
+      });
+      if (preferredList.length > 0) {
+        const uniqPref = new Set(preferredList.map((a) => a.href || a.getAttribute("href") || ""));
+        if (uniqPref.size === 1) return preferredList[0];
+        break; // Reached a multi-card wrapper
+      }
+      const anchors = Array.from(cur.querySelectorAll('a[href][target="_blank"]')).filter((a) => {
+        if (!isNewTabAnchor(a)) return false;
+        const ar = a.getBoundingClientRect();
+        return ar.width > 2 && ar.height > 2;
+      });
+      if (anchors.length > 0) {
+        const uniqueHrefs = new Set(anchors.map((a) => a.href || a.getAttribute("href") || ""));
+        if (uniqueHrefs.size === 1) return anchors[0];
+      }
+    }
+    return null;
+  };
+
   if (!ref && rawX != null && rawY != null) {
-    const cx = Math.max(1, Math.min(vw - 1, Number(rawX)));
-    const cy = Math.max(1, Math.min(vh - 1, Number(rawY)));
+    let cx = Math.max(1, Math.min(vw - 1, Number(rawX)));
+    let cy = Math.max(1, Math.min(vh - 1, Number(rawY)));
+    let opensNewTab = false;
+    let redirectedToAnchor = false;
+    let href = "";
+    try {
+      const hitEl = document.elementFromPoint(cx, cy);
+      if (hitEl) {
+        const ownA = hitEl.closest ? hitEl.closest("a[href]") : null;
+        if (ownA) {
+          opensNewTab = isNewTabAnchor(ownA);
+          href = ownA.href || ownA.getAttribute("href") || "";
+        } else {
+          const primaryA = findCardPrimaryNewTabAnchor(hitEl);
+          if (primaryA) {
+            const pr = primaryA.getBoundingClientRect();
+            const px = Math.max(1, Math.min(vw - 1, pr.left + pr.width * 0.5));
+            const py = Math.max(1, Math.min(vh - 1, pr.top + pr.height * 0.5));
+            cx = px;
+            cy = py;
+            opensNewTab = true;
+            redirectedToAnchor = true;
+            href = primaryA.href || primaryA.getAttribute("href") || "";
+          }
+        }
+      }
+    } catch (e) {}
     return {
       ok: true,
       x: cx,
       y: cy,
       occluded: false,
+      opensNewTab,
+      redirectedToAnchor,
+      href,
       tag: "point",
       label: `(${Math.round(cx)},${Math.round(cy)})`,
       title: document.title || "",
@@ -777,6 +877,25 @@ function pageResolveTarget(ref, rawX, rawY) {
     }
   }
   if (!el) return { ok: false, reason: "not_found", error: "ref " + ref + " not found - take a new snapshot" };
+
+  let opensNewTab = false;
+  let redirectedToAnchor = false;
+  let href = "";
+  try {
+    const ownA = el.closest ? el.closest("a[href]") : null;
+    if (ownA) {
+      opensNewTab = isNewTabAnchor(ownA);
+      href = ownA.href || ownA.getAttribute("href") || "";
+    } else {
+      const primaryA = findCardPrimaryNewTabAnchor(el);
+      if (primaryA) {
+        el = primaryA;
+        opensNewTab = true;
+        redirectedToAnchor = true;
+        href = primaryA.href || primaryA.getAttribute("href") || "";
+      }
+    }
+  } catch (e) {}
 
   try {
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -837,6 +956,9 @@ function pageResolveTarget(ref, rawX, rawY) {
     x: gx,
     y: gy,
     occluded,
+    opensNewTab,
+    redirectedToAnchor,
+    href,
     tag: (el.tagName || "").toLowerCase(),
     label: String(el.innerText || el.getAttribute("aria-label") || el.value || "").trim().slice(0, 60),
     title: document.title || "",
@@ -845,7 +967,7 @@ function pageResolveTarget(ref, rawX, rawY) {
   };
 }
 
-function pageClick(ref) {
+function pageClick(ref, preferBackground, isWinPlatform) {
   /* JS fallback click: dispatches full pointer + mouse + click sequence for hidden/occluded elements. */
   const docs = [document];
   for (const f of document.querySelectorAll("iframe,frame")) {
@@ -873,15 +995,36 @@ function pageClick(ref) {
   try { el.focus(); } catch (e) {}
   const win = el.ownerDocument.defaultView || window;
   const r = el.getBoundingClientRect();
-  const evInit = { bubbles: true, cancelable: true, view: win, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, buttons: 1 };
+  const anchor = el.closest ? el.closest("a[href]") : null;
+  const tgt = anchor ? String(anchor.getAttribute("target") || "").trim().toLowerCase() : "";
+  const useBgMod = Boolean(
+    preferBackground && anchor && tgt && tgt !== "_self" && tgt !== "_parent" && tgt !== "_top"
+  );
+  const evInit = {
+    bubbles: true,
+    cancelable: true,
+    view: win,
+    clientX: r.left + r.width / 2,
+    clientY: r.top + r.height / 2,
+    button: 0,
+    buttons: 1,
+    metaKey: useBgMod && !isWinPlatform,
+    ctrlKey: useBgMod && Boolean(isWinPlatform),
+  };
   for (const t of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
     try { el.dispatchEvent(new win.MouseEvent(t, evInit)); } catch (e) {}
   }
-  if (typeof el.click === "function") el.click();
-  else el.dispatchEvent(new win.MouseEvent("click", evInit));
+  if (useBgMod) {
+    el.dispatchEvent(new win.MouseEvent("click", evInit));
+  } else if (typeof el.click === "function") {
+    el.click();
+  } else {
+    el.dispatchEvent(new win.MouseEvent("click", evInit));
+  }
   return {
     ok: true,
     method: "js_fallback",
+    backgroundTabOpen: useBgMod,
     tag: (el.tagName || "").toLowerCase(),
     label: String(el.innerText || el.getAttribute("aria-label") || el.value || "")
       .trim()
@@ -1327,7 +1470,7 @@ const TOOLS = [
   {
     name: "click",
     description:
-      "Silently click an element (@ref or CSS selector) or viewport coordinates (x, y) using real trusted CDP mouse events (`mouseMoved` -> `mousePressed` -> `mouseReleased`) with 5-point occlusion avoidance and JS fallback. Supports left/middle/right button and double/triple click (`click_count: 1..3`).",
+      "Silently click an element (@ref or CSS selector) or viewport coordinates (x, y) using real trusted CDP mouse events (`mouseMoved` -> `mousePressed` -> `mouseReleased`) with 5-point occlusion avoidance and JS fallback. Automatically uses Cmd/Ctrl+LeftClick for `target=\"_blank\"` links (and job-card primary links) so new tabs open silently in the background without raising the browser window or stealing focus. Supports left/middle/right button and double/triple click (`click_count: 1..3`).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1336,6 +1479,7 @@ const TOOLS = [
         y: { type: "number", description: "Optional viewport Y coordinate for direct canvas/coordinate click" },
         button: { type: "string", enum: ["left", "middle", "right"], description: "Mouse button, default left" },
         click_count: { type: "number", description: "1 (default single click), 2 (double-click), or 3 (triple-click)" },
+        foreground: { type: "boolean", description: "Set true to disable automatic Cmd/Ctrl background-tab downgrade for _blank links (default false)" },
       },
     },
   },
@@ -1608,9 +1752,12 @@ async function executeClick(args) {
     hasXY ? Number(args.x) : null,
     hasXY ? Number(args.y) : null
   );
+  const preferBackground = args.foreground !== true;
   if (!info || !info.ok) {
     if (info && info.reason === "zero_rect" && cleanRef) {
-      const fallback = await run(pageClick, cleanRef);
+      armActionShield("cdp_click_fallback", 2200);
+      const fallback = await run(pageClick, cleanRef, preferBackground, IS_WIN);
+      armActionShield("cdp_click_post", 1200);
       await sleep(300);
       return json(fallback);
     }
@@ -1636,8 +1783,19 @@ async function executeClick(args) {
   }).catch(() => {});
 
   const sid = await activeSession();
+  const useBackgroundModifier = Boolean(
+    preferBackground && info.opensNewTab && btn === "left" && clicks === 1
+  );
+  // CDP Input.dispatchMouseEvent modifiers: Alt=1, Ctrl=2, Meta(Cmd)=4, Shift=8.
+  // Cmd/Ctrl+LeftClick preserves full `click` bubbling (analytics/Referer/securityId) while
+  // routing Chromium natively to NEW_BACKGROUND_TAB so BrowserWindow::Show() is never called.
+  const cdpModifiers = useBackgroundModifier ? (IS_WIN ? 2 : 4) : 0;
+
+  armActionShield(useBackgroundModifier ? "cdp_click_bg_tab" : "cdp_click", 2200);
+
   if (info.occluded && cleanRef && btn === "left" && clicks === 1) {
-    const fallback = await run(pageClick, cleanRef);
+    const fallback = await run(pageClick, cleanRef, preferBackground, IS_WIN);
+    armActionShield("cdp_click_post", 1200);
     await sleep(350);
     return json({ ...fallback, occluded: true });
   }
@@ -1646,30 +1804,49 @@ async function executeClick(args) {
     try {
       await state.cdp.send(
         "Input.dispatchMouseEvent",
-        { type: "mouseMoved", x: info.x, y: info.y, button: "none", buttons: 0 },
+        { type: "mouseMoved", x: info.x, y: info.y, button: "none", buttons: 0, modifiers: cdpModifiers },
         sid
       );
       await sleep(16);
       for (let clickIndex = 1; clickIndex <= clicks; clickIndex++) {
         await state.cdp.send(
           "Input.dispatchMouseEvent",
-          { type: "mousePressed", x: info.x, y: info.y, button: btn, buttons: btnMask, clickCount: clickIndex },
+          {
+            type: "mousePressed",
+            x: info.x,
+            y: info.y,
+            button: btn,
+            buttons: btnMask,
+            clickCount: clickIndex,
+            modifiers: cdpModifiers,
+          },
           sid
         );
         await sleep(26);
         await state.cdp.send(
           "Input.dispatchMouseEvent",
-          { type: "mouseReleased", x: info.x, y: info.y, button: btn, buttons: 0, clickCount: clickIndex },
+          {
+            type: "mouseReleased",
+            x: info.x,
+            y: info.y,
+            button: btn,
+            buttons: 0,
+            clickCount: clickIndex,
+            modifiers: cdpModifiers,
+          },
           sid
         );
         if (clickIndex < clicks) await sleep(36);
       }
+      armActionShield("cdp_click_post", 1200);
       await sleep(350);
       return json({
         ok: true,
         method: "cdp_trusted",
         button: btn,
         clickCount: clicks,
+        backgroundTabOpen: useBackgroundModifier,
+        redirectedToAnchor: Boolean(info.redirectedToAnchor),
         x: Math.round(info.x),
         y: Math.round(info.y),
         tag: info.tag,
@@ -1678,7 +1855,10 @@ async function executeClick(args) {
     } catch {}
   }
 
-  const fallback = cleanRef ? await run(pageClick, cleanRef) : { ok: false, error: "CDP mouse click failed" };
+  const fallback = cleanRef
+    ? await run(pageClick, cleanRef, preferBackground, IS_WIN)
+    : { ok: false, error: "CDP mouse click failed" };
+  armActionShield("cdp_click_post", 1200);
   await sleep(350);
   return json(fallback);
 }
@@ -2112,8 +2292,14 @@ async function callTool(name, args = {}) {
       const ws = await connectWs(cdp.wsUrl, 5000);
       state.port = cdp.port;
       state.proc = null; // Never own or terminate user's everyday browser process
-      await finishAttach(ws);
+      const prevMode = state.attachedMode;
       state.attachedMode = "host-cdp";
+      try {
+        await finishAttach(ws);
+      } catch (err) {
+        state.attachedMode = prevMode;
+        throw err;
+      }
       state.hostTarget = {
         browser: bid,
         appName: spec.appName,
@@ -2196,6 +2382,7 @@ async function callTool(name, args = {}) {
       if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url))
         throw new Error("url must be absolute, e.g. https://example.com");
       const sid = await activeSession();
+      armActionShield("cdp_navigate", 2000);
       let hostLabel = url;
       try { hostLabel = new URL(url).hostname || url; } catch {}
       emitPiPBrowserEvent("inspect", `打开 ${hostLabel}`).catch(() => {});
@@ -2236,6 +2423,7 @@ async function callTool(name, args = {}) {
     }
     case "press": {
       const key = String(args.key || "Enter");
+      armActionShield("cdp_press", 1800);
       emitPiPBrowserEvent("press", `按键 ${key}`).catch(() => {});
       const spec = KEY_SPEC[key];
       const sid = await activeSession();
@@ -2289,6 +2477,7 @@ async function callTool(name, args = {}) {
       return text(`timeout: selector not found within ${seconds}s: ${args.selector}`);
     }
     case "eval": {
+      armActionShield("cdp_eval", 1800);
       const v = await evaluate(String(args.code || ""));
       return text(typeof v === "string" ? v : JSON.stringify(v, null, 2));
     }
@@ -2316,7 +2505,8 @@ async function callTool(name, args = {}) {
       }
       if (action === "new") {
         const url = String(args.url || "about:blank");
-        const { targetId } = await state.cdp.send("Target.createTarget", { url });
+        armActionShield("cdp_tab_new", 1800);
+        const { targetId } = await state.cdp.send("Target.createTarget", { url, background: true });
         await attach(targetId, true);
         await waitForLoad();
         return text(`opened ${url}`);
