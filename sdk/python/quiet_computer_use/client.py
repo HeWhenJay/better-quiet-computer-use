@@ -145,7 +145,10 @@ class Computer:
         specs: Dict[str, tuple[List[str], Optional[Dict[str, str]]]] = {
             "desktop": ([str(self.root / "bin" / ("quiet-win.exe" if is_win else "quiet-mac"))], None),
             "display": (node_cmd("quiet-display-mcp.mjs"), None),
-            "browser": (node_cmd("quiet-browser-mcp.mjs"), {"PI_BROWSER_HEADLESS": "0", "PI_BROWSER_QUIET": "1"}),
+            "browser": (
+                node_cmd("quiet-browser-mcp.mjs"),
+                {"PI_BROWSER_MODE": "host-first", "PI_BROWSER_HEADLESS": "0", "PI_BROWSER_QUIET": "1"},
+            ),
             "vm": (node_cmd("quiet-vm-mcp.mjs"), None),
             "gemini-web": (
                 node_cmd("gemini-web-mcp.mjs"),

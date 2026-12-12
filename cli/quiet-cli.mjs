@@ -51,7 +51,7 @@ export function resolveServerSpec(serverName, rootDir = PLUGIN_ROOT) {
       name: "quiet-browser",
       command: nodeExec,
       args: IS_WIN ? [join(rootDir, "mcp", "quiet-browser-mcp.mjs")] : [runNode, join(rootDir, "mcp", "quiet-browser-mcp.mjs")],
-      env: { PI_BROWSER_HEADLESS: "0", PI_BROWSER_QUIET: "1" },
+      env: { PI_BROWSER_MODE: "host-first", PI_BROWSER_HEADLESS: "0", PI_BROWSER_QUIET: "1" },
     },
     vm: {
       name: "quiet-vm",
@@ -170,6 +170,7 @@ function buildExportConfig(target, { withGemini = false, withVm = true } = {}) {
   };
   servers["quiet-display"] = makeNodeEntry("quiet-display-mcp.mjs");
   servers["quiet-browser"] = makeNodeEntry("quiet-browser-mcp.mjs", {
+    PI_BROWSER_MODE: "host-first",
     PI_BROWSER_HEADLESS: "0",
     PI_BROWSER_QUIET: "1",
   });

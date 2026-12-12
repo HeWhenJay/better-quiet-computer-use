@@ -137,7 +137,7 @@ export class Computer {
     const map = {
       desktop: () => new McpStdioClient(join(this.root, "bin", IS_WIN ? "quiet-win.exe" : "quiet-mac")),
       display: () => nodeEntry("quiet-display-mcp.mjs"),
-      browser: () => nodeEntry("quiet-browser-mcp.mjs", { PI_BROWSER_HEADLESS: "0", PI_BROWSER_QUIET: "1" }),
+      browser: () => nodeEntry("quiet-browser-mcp.mjs", { PI_BROWSER_MODE: "host-first", PI_BROWSER_HEADLESS: "0", PI_BROWSER_QUIET: "1" }),
       vm: () => nodeEntry("quiet-vm-mcp.mjs"),
       "gemini-web": () =>
         nodeEntry("gemini-web-mcp.mjs", {

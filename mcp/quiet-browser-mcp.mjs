@@ -48,8 +48,24 @@ const PROFILE =
   process.env.PI_BROWSER_PROFILE_DIR || join(homedir(), ".pi", "agent", "chrome-profile");
 const HEADLESS = process.env.PI_BROWSER_HEADLESS !== "0";
 // quietchrome: 让"非无头"也不打扰用户。设 PI_BROWSER_QUIET=1 时，
-// 启动流程改为向本插件的 quiet-display-mcp 要一个对角安全虚拟屏上的 Chrome/Edge，并把它的 CDP 端口拿来用。
+// 沙盒降级路径会向本插件的 quiet-display-mcp 要一个对角安全虚拟屏上的 Chrome/Edge。
+// 默认模式为 host-first：优先静默附着用户已开启本地远程调试的日常 Chrome/Edge/Brave，
+// 在后台独立标签页中操作（绝不篡改用户已有标签页、绝不双开第二个浏览器）；未开启时自动回退到沙盒浏览器。
 const QUIET = process.env.PI_BROWSER_QUIET === "1";
+const BROWSER_MODE = String(
+  process.env.QUIET_BROWSER_MODE || process.env.PI_BROWSER_MODE || "host-first"
+)
+  .trim()
+  .toLowerCase();
+const HOST_BROWSER_PORT =
+  Number(process.env.QUIET_BROWSER_HOST_PORT || process.env.PI_BROWSER_HOST_PORT || 0) || null;
+const HOST_BROWSER_PREF = String(process.env.QUIET_BROWSER_HOST || "auto").trim().toLowerCase();
+const HOST_WS_TIMEOUT_MS = Math.max(
+  1500,
+  Number(process.env.QUIET_BROWSER_WS_TIMEOUT_MS || 25000) || 25000
+);
+const HOST_DEBUG_HINT =
+  "请在日常 Chrome / Edge 地址栏打开 chrome://inspect/#remote-debugging（或 edge://inspect/#remote-debugging）勾选开启本地远程调试（无需重启浏览器）；或显式调用 attach_host_browser(mode:'sandbox') / 设置 PI_BROWSER_MODE=sandbox 使用独立沙盒浏览器。";
 const QUIET_STATE = join(homedir(), ".pi", "agent", "quietchrome", "state.json");
 const QUIET_DISPLAY_STATE = join(homedir(), ".pi", "agent", "quiet-display.json");
 const HOME_MCP = __dirname;
@@ -108,6 +124,7 @@ function armActionShield(reason = "cdp_action", durationMs = 1800) {
 }
 
 async function emitPiPBrowserEvent(kind, label, opts = {}) {
+  if (state.attachedMode !== "sandbox") return;
   if (!PIP_ENABLED && !CURSOR_ENABLED) return;
   const meta = getBrowserMeta();
   if (!meta.pid) return;
@@ -268,7 +285,16 @@ const state = {
   active: null,
   sessions: new Map(),
   attaching: new Map(),
+  attachedMode: "sandbox",
+  hostTarget: null,
+  explicitSandbox: false,
+  agentTabs: new Set(),
+  expectNewTabUntilMs: 0,
 };
+
+function markExpectNewTab(windowMs = 3500) {
+  state.expectNewTabUntilMs = Math.max(state.expectNewTabUntilMs, Date.now() + windowMs);
+}
 
 /* ------------------------------------------------------- browser lifecycle -- */
 
@@ -316,15 +342,108 @@ function isUsablePageTarget(t) {
 }
 
 async function dismissBuiltinBrowserDialogs(port = state.port || (QUIET ? quietChromePort() : null)) {
+  if (state.attachedMode !== "sandbox") return;
   if (!port) return;
   await dismissPortDialogs(port);
 }
 
-/** 公共收尾：接好事件、发现 target。静默模式与普通模式都走这里。 */
+/**
+ * 探测用户日常运行中的 Chrome / Edge / Brave 是否已开启本地 CDP（chrome://inspect/#remote-debugging
+ * 或 --remote-debugging-port），若可用则直接复用同一浏览器实例，彻底避免双开第二个 Chrome。
+ */
+async function tryAttachAutoHostBrowser() {
+  const defaultOrder = ["chrome", "edge", "brave"];
+  const pref = normalizeBrowserId(HOST_BROWSER_PREF);
+  const order =
+    pref && HOST_BROWSERS[pref] && HOST_BROWSERS[pref].kind === "chromium"
+      ? [pref, ...defaultOrder.filter((id) => id !== pref)]
+      : defaultOrder;
+  const quietPort = quietChromePort();
+  let pendingApprovalError = null;
+
+  for (const bid of order) {
+    const spec = HOST_BROWSERS[bid];
+    if (!spec || spec.kind !== "chromium") continue;
+    const cdp = await probeHostCdp(spec, httpJson, HOST_BROWSER_PORT);
+    if (!cdp || !cdp.wsUrl) continue;
+    if (quietPort && Number(cdp.port) === Number(quietPort)) continue;
+
+    log(`host-first: probing everyday ${spec.appName} CDP on port ${cdp.port} (${cdp.source})`);
+    let ws = null;
+    try {
+      ws = connectWs(cdp.wsUrl, { timeoutMs: HOST_WS_TIMEOUT_MS });
+      await ws.ready;
+    } catch (err) {
+      const msg = String((err && err.message) || err);
+      log(`host-first: ${spec.appName} CDP attach did not complete (${msg})`);
+      if (/403|forbidden/i.test(msg)) {
+        pendingApprovalError = new Error(
+          `HOST_DEBUG_DENIED: 已检测到日常 ${spec.appName}（端口 ${cdp.port}），但远程调试连接被拒绝（HTTP 403）。请在日常浏览器弹出的「允许远程调试」提示中点击「允许」后重试（连接后本会话全程复用、不再弹窗、绝不双开第二个浏览器）；若确实需要独立沙盒，请显式调用 attach_host_browser(mode:'sandbox')。`
+        );
+        continue;
+      }
+      if (cdp.source === "DevToolsActivePort_ws" && /timeout|closed before handshake/i.test(msg)) {
+        pendingApprovalError = new Error(
+          `HOST_DEBUG_APPROVAL_REQUIRED: 已检测到日常 ${spec.appName} 已开启本地远程调试（端口 ${cdp.port}），正在等待你在日常浏览器窗口中点击「允许远程调试」确认框（等待超时）。请切到日常 ${spec.appName} 点击「允许」后重试（授权后将复用当前浏览器后台标签页，避免双开两个 Chrome）；若确实需要独立沙盒浏览器，请显式调用 attach_host_browser(mode:'sandbox')。`
+        );
+        continue;
+      }
+      continue;
+    }
+
+    state.port = cdp.port;
+    state.proc = null; // 绝不拥有或终止用户的日常浏览器进程
+    state.attachedMode = "host-cdp";
+    state.hostTarget = {
+      browser: bid,
+      appName: spec.appName,
+      transport: "cdp",
+      cdpPort: cdp.port,
+      cdpSource: cdp.source,
+    };
+    try {
+      return await finishAttach(ws);
+    } catch (err) {
+      try {
+        ws.close();
+      } catch {}
+      state.cdp = null;
+      state.port = null;
+      state.sessions.clear();
+      state.agentTabs.clear();
+      state.active = null;
+      state.attachedMode = "sandbox";
+      state.hostTarget = null;
+      log(`host-first: finishAttach failed for ${spec.appName}: ${(err && err.message) || err}`);
+    }
+  }
+  if (pendingApprovalError) throw pendingApprovalError;
+  return null;
+}
+
+/** 检查是否存在非 quiet-display 沙盒的日常 Chromium 浏览器正在运行。 */
+async function findRunningEverydayChromium() {
+  try {
+    const running = await detectRunningHostBrowsers();
+    const st = readQuietState();
+    const sandboxPid = Number(st?.chromePid || 0);
+    return running.filter((b) => {
+      if (b.kind !== "chromium") return false;
+      const pids = Array.isArray(b.pids) ? b.pids.map(Number) : [];
+      if (!pids.length) return true;
+      return sandboxPid > 0 ? pids.some((p) => p !== sandboxPid) : true;
+    });
+  } catch {
+    return [];
+  }
+}
+
+/** 公共收尾：接好事件、发现 target。日常浏览器复用模式与沙盒模式都走这里。 */
 async function finishAttach(ws) {
   const cdp = new CDP(ws);
   state.cdp = cdp;
   state.sessions.clear();
+  state.agentTabs.clear();
   state.active = null;
 
     cdp.on(async (msg) => {
@@ -332,19 +451,38 @@ async function finishAttach(ws) {
         state.cdp = null;
         state.port = null;
         state.sessions.clear();
+        state.agentTabs.clear();
         state.active = null;
+        state.attachedMode = "sandbox";
+        state.hostTarget = null;
         return;
       }
       if (msg.method === "Target.targetCreated" || msg.method === "Target.targetInfoChanged") {
         const t = msg.params && msg.params.targetInfo;
         if (t && isInternalModalDialogUrl(t.url)) {
           state.sessions.delete(t.targetId);
+          state.agentTabs.delete(t.targetId);
           if (state.active === t.targetId) state.active = null;
           dismissBuiltinBrowserDialogs().catch(() => {});
           return;
         }
         if (isUsablePageTarget(t)) {
-          await attach(t.targetId, msg.method === "Target.targetCreated");
+          const isCreated = msg.method === "Target.targetCreated";
+          if (state.attachedMode === "host-cdp") {
+            const openedByAgent = Boolean(t.openerId && state.agentTabs.has(t.openerId));
+            const hasForeignOpener = Boolean(t.openerId && !state.agentTabs.has(t.openerId));
+            const shouldClaimNewTab =
+              isCreated &&
+              (openedByAgent || (!hasForeignOpener && Date.now() <= state.expectNewTabUntilMs));
+            if (shouldClaimNewTab) {
+              state.agentTabs.add(t.targetId);
+              await attach(t.targetId, true);
+            } else if (state.agentTabs.has(t.targetId)) {
+              await attach(t.targetId, false);
+            }
+          } else {
+            await attach(t.targetId, isCreated);
+          }
         }
         return;
       }
@@ -352,6 +490,7 @@ async function finishAttach(ws) {
         const id = msg.params && msg.params.targetId;
         if (id) {
           state.sessions.delete(id);
+          state.agentTabs.delete(id);
           if (state.active === id) state.active = null;
         }
         return;
@@ -373,6 +512,13 @@ async function finishAttach(ws) {
     const { targetInfos } = await cdp.send("Target.getTargets");
     dismissBuiltinBrowserDialogs().catch(() => {});
     const pages = (targetInfos || []).filter(isUsablePageTarget);
+    if (state.attachedMode === "host-cdp") {
+      // 复用日常浏览器时采用懒附着与专属后台标签页策略：绝不惊动或篡改用户已打开的个人标签页。
+      // 用户可通过 tabs(list) 查看全部标签，并通过 tabs(switch) 或 attach_host_browser(url_match) 显式选中。
+      log(`attached to everyday host browser (${state.hostTarget?.appName || "Chromium"}, ${pages.length} existing tabs untouched)`);
+      return cdp;
+    }
+
     for (const t of pages) await attach(t.targetId, false);
     if (pages[0]) state.active = pages[0].targetId;
 
@@ -392,7 +538,38 @@ async function ensureBrowser() {
   if (state.starting) return state.starting;
 
   state.starting = (async () => {
-    // 静默模式：优先挂在 quietchrome 已经建好的虚拟屏 Chrome 上。
+    // 1. 默认 host-first 模式：优先复用用户正在运行的日常 Chrome/Edge/Brave，绝不无故双开第二个浏览器实例。
+    const preferHost =
+      !state.explicitSandbox &&
+      (BROWSER_MODE === "host-first" || BROWSER_MODE === "host" || BROWSER_MODE === "auto");
+    if (preferHost) {
+      const hostCdp = await tryAttachAutoHostBrowser();
+      if (hostCdp) return hostCdp;
+      if (BROWSER_MODE === "host") {
+        throw new Error(
+          `HOST_DEBUG_SETUP_REQUIRED: 未检测到已开启本地远程调试的日常浏览器。${HOST_DEBUG_HINT}`
+        );
+      }
+      // 防双开保护：若用户日常 Chrome/Edge/Brave 已在运行但未开启远程调试，且尚未有已存活的沙盒浏览器，
+      // 不静默再启动第二个 Chrome，而是引导开启 1 键远程调试或显式切入 sandbox。
+      const existingQuietPort = QUIET ? quietChromePort() : null;
+      const existingQuietAlive = existingQuietPort ? await portAlive(existingQuietPort) : false;
+      if (!existingQuietAlive) {
+        const everydayRunning = await findRunningEverydayChromium();
+        if (everydayRunning.length > 0) {
+          const names = everydayRunning.map((b) => b.appName).join(" / ");
+          throw new Error(
+            `HOST_DEBUG_SETUP_REQUIRED: 检测到你的日常浏览器（${names}）已在运行但未开启本地远程调试。为避免重复打开两个浏览器窗口，${HOST_DEBUG_HINT}`
+          );
+        }
+      }
+      log("host-first: no everyday Chromium running with CDP, falling back to quiet sandbox");
+    }
+
+    state.attachedMode = "sandbox";
+    state.hostTarget = null;
+
+    // 2. 沙盒静默模式：挂在 quietchrome 已经建好的虚拟屏 Chrome/Edge 上。
     // 只负责拿到 wsUrl，后面的 handler / target 发现走同一条公共路径。
     if (QUIET) {
       let qp = quietChromePort();
@@ -563,7 +740,7 @@ async function attach(targetId, makeActive) {
       try {
         await cdp.send("Page.setWebLifecycleState", { state: "active" }, sessionId);
       } catch {}
-      if (makeActive || !state.active) state.active = targetId;
+      if (makeActive || (state.attachedMode === "sandbox" && !state.active)) state.active = targetId;
       return sessionId;
     } catch (e) {
       log("attach failed", targetId, e.message);
@@ -594,6 +771,23 @@ async function activeSession() {
     for (const [targetId] of state.sessions) {
       if (!liveIds.has(targetId)) state.sessions.delete(targetId);
     }
+    for (const targetId of [...state.agentTabs]) {
+      if (!liveIds.has(targetId)) state.agentTabs.delete(targetId);
+    }
+    if (state.attachedMode === "host-cdp") {
+      // 复用日常浏览器时只恢复 AI 自己创建或显式选中的标签页，绝不抢占用户正在浏览的个人标签页。
+      for (const t of live) {
+        if (!state.agentTabs.has(t.targetId)) continue;
+        const sid = await attach(t.targetId, true);
+        if (sid) return sid;
+      }
+      markExpectNewTab(3000);
+      const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", background: true });
+      state.agentTabs.add(targetId);
+      const s = await attach(targetId, true);
+      if (!s) throw new Error("could not open a background tab in host browser");
+      return s;
+    }
     for (const t of live) {
       const sid = await attach(t.targetId, false);
       if (sid) {
@@ -603,11 +797,15 @@ async function activeSession() {
     }
   } catch {}
 
-  for (const [targetId] of state.sessions) {
-    state.active = targetId;
-    return state.sessions.get(targetId);
+  if (state.attachedMode === "sandbox") {
+    for (const [targetId] of state.sessions) {
+      state.active = targetId;
+      return state.sessions.get(targetId);
+    }
   }
+  markExpectNewTab(3000);
   const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", background: true });
+  state.agentTabs.add(targetId);
   const s = await attach(targetId, true);
   if (!s) throw new Error("could not open a browser tab");
   return s;
@@ -1646,14 +1844,14 @@ const TOOLS = [
   {
     name: "attach_host_browser",
     description:
-      "Explicitly switch between default isolated sandbox mode (`mode:'sandbox'`) and attaching to your everyday running host browser (`mode:'host'`). When a local CDP endpoint is active (e.g. Chrome `DevToolsActivePort` or explicit `cdp_port`), hot-attaches full trusted CDP tools (`snapshot`/`click`/`scroll`/`drag`); otherwise binds silent zero-restart Apple Events mode (`host_eval`) without touching your running browser.",
+      "Switch between reusing your everyday running host browser (`mode:'host'`, default auto-attached when local remote debugging is enabled so no duplicate Chrome is spawned) and isolated virtual-display sandbox mode (`mode:'sandbox'`). When attaching with `mode:'host'` and a local CDP endpoint is active (e.g. Chrome `DevToolsActivePort` or explicit `cdp_port`), hot-attaches full trusted CDP tools (`snapshot`/`click`/`scroll`/`drag`) using dedicated background tabs without hijacking your open tabs; otherwise binds silent zero-restart Apple Events mode (`host_eval`) on macOS.",
     inputSchema: {
       type: "object",
       properties: {
         mode: {
           type: "string",
           enum: ["sandbox", "host"],
-          description: "sandbox (default isolated quiet-display browser) | host (explicitly attach to everyday browser)",
+          description: "host (reuse everyday browser via local CDP/Apple Events) | sandbox (isolated quiet-display browser)",
         },
         browser: {
           type: "string",
@@ -1760,6 +1958,7 @@ async function executeClick(args) {
   const preferBackground = args.foreground !== true;
   if (!info || !info.ok) {
     if (info && info.reason === "zero_rect" && cleanRef) {
+      markExpectNewTab(3500);
       armActionShield("cdp_click_fallback", 2200);
       const fallback = await run(pageClick, cleanRef, preferBackground, IS_WIN);
       armActionShield("cdp_click_post", 1200);
@@ -1796,6 +1995,7 @@ async function executeClick(args) {
   // routing Chromium natively to NEW_BACKGROUND_TAB so BrowserWindow::Show() is never called.
   const cdpModifiers = useBackgroundModifier ? (IS_WIN ? 2 : 4) : 0;
 
+  markExpectNewTab(3500);
   armActionShield(useBackgroundModifier ? "cdp_click_bg_tab" : "cdp_click", 2200);
 
   if (info.occluded && cleanRef && btn === "left" && clicks === 1) {
@@ -2246,7 +2446,8 @@ async function callTool(name, args = {}) {
     });
     return json({
       ...res,
-      currentMode: state.attachedMode || "sandbox",
+      configuredMode: BROWSER_MODE,
+      currentMode: state.cdp ? state.attachedMode : "idle",
       hostTarget: state.hostTarget || null,
     });
   }
@@ -2261,14 +2462,16 @@ async function callTool(name, args = {}) {
         state.cdp = null;
         state.port = null;
         state.sessions.clear();
+        state.agentTabs.clear();
         state.active = null;
       }
+      state.explicitSandbox = true;
       state.attachedMode = "sandbox";
       state.hostTarget = null;
       return json({
         ok: true,
         mode: "sandbox",
-        message: "Returned to default isolated sandbox quiet-browser mode (host browser untouched).",
+        message: "Switched to isolated sandbox quiet-browser mode (host browser untouched).",
       });
     }
 
@@ -2276,6 +2479,7 @@ async function callTool(name, args = {}) {
       throw new Error(`Invalid mode '${mode}' (expected 'sandbox' or 'host')`);
     }
 
+    state.explicitSandbox = false;
     const bid = normalizeBrowserId(args.browser || "chrome");
     const spec = HOST_BROWSERS[bid];
     if (!spec) {
@@ -2289,35 +2493,50 @@ async function callTool(name, args = {}) {
     // 1. Check if full trusted local CDP is already available on the host browser
     const cdp = await probeHostCdp(spec, httpJson, args.cdp_port || null);
     if (cdp && cdp.wsUrl) {
-      if (state.cdp) {
+      const alreadyAttached =
+        state.attachedMode === "host-cdp" &&
+        state.cdp &&
+        state.hostTarget &&
+        state.hostTarget.browser === bid &&
+        Number(state.port) === Number(cdp.port);
+
+      if (!alreadyAttached) {
+        if (state.cdp) {
+          try {
+            state.cdp.ws.close();
+          } catch {}
+        }
+        const ws = connectWs(cdp.wsUrl, { timeoutMs: 25000 });
+        await ws.ready;
+        state.port = cdp.port;
+        state.proc = null; // Never own or terminate user's everyday browser process
+        const prevMode = state.attachedMode;
+        state.attachedMode = "host-cdp";
+        state.hostTarget = {
+          browser: bid,
+          appName: spec.appName,
+          transport: "cdp",
+          cdpPort: cdp.port,
+          cdpSource: cdp.source,
+        };
         try {
-          state.cdp.ws.close();
-        } catch {}
+          await finishAttach(ws);
+        } catch (err) {
+          try {
+            ws.close();
+          } catch {}
+          state.attachedMode = prevMode;
+          state.hostTarget = null;
+          throw err;
+        }
       }
-      const ws = await connectWs(cdp.wsUrl, 5000);
-      state.port = cdp.port;
-      state.proc = null; // Never own or terminate user's everyday browser process
-      const prevMode = state.attachedMode;
-      state.attachedMode = "host-cdp";
-      try {
-        await finishAttach(ws);
-      } catch (err) {
-        state.attachedMode = prevMode;
-        throw err;
-      }
-      state.hostTarget = {
-        browser: bid,
-        appName: spec.appName,
-        transport: "cdp",
-        cdpPort: cdp.port,
-        cdpSource: cdp.source,
-      };
       const tabs = await listTabs();
       let selectedTab = null;
       if (args.url_match) {
         const needle = String(args.url_match).toLowerCase();
         const hit = tabs.find((t) => String(t.url || "").toLowerCase().includes(needle));
         if (hit) {
+          state.agentTabs.add(hit.targetId);
           await attach(hit.targetId, true);
           selectedTab = { title: hit.title, url: hit.url };
         }
@@ -2328,9 +2547,10 @@ async function callTool(name, args = {}) {
         browser: bid,
         cdpPort: cdp.port,
         cdpSource: cdp.source,
+        reusedConnection: alreadyAttached,
         tabsCount: tabs.length,
         selectedTab,
-        message: `Hot-attached full trusted CDP to running ${spec.appName} (port ${cdp.port}). Standard snapshot/click/scroll/drag tools now target your host browser; call attach_host_browser(mode:'sandbox') to detach safely.`,
+        message: `Hot-attached full trusted CDP to running ${spec.appName} (port ${cdp.port}). Standard navigate/snapshot/click/scroll/drag tools reuse your everyday browser via dedicated background tabs; call attach_host_browser(mode:'sandbox') to switch to isolated sandbox.`,
       });
     }
 
@@ -2428,6 +2648,7 @@ async function callTool(name, args = {}) {
     }
     case "press": {
       const key = String(args.key || "Enter");
+      markExpectNewTab(3000);
       armActionShield("cdp_press", 1800);
       emitPiPBrowserEvent("press", `按键 ${key}`).catch(() => {});
       const spec = KEY_SPEC[key];
@@ -2482,6 +2703,7 @@ async function callTool(name, args = {}) {
       return text(`timeout: selector not found within ${seconds}s: ${args.selector}`);
     }
     case "eval": {
+      markExpectNewTab(3000);
       armActionShield("cdp_eval", 1800);
       const v = await evaluate(String(args.code || ""));
       return text(typeof v === "string" ? v : JSON.stringify(v, null, 2));
@@ -2498,11 +2720,18 @@ async function callTool(name, args = {}) {
       const tabs = await listTabs();
       if (action === "list")
         return json(
-          tabs.map((t, i) => ({ index: i, title: t.title, url: t.url, active: t.targetId === state.active })),
+          tabs.map((t, i) => ({
+            index: i,
+            title: t.title,
+            url: t.url,
+            active: t.targetId === state.active,
+            agentTab: state.agentTabs.has(t.targetId),
+          })),
         );
       if (action === "switch") {
         const t = tabs[Number(args.index || 0)];
         if (!t) throw new Error(`no tab at index ${args.index}`);
+        state.agentTabs.add(t.targetId);
         const sid = await attach(t.targetId, true);
         if (!sid) throw new Error("could not switch to that tab");
         await sleep(250);
@@ -2510,8 +2739,10 @@ async function callTool(name, args = {}) {
       }
       if (action === "new") {
         const url = String(args.url || "about:blank");
+        markExpectNewTab(3500);
         armActionShield("cdp_tab_new", 1800);
         const { targetId } = await state.cdp.send("Target.createTarget", { url, background: true });
+        state.agentTabs.add(targetId);
         await attach(targetId, true);
         await waitForLoad();
         return text(`opened ${url}`);
@@ -2521,6 +2752,7 @@ async function callTool(name, args = {}) {
         if (!t) throw new Error(`no tab at index ${args.index}`);
         await state.cdp.send("Target.closeTarget", { targetId: t.targetId });
         state.sessions.delete(t.targetId);
+        state.agentTabs.delete(t.targetId);
         if (state.active === t.targetId) state.active = null;
         return text(`closed tab ${args.index}`);
       }
@@ -2539,9 +2771,11 @@ async function callTool(name, args = {}) {
         state.cdp = null;
         state.port = null;
         state.sessions.clear();
+        state.agentTabs.clear();
         state.active = null;
         state.attachedMode = "sandbox";
         state.hostTarget = null;
+        state.explicitSandbox = false;
         return text("detached from host everyday browser safely (browser left running)");
       }
       try {
@@ -2561,7 +2795,9 @@ async function callTool(name, args = {}) {
       state.port = null;
       state.proc = null;
       state.sessions.clear();
+      state.agentTabs.clear();
       state.active = null;
+      state.explicitSandbox = false;
       return text("browser closed");
     }
     default:

@@ -1493,7 +1493,7 @@ const TOOLS = [
   {
     name: "quiet_start",
     description:
-      "Start or reuse the invisible headful Chrome/Edge in the isolation area (60fps, visibilityState=visible, zero pixels on physical screen, never steals focus). Switching `browser` stops the previous managed browser, cleans up its guard/PiP card, and launches the requested browser.",
+      "Start or reuse a SEPARATE isolated headful Chrome/Edge in the virtual-display sandbox (60fps, visibilityState=visible, zero pixels on physical screen, never steals focus). Do NOT call this for routine web tasks — use `quiet-browser` directly instead (which defaults to `host-first` mode and reuses the user's everyday browser in a background tab without opening a second Chrome). Only call `quiet_start` when an isolated sandbox browser profile is explicitly needed.",
     inputSchema: {
       type: "object",
       properties: {

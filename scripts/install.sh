@@ -81,6 +81,7 @@ cat > "$ROOT_DIR/mcp_config.json" <<EOF
         "${ROOT_DIR}/mcp/quiet-browser-mcp.mjs"
       ],
       "env": {
+        "PI_BROWSER_MODE": "host-first",
         "PI_BROWSER_HEADLESS": "0",
         "PI_BROWSER_QUIET": "1"
       }

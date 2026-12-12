@@ -437,7 +437,13 @@ export async function terminateProcess(pid, graceMs = 1000) {
  * 手写握手与帧编解码，四个 LTS 版本的运行行为一致。返回对象的 `ready` 在握手
  * 完成时 resolve、握手失败或超时 reject；`close()` 之后不会再留下定时器。
  */
-export function connectWs(url, { timeoutMs = 15000 } = {}) {
+export function connectWs(url, opts = {}) {
+  const timeoutMs =
+    typeof opts === "number" && Number.isFinite(opts) && opts > 0
+      ? opts
+      : Number(opts?.timeoutMs) > 0
+        ? Number(opts.timeoutMs)
+        : 15000;
   return new Rfc6455WebSocket(url, { timeoutMs });
 }
 

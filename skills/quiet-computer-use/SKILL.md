@@ -43,7 +43,7 @@ description: Zero-intrusion silent macOS & Windows Computer Use and invisible vi
 - **双保险铁律**：用户未主动要求隔离时默认不用 VM；遇到高风险任务或 MCP 返回 `NEEDS_ISOLATION_CONFIRMATION` 时，必须先向用户确认在宿主机继续（`control(action: "confirm_risk", decision: "host")`）还是切入 `quiet-vm` 强隔离。
 
 ### 5. 免扩展接管本机日常浏览器与 CLI / SDK
-- `quiet-browser` 提供 `host_tabs(browser?)`、`attach_host_browser(mode: "sandbox"|"host", ...)`、`host_eval(...)`（共 17 工具）：默认保持沙盒有头浏览器，仅在需要操作用户当前日常 Chrome / Edge / Brave / Safari 标签页时免扩展零抢焦感知或按需附着（绝不强行重启日常浏览器）。
+- `quiet-browser` 默认启用 `PI_BROWSER_MODE=host-first`（共 17 工具，含 `host_tabs(browser?)`、`attach_host_browser(mode: "host"|"sandbox", ...)`、`host_eval(...)`）：只要用户日常 Chrome / Edge / Brave 已开启 `chrome://inspect/#remote-debugging` 本地远程调试，即自动零抢焦复用该浏览器并在**独立后台标签页**中执行任务（彻底避免双开两个 Chrome、绝不篡改用户现有标签页、绝不强行重启或关闭日常浏览器）；未开启时平滑回退到 `quiet-display` 虚拟屏沙盒浏览器，也可随时用 `attach_host_browser(mode: "sandbox")` 切回隔离沙盒。
 - 根目录提供统一 CLI（`cli/quiet-cli` / `cli/quiet-cli.cmd`，支持 `export-config --target mcp|claude-code|cursor|codex|windsurf|antigravity`）与零外部依赖 Python SDK（`sdk/python`）及 TypeScript/ESM SDK（`sdk/ts`）。
 
 ### 2. `quiet-display`（虚拟显示器 / 离屏安全沙盒 + 零置顶启动与原子重启，8 工具）
@@ -56,8 +56,8 @@ description: Zero-intrusion silent macOS & Windows Computer Use and invisible vi
   - `quiet_restart_app(target, confine?, args?, graceMs?)`：原子零置顶静默重启任意应用（支持名称 / PID / macOS BundleID / 可执行路径），先解析路径/优雅退出旧实例，再无焦点冷启动并重新挂载守护，彻底杜绝重启跳到最顶层抢焦点！
   - `quiet_confine_app(target)` / `quiet_release_app(target)`：将已运行应用关入隔离区（清除暂停标记），或解除守护安全移回主屏。
 
-### 3. `quiet-browser`（沙盒常驻有头 Chrome / Edge 可信 CDP 控制 + 日常浏览器附着，17 工具）
-自动挂载 `quiet-display` 维护的有头 Chrome 或 Edge（`visibilityState = "visible"`，60fps 全速渲染，无 headless 指纹，自动压制 Edge 隐式登录弹窗，主屏 0 像素打扰）：
+### 3. `quiet-browser`（默认复用日常浏览器 + 沙盒降级可信 CDP 控制，17 工具）
+默认 `PI_BROWSER_MODE=host-first`：优先复用用户日常 Chrome / Edge / Brave（在专属后台标签页静默执行，不双开浏览器、不篡改用户标签页）；未开启远程调试或显式切到 `sandbox` 时自动回退到 `quiet-display` 维护的虚拟屏有头 Chrome 或 Edge（`visibilityState = "visible"`，60fps 全速渲染，无 headless 指纹，主屏 0 像素打扰）：
 - 标准工作流：`navigate` -> `snapshot`（获取 `@e1, @e2...`）-> `click`（可信 CDP 点击 + 5 点防遮挡校验，支持坐标、左/中/右键与双击） / `type` / `press` / `scroll`（容器感知可信 CDP `mouseWheel`，SPA 内嵌面板直接生效） / `drag`（可信 CDP 缓动按住拖拽） / `screenshot`（原生 CDP `Page.captureScreenshot`，支持 `full_page`） / `batch`（最多 50 步串联与 `$var` 绑定） / `eval` / `back` / `tabs` / `wait` / `quit`。
 
 ## 二、典型使用范式
@@ -67,6 +67,6 @@ description: Zero-intrusion silent macOS & Windows Computer Use and invisible vi
    - **WPS Office / PDF / 长文档视觉翻页铁律**：严禁反复点击微小滚动条箭头！直接调 `scroll(pid, direction: "down", pages: 1)`（PPT/PDF 严格按页跳转传 `mode: "page_key"`），再 `shot` 检查渲染效果。
    - **启动或重启桌面应用**：必须调用 `quiet_launch_app` / `quiet_restart_app`，严禁手工 `kill` + 直接拉起导致窗口抢焦点置顶。
 2. **后台运行浏览器**
-   - 先调 `quiet_start`（可选 `browser: "chrome" | "edge" | "auto"`），再用 `quiet-browser` 操作页面；需要保存高保真整页视觉快照时直接调 `screenshot(full_page: true)`。
+   - 常规网页自动化**直接调用 `quiet-browser`**（默认复用用户日常 Chrome/Edge 的独立后台标签页，无需先调 `quiet_start`，避免双开浏览器）；仅当需要全新隔离配置或未开启远程调试时才按需使用 `quiet_start` / `attach_host_browser(mode: "sandbox")`。需要保存高保真整页视觉快照时直接调 `screenshot(full_page: true)`。
 3. **首次权限引导（macOS）**
    - 若 `quiet-mac` 的 `info` 显示 `accessibility: NOT granted`，调用 `info(prompt: true)` 弹出系统指引，在「系统设置 -> 隐私与安全性 -> 辅助功能 / 屏幕录制」勾选宿主应用即可实时生效。

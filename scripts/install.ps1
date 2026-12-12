@@ -72,6 +72,7 @@ $config = [ordered]@{
             command = $NodeExe
             args = @((Join-Path $RootDir "mcp\quiet-browser-mcp.mjs"))
             env = [ordered]@{
+                PI_BROWSER_MODE = "host-first"
                 PI_BROWSER_HEADLESS = "0"
                 PI_BROWSER_QUIET = "1"
             }
