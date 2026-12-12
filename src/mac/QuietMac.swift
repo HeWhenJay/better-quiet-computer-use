@@ -403,6 +403,7 @@ final class QuietDesktopFocusGuard {
     let targetBundleId: String
     let reason: String
     let alreadyFrontmost: Bool
+    let wasPausedBeforeAction: Bool
     let beforeFrontPid: pid_t
     let beforeFocusedWindowAX: AXUIElement?
     private var finished = false
@@ -412,6 +413,7 @@ final class QuietDesktopFocusGuard {
         targetBundleId: String,
         reason: String,
         alreadyFrontmost: Bool,
+        wasPausedBeforeAction: Bool,
         beforeFrontPid: pid_t,
         beforeFocusedWindowAX: AXUIElement?
     ) {
@@ -419,6 +421,7 @@ final class QuietDesktopFocusGuard {
         self.targetBundleId = targetBundleId
         self.reason = reason
         self.alreadyFrontmost = alreadyFrontmost
+        self.wasPausedBeforeAction = wasPausedBeforeAction
         self.beforeFrontPid = beforeFrontPid
         self.beforeFocusedWindowAX = beforeFocusedWindowAX
     }
@@ -476,7 +479,7 @@ final class QuietDesktopFocusGuard {
             if let mouseLoc = CGEvent(source: nil)?.location {
                 if mouseLoc.y <= 38.0 { return true }
                 if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
-                    let owners: Set<String> = ["Dock", "Spotlight", "SystemUIServer", "Control Center"]
+                    let owners: Set<String> = ["Dock", "Spotlight", "SystemUIServer", "Control Center", "quiet-cursor"]
                     for info in list {
                         guard let owner = info[kCGWindowOwnerName as String] as? String, owners.contains(owner) else { continue }
                         let layer = info[kCGWindowLayer as String] as? Int ?? -1
@@ -514,7 +517,8 @@ final class QuietDesktopFocusGuard {
     ) -> QuietDesktopFocusGuard {
         let targetApp = targetPid > 0 ? NSRunningApplication(processIdentifier: targetPid) : nil
         let bundleId = targetApp?.bundleIdentifier ?? ""
-        if targetPid > 0 {
+        let userPausedOnMain = targetPid > 0 && FileManager.default.fileExists(atPath: "/tmp/quiet-win-pause-\(getuid())-\(targetPid)")
+        if targetPid > 0 && !userPausedOnMain {
             writeActionShield(pid: targetPid, bundleId: bundleId, durationMs: shieldMs, reason: reason)
         }
         let frontPid = liveFrontmostPid()
@@ -535,6 +539,7 @@ final class QuietDesktopFocusGuard {
             targetBundleId: bundleId,
             reason: reason,
             alreadyFrontmost: alreadyFront,
+            wasPausedBeforeAction: userPausedOnMain,
             beforeFrontPid: alreadyFront ? 0 : frontPid,
             beforeFocusedWindowAX: focusedWin
         )
@@ -560,10 +565,13 @@ final class QuietDesktopFocusGuard {
     func finish(settleMs: Int = 220) {
         if finished { return }
         finished = true
-        if targetPid > 0 {
+        let pausePath = "/tmp/quiet-win-pause-\(getuid())-\(targetPid)"
+        let userPausedNow = targetPid > 0 && FileManager.default.fileExists(atPath: pausePath)
+        let userJustRecalled = !wasPausedBeforeAction && userPausedNow
+        if targetPid > 0 && !userPausedNow {
             Self.writeActionShield(pid: targetPid, bundleId: targetBundleId, durationMs: 1100, reason: reason + "_post")
         }
-        guard !alreadyFrontmost, beforeFrontPid > 0, targetPid > 0, settleMs > 0 else { return }
+        guard !userJustRecalled, !alreadyFrontmost, beforeFrontPid > 0, targetPid > 0, settleMs > 0 else { return }
 
         let start = Self.nowMs()
         let maxTotalMs: Int64 = 560
@@ -571,6 +579,9 @@ final class QuietDesktopFocusGuard {
         var restoredCount = 0
 
         while Self.nowMs() < deadline && (Self.nowMs() - start) < maxTotalMs {
+            if !wasPausedBeforeAction && FileManager.default.fileExists(atPath: pausePath) {
+                break
+            }
             if Self.liveFrontmostPid() == targetPid {
                 if Self.isGenuineUserSwitchGestureHID() {
                     break

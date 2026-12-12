@@ -96,6 +96,7 @@ namespace QuietComputerUse.Common
         public const int MK_MBUTTON = 0x0010;
         public const int WHEEL_DELTA = 120;
 
+        public const int VK_LBUTTON = 0x01;
         public const int VK_TAB = 0x09;
         public const int VK_RETURN = 0x0D;
         public const int VK_SHIFT = 0x10;

@@ -39,6 +39,7 @@ namespace QuietComputerUse.WindowSandbox
         {
             private readonly Dictionary<long, bool> _prevForeground = new Dictionary<long, bool>();
             private readonly Dictionary<long, bool> _prevIconic = new Dictionary<long, bool>();
+            private readonly HashSet<long> _knownConfinedHwnds = new HashSet<long>();
             private bool _hasSeenNonTargetForeground;
             private bool _wasPaused;
             private DateTime _graceBaselineUtc = DateTime.UtcNow;
@@ -137,6 +138,124 @@ namespace QuietComputerUse.WindowSandbox
                 }
 
                 return false;
+            }
+
+            public int DetectUserManualMoveOutOfSandbox(List<IntPtr> windows, SandboxBounds bounds, out IntPtr movedHwnd)
+            {
+                movedHwnd = IntPtr.Zero;
+                if (windows == null || windows.Count == 0 || bounds == null || _knownConfinedHwnds.Count == 0)
+                {
+                    return 0;
+                }
+
+                bool leftDown = (Win32Native.GetAsyncKeyState(Win32Native.VK_LBUTTON) & 0x8000) != 0;
+                uint idleMs = uint.MaxValue;
+                Win32Native.LASTINPUTINFO lii = new Win32Native.LASTINPUTINFO();
+                lii.cbSize = (uint)Marshal.SizeOf(typeof(Win32Native.LASTINPUTINFO));
+                if (Win32Native.GetLastInputInfo(ref lii))
+                {
+                    idleMs = unchecked(Win32Native.GetTickCount() - lii.dwTime);
+                }
+
+                bool recentPhysical = leftDown || idleMs <= 1350;
+                bool recentShellSwitch = _lastShellSwitchUtc != DateTime.MinValue
+                    && (DateTime.UtcNow - _lastShellSwitchUtc).TotalMilliseconds < 2500;
+                if (!recentPhysical && !recentShellSwitch)
+                {
+                    return 0;
+                }
+
+                Win32Native.POINT cursorPt;
+                bool hasCursor = Win32Native.GetCursorPos(out cursorPt);
+                IntPtr topAtCursor = IntPtr.Zero;
+                if (hasCursor)
+                {
+                    IntPtr rawHit = Win32Native.WindowFromPoint(cursorPt);
+                    if (rawHit != IntPtr.Zero)
+                    {
+                        IntPtr rootHit = Win32Native.GetAncestor(rawHit, Win32Native.GA_ROOT);
+                        topAtCursor = rootHit != IntPtr.Zero ? rootHit : rawHit;
+                    }
+                }
+                IntPtr fgHwnd = Win32Native.GetForegroundWindow();
+                List<ScreenInfo> screens = DisplayTopology.GetScreens();
+
+                bool sawDragging = false;
+                for (int i = 0; i < windows.Count; i++)
+                {
+                    IntPtr hWnd = windows[i];
+                    if (!Win32Native.IsWindow(hWnd) || Win32Native.IsIconic(hWnd))
+                    {
+                        continue;
+                    }
+                    long key = hWnd.ToInt64();
+                    if (!_knownConfinedHwnds.Contains(key))
+                    {
+                        continue;
+                    }
+
+                    Win32Native.RECT rect;
+                    if (!Win32Native.GetWindowRect(hWnd, out rect))
+                    {
+                        continue;
+                    }
+
+                    int probeX = rect.Left + 8;
+                    int probeY = rect.Top + 8;
+                    bool insideSandbox = probeX >= bounds.X && probeX < (bounds.X + bounds.Width)
+                        && probeY >= bounds.Y && probeY < (bounds.Y + bounds.Height);
+                    if (insideSandbox)
+                    {
+                        continue;
+                    }
+
+                    bool cursorNearWindow = hasCursor
+                        && cursorPt.X >= (rect.Left - 36) && cursorPt.X <= (rect.Right + 36)
+                        && cursorPt.Y >= (rect.Top - 36) && cursorPt.Y <= (rect.Bottom + 36);
+                    bool userOwnsTargetUnderCursor = cursorNearWindow && (topAtCursor == hWnd || fgHwnd == hWnd);
+                    bool onPhysical = IntersectsPhysicalScreen(rect, screens);
+
+                    if (leftDown && (userOwnsTargetUnderCursor || recentShellSwitch))
+                    {
+                        sawDragging = true;
+                    }
+                    else if (onPhysical && ((recentPhysical && userOwnsTargetUnderCursor) || recentShellSwitch))
+                    {
+                        movedHwnd = hWnd;
+                        return 2;
+                    }
+                }
+
+                return sawDragging ? 1 : 0;
+            }
+
+            public void RecordConfinedWindows(List<IntPtr> windows, SandboxBounds bounds)
+            {
+                if (windows == null || bounds == null)
+                {
+                    return;
+                }
+                for (int i = 0; i < windows.Count; i++)
+                {
+                    IntPtr hWnd = windows[i];
+                    if (!Win32Native.IsWindow(hWnd))
+                    {
+                        continue;
+                    }
+                    Win32Native.RECT rect;
+                    if (!Win32Native.GetWindowRect(hWnd, out rect))
+                    {
+                        continue;
+                    }
+                    int probeX = rect.Left + 8;
+                    int probeY = rect.Top + 8;
+                    bool insideSandbox = probeX >= bounds.X && probeX < (bounds.X + bounds.Width)
+                        && probeY >= bounds.Y && probeY < (bounds.Y + bounds.Height);
+                    if (insideSandbox)
+                    {
+                        _knownConfinedHwnds.Add(hWnd.ToInt64());
+                    }
+                }
             }
 
             public IntPtr DetectRecallWindow(List<IntPtr> windows, int primaryPid, out IntPtr suppressedSelfActivationHwnd)
@@ -272,7 +391,8 @@ namespace QuietComputerUse.WindowSandbox
                     {
                         using (Process proc = Process.GetProcessById((int)pid))
                         {
-                            if (string.Equals(proc.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase))
+                            if (string.Equals(proc.ProcessName, "explorer", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(proc.ProcessName, "quiet-cursor", StringComparison.OrdinalIgnoreCase))
                             {
                                 return true;
                             }
@@ -290,6 +410,7 @@ namespace QuietComputerUse.WindowSandbox
             {
                 _prevForeground.Clear();
                 _prevIconic.Clear();
+                _knownConfinedHwnds.Clear();
                 _hasSeenNonTargetForeground = false;
             }
 
@@ -857,6 +978,27 @@ namespace QuietComputerUse.WindowSandbox
         {
             edgeTracker.OnUnpausedTick(res.Windows.Count);
 
+            if (!edgeTracker.IsInGracePeriod())
+            {
+                IntPtr userMovedHwnd;
+                int moveState = edgeTracker.DetectUserManualMoveOutOfSandbox(res.Windows, bounds, out userMovedHwnd);
+                if (moveState == 1)
+                {
+                    // User is actively dragging the window out with the physical mouse -> yield without tug-of-war
+                    return;
+                }
+                if (moveState == 2 && userMovedHwnd != IntPtr.Zero)
+                {
+                    int dragPid = res.PrimaryPid > 0 ? res.PrimaryPid : GetWindowProcessId(userMovedHwnd);
+                    long dragWid = userMovedHwnd.ToInt64();
+                    IpcPaths.WritePauseMarker(rawTarget, dragPid, dragWid, "user_drag_recall");
+                    RestoreSandboxHiddenPopups(res, sandboxHiddenPopups);
+                    NotifyPipRecalledAsync(dragPid, dragWid);
+                    edgeTracker.MarkPaused();
+                    return;
+                }
+            }
+
             IntPtr suppressedHwnd;
             IntPtr recalledHwnd = edgeTracker.DetectRecallWindow(res.Windows, res.PrimaryPid, out suppressedHwnd);
             if (suppressedHwnd != IntPtr.Zero)
@@ -889,6 +1031,7 @@ namespace QuietComputerUse.WindowSandbox
                 MoveWindowInto(res.Windows[i], bounds, out winErr);
             }
 
+            edgeTracker.RecordConfinedWindows(res.Windows, bounds);
             ConfineOwnedPopups(res, bounds, sandboxHiddenPopups);
             edgeTracker.UpdateSnapshot(res.Windows);
         }

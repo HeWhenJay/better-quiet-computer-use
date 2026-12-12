@@ -73,6 +73,10 @@ static void markPauseForPid(pid_t pid, NSString *reason) {
     }
 }
 
+static BOOL isPausedForPid(pid_t pid) {
+    return [[NSFileManager defaultManager] fileExistsAtPath:pauseMarkerPathForPid(pid)];
+}
+
 static BOOL isParkedForPid(pid_t pid) {
     return [[NSFileManager defaultManager] fileExistsAtPath:parkedMarkerPathForPid(pid)];
 }
@@ -156,7 +160,8 @@ static BOOL isQuartzPointInSystemSwitcher(CGPoint qPt) {
         if (![owner isEqualToString:@"Dock"] &&
             ![owner isEqualToString:@"Spotlight"] &&
             ![owner isEqualToString:@"SystemUIServer"] &&
-            ![owner isEqualToString:@"Control Center"]) {
+            ![owner isEqualToString:@"Control Center"] &&
+            ![owner isEqualToString:@"quiet-cursor"]) {
             continue;
         }
         NSNumber *layer = w[(NSString *)kCGWindowLayer];
@@ -549,6 +554,11 @@ int main(int argc, const char **argv) {
                         // Normal user app on physical screen -> remember as restore target and do nothing
                         if (!appHasWindowsStuckOnVirtual(pid, (CGDirectDisplayID)did)) {
                             lastUserFrontPid = pid;
+                            return;
+                        }
+
+                        // 用户已主动通过画中画/胶囊/Dock/手动拖拽将该应用召回主屏时，绝不再抢走焦点！
+                        if (isPausedForPid(pid)) {
                             return;
                         }
 

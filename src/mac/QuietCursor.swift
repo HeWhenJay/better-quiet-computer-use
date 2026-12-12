@@ -118,6 +118,21 @@ func launchGuardLeasePath(bundleId: String) -> String {
     return "/tmp/quiet-win-guard-\(getuid())/\(safe).json"
 }
 
+func clearActionShieldIfMatches(pid: Int, bundleId: String) {
+    let path = "/tmp/quiet-win-guard-\(getuid())/cdp-action-shield.json"
+    guard let data = FileManager.default.contents(atPath: path),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        return
+    }
+    let shieldPid = (obj["pid"] as? NSNumber)?.intValue ?? 0
+    let shieldBundle = (obj["bundleId"] as? String) ?? ""
+    if (shieldPid > 0 && shieldPid == pid)
+        || (!bundleId.isEmpty && !shieldBundle.isEmpty && shieldBundle == bundleId)
+        || (shieldPid <= 0 && shieldBundle.isEmpty) {
+        unlink(path)
+    }
+}
+
 func hasActiveLaunchGuardLease(bundleId: String) -> Bool {
     guard !bundleId.isEmpty else { return false }
     let path = launchGuardLeasePath(bundleId: bundleId)
@@ -1866,11 +1881,13 @@ final class OverlayController: NSObject {
             wasOnVirtualDisplay = true
         }
 
-        // Pause any running `quietwin watchdisp` guard BEFORE moving windows so it never pulls them back!
+        // Pause any running `quietwin watchdisp` guard & clear launch/action shields BEFORE moving or activating
+        // so watchdisp / vdisplay / QuietDesktopFocusGuard NEVER fight the user or pull the window back!
         clearParkedOnVirtual(pid: pid)
-        if wasOnVirtualDisplay {
-            markVirtualConfinementPaused(pid: pid, reason: "user jumped from PiP/capsule")
-        }
+        let targetBundle = runningApp.bundleIdentifier ?? ""
+        clearLaunchGuardLease(bundleId: targetBundle)
+        clearActionShieldIfMatches(pid: pid, bundleId: targetBundle)
+        markVirtualConfinementPaused(pid: pid, reason: wasOnVirtualDisplay ? "user jumped from PiP/capsule" : "user jumped to window")
 
         if runningApp.isHidden {
             runningApp.unhide()

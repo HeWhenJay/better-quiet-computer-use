@@ -227,7 +227,7 @@ enum QuietLaunchGuard {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
-        let owners: Set<String> = ["Dock", "Spotlight", "SystemUIServer", "Control Center"]
+        let owners: Set<String> = ["Dock", "Spotlight", "SystemUIServer", "Control Center", "quiet-cursor"]
         for info in list {
             guard let owner = info[kCGWindowOwnerName as String] as? String,
                   owners.contains(owner) else { continue }
@@ -1032,6 +1032,111 @@ func hasWindowInsideArea(_ pid: pid_t, area: CGRect) -> Bool {
     return false
 }
 
+func isRectIntersectingPhysicalScreen(_ rect: CGRect, virtualArea: CGRect) -> Bool {
+    guard rect.width >= 80, rect.height >= 60 else { return false }
+    var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+    var count: UInt32 = 0
+    if CGGetActiveDisplayList(32, &ids, &count) == .success && count > 0 {
+        for i in 0..<Int(count) {
+            let b = CGDisplayBounds(ids[i])
+            // Skip virtual display bounds matching the confined area
+            if abs(b.origin.x - virtualArea.origin.x) < 20 && abs(b.origin.y - virtualArea.origin.y) < 20 {
+                continue
+            }
+            let inter = b.intersection(rect)
+            if !inter.isNull && inter.width >= min(100, rect.width * 0.25) && inter.height >= min(70, rect.height * 0.25) {
+                return true
+            }
+        }
+        return false
+    }
+    let mainB = CGDisplayBounds(CGMainDisplayID())
+    let inter = mainB.intersection(rect)
+    return !inter.isNull && inter.width >= 80 && inter.height >= 60
+}
+
+enum UserManualMoveState {
+    case none
+    case activelyDragging
+    case movedToMainScreen
+}
+
+func topNormalWindowPidAt(_ pt: CGPoint) -> pid_t {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return 0
+    }
+    for info in list {
+        let layer = info[kCGWindowLayer as String] as? Int ?? -1
+        if layer != 0 { continue }
+        let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+        if alpha <= 0.05 { continue }
+        guard let b = info[kCGWindowBounds as String] as? [String: Double],
+              let owner = info[kCGWindowOwnerPID as String] as? Int32 else { continue }
+        let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+        if r.width >= 60 && r.height >= 40 && r.contains(pt) {
+            return owner
+        }
+    }
+    return 0
+}
+
+/// 检测用户是否正在用物理鼠标/调度中心（Mission Control）手动把受控窗口从虚拟屏拖回物理主屏。
+/// 仅针对曾经已被关入虚拟屏（knownConfinedWids）的已有窗口生效，且要求真实物理拖拽（leftMouseDragged）
+/// 与顶层命中或调度中心上下文，绝不误放后台 App 在别的窗口后面自发跳回主屏。
+func detectUserManualMoveOutOfVirtual(
+    pid: pid_t,
+    area: CGRect,
+    knownConfinedWids: inout Set<Int>,
+    recentSwitcherAtMs: Int64
+) -> UserManualMoveState {
+    let src = CGEventSourceStateID.hidSystemState
+    let leftButtonDown = CGEventSource.buttonState(src, button: .left)
+    let mouseDragAge = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseDragged)
+    let recentDrag = leftButtonDown ? (mouseDragAge < 0.65) : (mouseDragAge < 0.95)
+    let recentMissionControl = recentSwitcherAtMs > 0 && (QuietLaunchGuard.nowMs() - recentSwitcherAtMs) < 2500
+    let mouseLoc = CGEvent(source: nil)?.location
+    let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    let topPidAtCursor: pid_t = mouseLoc.map { topNormalWindowPidAt($0) } ?? 0
+
+    var currentInsideWids: Set<Int> = []
+    var sawDragging = false
+    var sawDroppedOnMain = false
+
+    for w in realWindows(pid) {
+        let wid = axWindowId(w)
+        guard let pt = axPoint(w, kAXPositionAttribute as String),
+              let sz = axSizeOf(w), sz.width >= 100, sz.height >= 70 else { continue }
+        let rect = CGRect(origin: pt, size: sz)
+        let insideArea = area.contains(CGPoint(x: pt.x + 8, y: pt.y + 8))
+        if insideArea {
+            if wid > 0 { currentInsideWids.insert(wid) }
+            continue
+        }
+
+        // Window is currently outside the virtual display area.
+        let wasConfined = (wid > 0) ? knownConfinedWids.contains(wid) : !knownConfinedWids.isEmpty
+        guard wasConfined else { continue }
+
+        let cursorOnWindow: Bool = {
+            guard let loc = mouseLoc else { return false }
+            return rect.insetBy(dx: -36, dy: -36).contains(loc)
+        }()
+        let userOwnsTargetUnderCursor = cursorOnWindow && (frontPid == pid || topPidAtCursor == pid)
+        let onPhysical = isRectIntersectingPhysicalScreen(rect, virtualArea: area)
+
+        if leftButtonDown && ((recentDrag && userOwnsTargetUnderCursor) || recentMissionControl) {
+            sawDragging = true
+        } else if onPhysical && ((recentDrag && userOwnsTargetUnderCursor) || recentMissionControl) {
+            sawDroppedOnMain = true
+        }
+    }
+
+    knownConfinedWids.formUnion(currentInsideWids)
+    if sawDragging { return .activelyDragging }
+    if sawDroppedOnMain { return .movedToMainScreen }
+    return .none
+}
+
 let PARK = CGPoint(x: 40000, y: -40000)
 
 func quieten(_ pid: pid_t, verbose: Bool = false) -> (Bool, Int) {
@@ -1375,6 +1480,11 @@ case "watchdisp":
             return
         }
 
+        // 用户已主动将窗口拉回主屏（点击画中画 / Dock / 胶囊 / 手动拖回）时，watchdisp 彻底让权，绝不再抢焦点或拉回虚拟屏！
+        if isPausedOnMain(actPid) {
+            return
+        }
+
         // Full-lifecycle Gate 1-4: suppress launch/restart, CDP action shield, and browser NEW_FOREGROUND_TAB /
         // window.open / window.focus() self-activations without a genuine physical user switch gesture.
         let decision = QuietLaunchGuard.evaluateRecallOnActivation(
@@ -1403,6 +1513,7 @@ case "watchdisp":
 
     out("confining pid=\(activePid) bundle=\(watchedBundleId) into \(Int(x)),\(Int(y)) \(Int(ww))x\(Int(hh)) (cross-PID respawn shield enabled)")
     var first = true
+    var knownConfinedWids: Set<Int> = []
     while true {
         let nowMs = QuietLaunchGuard.nowMs()
         // Resolve live PID across restarts if we have a bundleId
@@ -1412,6 +1523,7 @@ case "watchdisp":
                 activePid = respawned.processIdentifier
                 exitGraceUntilMs = 0
                 burstUntilMs = nowMs + 5000
+                knownConfinedWids.removeAll()
                 clearPausedOnMain(activePid)
                 armExitSource(for: activePid)
             } else if !watchedBundleId.isEmpty && (exitGraceUntilMs > nowMs || QuietLaunchGuard.readActiveLease(for: watchedBundleId) != nil) {
@@ -1436,10 +1548,38 @@ case "watchdisp":
             }
         }
 
+        // 铁律：一旦用户主动将窗口拉回主屏（写入 pause marker），watchdisp 立即停止干预，
+        // 绝不在 0.65s 后因手势窗口过期把用户正在主屏查看的窗口抢回虚拟屏！
+        if isPausedOnMain(activePid) {
+            if first { first = false }
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: steadyInterval))
+            continue
+        }
+
+        let hasLaunchLease = !watchedBundleId.isEmpty && QuietLaunchGuard.readActiveLease(for: watchedBundleId) != nil
         let hasActionShield = QuietLaunchGuard.readActiveActionShield(forPid: activePid, bundleId: watchedBundleId) != nil
-        let inShield = (!watchedBundleId.isEmpty && QuietLaunchGuard.readActiveLease(for: watchedBundleId) != nil)
-            || hasActionShield
-            || (nowMs < burstUntilMs)
+        let inShield = hasLaunchLease || hasActionShield || (nowMs < burstUntilMs)
+
+        // 检测用户用物理鼠标/调度中心手动拖出虚拟屏：拖拽途中暂不回拉，拖到物理主屏后自动暂停守护。
+        if !hasLaunchLease && (CFAbsoluteTimeGetCurrent() - startedAt) >= 1.0 {
+            let moveState = detectUserManualMoveOutOfVirtual(
+                pid: activePid,
+                area: area,
+                knownConfinedWids: &knownConfinedWids,
+                recentSwitcherAtMs: lastSwitcherAtMs
+            )
+            if moveState == .activelyDragging {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.06))
+                continue
+            } else if moveState == .movedToMainScreen {
+                clearParkedOnVirtual(activePid)
+                markPausedOnMain(activePid, reason: "user dragged window to main screen")
+                notifyCursorDaemon(["cmd": "pip", "action": "release", "pid": Int(activePid)])
+                out("user moved pid \(activePid) onto physical screen: paused virtual-display confinement")
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: steadyInterval))
+                continue
+            }
+        }
 
         if frontPid == activePid && !isParkedOnVirtual(activePid) {
             if let appObj = liveApp {
@@ -1449,19 +1589,21 @@ case "watchdisp":
                     recentSwitcherAtMs: lastSwitcherAtMs
                 )
                 if decision.allow && (CFAbsoluteTimeGetCurrent() - startedAt) >= 1.0 {
-                    if !isPausedOnMain(activePid) || hasWindowInsideArea(activePid, area: area) {
-                        recallTargetToMain(activePid, reason: "frontmost app check (\(decision.reason))")
-                    }
+                    recallTargetToMain(activePid, reason: "frontmost app check (\(decision.reason))")
                 } else {
                     restorePreviousUserFocus()
                     _ = moveInto(activePid, area: area)
                 }
             }
-        } else if !isPausedOnMain(activePid) {
-            let n = moveInto(activePid, area: area)
-            if first { out("first pass: \(n) window(s) moved"); first = false }
         } else {
-            if first { first = false }
+            let n = moveInto(activePid, area: area)
+            for w in realWindows(activePid) {
+                let wid = axWindowId(w)
+                if wid > 0, let p = axPoint(w, kAXPositionAttribute as String), area.contains(CGPoint(x: p.x + 8, y: p.y + 8)) {
+                    knownConfinedWids.insert(wid)
+                }
+            }
+            if first { out("first pass: \(n) window(s) moved"); first = false }
         }
 
         let step = inShield ? 0.025 : steadyInterval
