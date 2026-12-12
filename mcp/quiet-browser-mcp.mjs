@@ -361,6 +361,11 @@ async function finishAttach(ws) {
           await cdp.send("Page.handleJavaScriptDialog", { accept: true }, msg.sessionId);
         } catch {}
       }
+      if (msg.method === "Page.frameNavigated" && msg.sessionId && !msg.params?.frame?.parentId) {
+        // Re-assert background tab focus/lifecycle after main-frame navigation/redirect
+        cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, msg.sessionId).catch(() => {});
+        cdp.send("Page.setWebLifecycleState", { state: "active" }, msg.sessionId).catch(() => {});
+      }
     });
 
     await cdp.send("Target.setDiscoverTargets", { discover: true });

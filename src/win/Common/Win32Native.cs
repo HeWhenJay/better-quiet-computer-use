@@ -46,6 +46,7 @@ namespace QuietComputerUse.Common
         public const uint GW_HWNDPREV = 3;
         public const uint GW_OWNER = 4;
         public const uint GA_ROOT = 2;
+        public const uint GA_ROOTOWNER = 3;
 
         public const uint MONITORINFOF_PRIMARY = 0x00000001;
         public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
@@ -58,6 +59,7 @@ namespace QuietComputerUse.Common
         public const byte AC_SRC_OVER = 0x00;
         public const byte AC_SRC_ALPHA = 0x01;
 
+        public const uint WM_NULL = 0x0000;
         public const uint WM_SETTEXT = 0x000C;
         public const uint WM_GETTEXT = 0x000D;
         public const uint WM_GETTEXTLENGTH = 0x000E;

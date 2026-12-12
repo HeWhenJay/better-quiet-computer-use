@@ -322,28 +322,31 @@ namespace QuietComputerUse.DesktopMcp
             if (!string.IsNullOrEmpty(textPayload))
             {
                 CursorReporter.ReportWindowAction("key", pid, rootHwnd, "静默输入 · " + textPayload.Length + "字");
-                for (int i = 0; i < textPayload.Length; i++)
+                using (ForegroundFocusGuard textGuard = ForegroundFocusGuard.Acquire(pid, rootHwnd, "quiet_win_text", 120))
                 {
-                    if ((i % 20) == 0 && !SafetyGuard.CheckAbortOrError("key", out abortErr))
+                    for (int i = 0; i < textPayload.Length; i++)
                     {
-                        return abortErr;
-                    }
-                    char ch = textPayload[i];
-                    if (ch == '\r') continue;
-                    if (ch == '\n')
-                    {
-                        Win32Native.PostMessageW(targetHwnd, Win32Native.WM_KEYDOWN, new IntPtr(Win32Native.VK_RETURN), MakeKeyLParam(Win32Native.VK_RETURN, false, false));
-                        Win32Native.PostMessageW(targetHwnd, Win32Native.WM_CHAR, new IntPtr('\r'), MakeKeyLParam(Win32Native.VK_RETURN, false, false));
-                        Win32Native.PostMessageW(targetHwnd, Win32Native.WM_KEYUP, new IntPtr(Win32Native.VK_RETURN), MakeKeyLParam(Win32Native.VK_RETURN, true, false));
-                    }
-                    else
-                    {
-                        if (!Win32Native.PostMessageW(targetHwnd, Win32Native.WM_CHAR, new IntPtr((int)ch), new IntPtr(1)))
+                        if ((i % 20) == 0 && !SafetyGuard.CheckAbortOrError("key", out abortErr))
                         {
-                            return "ERROR: PostMessageW WM_CHAR failed (win32=" + Marshal.GetLastWin32Error() + ")";
+                            return abortErr;
                         }
+                        char ch = textPayload[i];
+                        if (ch == '\r') continue;
+                        if (ch == '\n')
+                        {
+                            Win32Native.PostMessageW(targetHwnd, Win32Native.WM_KEYDOWN, new IntPtr(Win32Native.VK_RETURN), MakeKeyLParam(Win32Native.VK_RETURN, false, false));
+                            Win32Native.PostMessageW(targetHwnd, Win32Native.WM_CHAR, new IntPtr('\r'), MakeKeyLParam(Win32Native.VK_RETURN, false, false));
+                            Win32Native.PostMessageW(targetHwnd, Win32Native.WM_KEYUP, new IntPtr(Win32Native.VK_RETURN), MakeKeyLParam(Win32Native.VK_RETURN, true, false));
+                        }
+                        else
+                        {
+                            if (!Win32Native.PostMessageW(targetHwnd, Win32Native.WM_CHAR, new IntPtr((int)ch), new IntPtr(1)))
+                            {
+                                return "ERROR: PostMessageW WM_CHAR failed (win32=" + Marshal.GetLastWin32Error() + ")";
+                            }
+                        }
+                        if ((i % 20) == 19) Thread.Sleep(12);
                     }
-                    if ((i % 20) == 19) Thread.Sleep(12);
                 }
                 return string.Format("ok: silently typed {0} chars to pid={1} child=0x{2:X} (0 focus stolen)", textPayload.Length, pid, targetHwnd.ToInt64());
             }
@@ -404,28 +407,31 @@ namespace QuietComputerUse.DesktopMcp
             uint downMsg = hasAlt ? Win32Native.WM_SYSKEYDOWN : Win32Native.WM_KEYDOWN;
             uint upMsg = hasAlt ? Win32Native.WM_SYSKEYUP : Win32Native.WM_KEYUP;
 
-            for (int c = 0; c < count; c++)
+            using (ForegroundFocusGuard keyGuard = ForegroundFocusGuard.Acquire(pid, rootHwnd, "quiet_win_key", 160))
             {
-                if (!SafetyGuard.CheckAbortOrError("key", out abortErr)) return abortErr;
-
-                for (int m = 0; m < modVks.Count; m++)
+                for (int c = 0; c < count; c++)
                 {
-                    Win32Native.PostMessageW(targetHwnd, Win32Native.WM_KEYDOWN, new IntPtr(modVks[m]), MakeKeyLParam(modVks[m], false, false));
-                }
+                    if (!SafetyGuard.CheckAbortOrError("key", out abortErr)) return abortErr;
 
-                if (!Win32Native.PostMessageW(targetHwnd, downMsg, new IntPtr(mainVk), MakeKeyLParam(mainVk, false, hasAlt)))
-                {
-                    return "ERROR: PostMessageW keydown failed (win32=" + Marshal.GetLastWin32Error() + ")";
-                }
-                Thread.Sleep(holdMs);
-                Win32Native.PostMessageW(targetHwnd, upMsg, new IntPtr(mainVk), MakeKeyLParam(mainVk, true, hasAlt));
+                    for (int m = 0; m < modVks.Count; m++)
+                    {
+                        Win32Native.PostMessageW(targetHwnd, Win32Native.WM_KEYDOWN, new IntPtr(modVks[m]), MakeKeyLParam(modVks[m], false, false));
+                    }
 
-                for (int m = modVks.Count - 1; m >= 0; m--)
-                {
-                    Win32Native.PostMessageW(targetHwnd, Win32Native.WM_KEYUP, new IntPtr(modVks[m]), MakeKeyLParam(modVks[m], true, false));
-                }
+                    if (!Win32Native.PostMessageW(targetHwnd, downMsg, new IntPtr(mainVk), MakeKeyLParam(mainVk, false, hasAlt)))
+                    {
+                        return "ERROR: PostMessageW keydown failed (win32=" + Marshal.GetLastWin32Error() + ")";
+                    }
+                    Thread.Sleep(holdMs);
+                    Win32Native.PostMessageW(targetHwnd, upMsg, new IntPtr(mainVk), MakeKeyLParam(mainVk, true, hasAlt));
 
-                if (c + 1 < count) Thread.Sleep(35);
+                    for (int m = modVks.Count - 1; m >= 0; m--)
+                    {
+                        Win32Native.PostMessageW(targetHwnd, Win32Native.WM_KEYUP, new IntPtr(modVks[m]), MakeKeyLParam(modVks[m], true, false));
+                    }
+
+                    if (c + 1 < count) Thread.Sleep(35);
+                }
             }
 
             return string.Format(

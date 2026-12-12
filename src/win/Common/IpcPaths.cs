@@ -114,6 +114,27 @@ namespace QuietComputerUse.Common
                 "quiet-computer-use-action-shield-" + GetNormalizedUserName() + ".json");
         }
 
+        public static void WriteActionShieldLease(int targetPid, int durationMs, string reason)
+        {
+            try
+            {
+                DateTime unixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                long nowMs = (long)(DateTime.UtcNow - unixEpoch).TotalMilliseconds;
+                int dur = Math.Max(200, Math.Min(15000, durationMs));
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["version"] = 1;
+                payload["pid"] = targetPid > 0 ? targetPid : 0;
+                payload["bundleId"] = string.Empty;
+                payload["startedAtMs"] = nowMs;
+                payload["untilMs"] = nowMs + dur;
+                payload["reason"] = string.IsNullOrWhiteSpace(reason) ? "quiet_win_action" : reason;
+                WriteJsonAtomic(GetActionShieldFilePath(), payload);
+            }
+            catch
+            {
+            }
+        }
+
         public static bool IsActionShieldActive(int targetPid)
         {
             string shieldPath = GetActionShieldFilePath();

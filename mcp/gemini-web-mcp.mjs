@@ -31,6 +31,7 @@ import {
   readAbortSentinel,
   isInternalModalDialogUrl,
   dismissBuiltinBrowserDialogs as dismissPortDialogs,
+  writeActionShieldLease,
 } from "./platform.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -482,6 +483,9 @@ async function ensureCdp(browserModePref = null) {
         }
       } else if (msg.method === "Page.javascriptDialogOpening" && msg.sessionId) {
         cdp.send("Page.handleJavaScriptDialog", { accept: true }, msg.sessionId).catch(() => {});
+      } else if (msg.method === "Page.frameNavigated" && msg.sessionId && !msg.params?.frame?.parentId) {
+        // Re-assert background tab focus/lifecycle after main-frame navigation or SSO redirects
+        keepBackgroundTabAwake(cdp, msg.sessionId).catch(() => {});
       }
     });
 
@@ -503,6 +507,35 @@ async function ensureCdp(browserModePref = null) {
   return browserState.starting;
 }
 
+function armGeminiActionShield(reason = "gemini_web_action", durationMs = 2000) {
+  if (browserState.source === "host") return;
+  let pid = 0;
+  let bundleId = "com.google.Chrome";
+  for (const statePath of [QUIET_STATE, QUIET_DISPLAY_STATE]) {
+    try {
+      if (existsSync(statePath)) {
+        const st = JSON.parse(readFileSync(statePath, "utf8"));
+        if (st && Number(st.chromePid) > 0) pid = Number(st.chromePid);
+        if (st && (st.browserKind === "edge" || /edge-profile/i.test(String(st.profile || "")))) {
+          bundleId = "com.microsoft.edgemac";
+        }
+        break;
+      }
+    } catch {}
+  }
+  writeActionShieldLease({ durationMs, pid, bundleId, reason });
+}
+
+async function keepBackgroundTabAwake(cdp, sessionId) {
+  if (!cdp || !sessionId) return;
+  await Promise.allSettled([
+    cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId),
+    cdp.send("Page.setWebLifecycleState", { state: "active" }, sessionId),
+    // Prevent OS native file chooser dialogs from ever popping the browser window to front on upload
+    cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId),
+  ]);
+}
+
 async function attachTarget(cdp, targetId) {
   const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
   await Promise.allSettled([
@@ -510,6 +543,7 @@ async function attachTarget(cdp, targetId) {
     cdp.send("Runtime.enable", {}, sessionId),
     cdp.send("DOM.enable", {}, sessionId),
   ]);
+  await keepBackgroundTabAwake(cdp, sessionId);
   browserState.targetId = targetId;
   browserState.sessionId = sessionId;
   return sessionId;
@@ -546,7 +580,9 @@ async function ensureGeminiTab(opts = {}) {
 
   if (!chosen) {
     if (!createIfMissing) return null;
-    const { targetId } = await cdp.send("Target.createTarget", { url: targetUrl });
+    armGeminiActionShield("gemini_web_create_tab", 2200);
+    // Always open as NEW_BACKGROUND_TAB so Chromium never calls BrowserWindow::Show()
+    const { targetId } = await cdp.send("Target.createTarget", { url: targetUrl, background: true });
     const sessionId = await attachTarget(cdp, targetId);
     await waitPageReady(cdp, sessionId, 20000);
     return { cdp, targetId, sessionId, created: true };
@@ -555,9 +591,13 @@ async function ensureGeminiTab(opts = {}) {
   let sessionId = browserState.sessionId;
   if (browserState.targetId !== chosen.targetId || !sessionId) {
     sessionId = await attachTarget(cdp, chosen.targetId);
+  } else {
+    await keepBackgroundTabAwake(cdp, sessionId);
   }
-  // Never yank active tab away in user's everyday host browser unless explicitly asked
-  if (browserState.source !== "host" || focusTab) {
+  // Never call Target.activateTarget by default (it invokes BrowserWindow::Show() and steals focus);
+  // only activate the UI tab when the caller explicitly passes focusTab=true.
+  if (focusTab === true) {
+    armGeminiActionShield("gemini_web_focus_tab", 1800);
     await cdp.send("Target.activateTarget", { targetId: chosen.targetId }).catch(() => {});
   }
 

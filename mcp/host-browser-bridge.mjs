@@ -640,6 +640,7 @@ export async function executeHostBrowserAction({
   url = "",
   httpJsonFn = null,
   cdp_port = null,
+  bring_to_front = false,
 } = {}) {
   const bid = normalizeBrowserId(browser);
   const spec = HOST_BROWSERS[bid];
@@ -676,8 +677,19 @@ export async function executeHostBrowserAction({
     try {
       const out = await cdpWsSession(cdp.wsUrl, async (sendCmd) => {
         if (act === "activate_tab") {
-          await sendCmd("Target.activateTarget", { targetId: target.targetId });
-          return `${target.title} | ${target.url}`;
+          if (bring_to_front === true) {
+            await sendCmd("Target.activateTarget", { targetId: target.targetId });
+            return `${target.title} | ${target.url} (focused)`;
+          }
+          // Zero-intrusion default: wake the target's CDP focus/lifecycle state without calling
+          // Target.activateTarget (which invokes BrowserWindow::Show() and raises the user's browser window).
+          const attached = await sendCmd("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+          const sid = attached?.sessionId;
+          if (sid) {
+            await sendCmd("Emulation.setFocusEmulationEnabled", { enabled: true }, sid).catch(() => {});
+            await sendCmd("Page.setWebLifecycleState", { state: "active" }, sid).catch(() => {});
+          }
+          return `${target.title} | ${target.url} (logically activated without raising window)`;
         }
         const attached = await sendCmd("Target.attachToTarget", { targetId: target.targetId, flatten: true });
         const sid = attached?.sessionId;

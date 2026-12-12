@@ -292,22 +292,25 @@ namespace QuietComputerUse.DesktopMcp
                     dist);
             }
 
-            string sliderResult;
-            if (TryDragSliderViaRangeValue(target, out sliderResult))
+            using (ForegroundFocusGuard dragGuard = ForegroundFocusGuard.Acquire(target.Pid, target.RootHwnd, "quiet_win_drag", 220))
             {
-                CursorReporter.ReportDrag(
-                    target.Pid,
-                    target.RootHwnd,
-                    target.StartX,
-                    target.StartY,
-                    target.EndX,
-                    target.EndY,
-                    120,
-                    "滑块拖动");
-                return sliderResult;
-            }
+                string sliderResult;
+                if (TryDragSliderViaRangeValue(target, out sliderResult))
+                {
+                    CursorReporter.ReportDrag(
+                        target.Pid,
+                        target.RootHwnd,
+                        target.StartX,
+                        target.StartY,
+                        target.EndX,
+                        target.EndY,
+                        120,
+                        "滑块拖动");
+                    return sliderResult;
+                }
 
-            return PostStepDrag(target, req, dist);
+                return PostStepDrag(target, req, dist);
+            }
         }
 
         private static bool TryResolveDragTarget(

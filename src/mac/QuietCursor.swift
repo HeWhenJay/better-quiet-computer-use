@@ -1646,40 +1646,10 @@ final class OverlayController: NSObject {
         }
     }
 
-    /// 全局虚拟屏召回守护：无论某个 App（例如 UTM / Chrome / 学习通）是否由 watchdisp 盯防、
-    /// 也不管它已在虚拟屏里静置多久，只要用户点击底部程序坞（Dock）或通过 Cmd+Tab 激活它，
-    /// 就自动将其滞留在虚拟屏中的窗口安全居中拉回物理主屏，彻底杜绝“点开却没有任何可见窗口”。
+    /// 仅保留“物理鼠标明确点击 Dock 图标”的补位召回；不再监听 didActivateApplicationNotification
+    /// 抢夺全局虚拟屏召回权（统一收口由 vdisplay / quietwin 全生命周期门禁权威仲裁，彻底消除脑裂误召回）。
     private func setupGlobalVirtualRecallMonitor() {
-        workspaceActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let self = self else { return }
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            let pid = Int(app.processIdentifier)
-            if pid <= 0 || pid == Int(getpid()) { return }
-            let bundle = app.bundleIdentifier ?? ""
-            if bundle == "com.apple.dock" || bundle == "com.apple.notificationcenterui" || bundle == "com.apple.UserNotificationCenter" {
-                return
-            }
-            // Gate 1 & 2: Never mis-recall a silently launching/restarting app when it self-activates!
-            let userSwitched = isGenuineUserSwitchGestureHID()
-            if hasActiveLaunchGuardLease(bundleId: bundle) {
-                if userSwitched {
-                    clearLaunchGuardLease(bundleId: bundle)
-                } else {
-                    return
-                }
-            } else if let launched = app.launchDate, Date().timeIntervalSince(launched) < 4.5, !userSwitched {
-                return
-            }
-            // User explicitly switched to this app -> clear any "parked" marker and recall if its windows are stuck on virtual display
-            clearParkedOnVirtual(pid: pid)
-            self.recallVirtualWindowsIfNeeded(pid: pid, app: app, reason: "user activated app")
-        }
-
-        // Passive left-mouse-up monitor ONLY for Dock clicks: handles clicking the Dock icon of an app
+        // Passive left-mouse-up monitor ONLY for genuine Dock icon clicks: handles clicking the Dock icon of an app
         // that is ALREADY frontmost (which does not re-fire didActivateApplicationNotification!).
         globalDockClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
             guard let self = self else { return }
@@ -1692,7 +1662,7 @@ final class OverlayController: NSObject {
                 let pid = Int(front.processIdentifier)
                 if pid <= 0 || pid == Int(getpid()) { return }
                 let bundle = front.bundleIdentifier ?? ""
-                if bundle == "com.apple.dock" || bundle == "com.apple.finder" && !self.appHasWindowsStuckOnVirtual(pid: pid) {
+                if bundle == "com.apple.dock" || (bundle == "com.apple.finder" && !self.appHasWindowsStuckOnVirtual(pid: pid)) {
                     return
                 }
                 clearLaunchGuardLease(bundleId: bundle)
@@ -1719,13 +1689,14 @@ final class OverlayController: NSObject {
                 }
             }
         }
-        // Fallback: bottom / left / right 84pt edge of any physical screen (handles auto-hidden Dock)
+        // Tight fallback ONLY for auto-hidden Dock edge (<= 14pt), avoiding false Dock recall
+        // when the user clicks inside bottom/side panels of normal apps (IDE/browser/WeChat).
         for scr in NSScreen.screens {
             let name = scr.localizedName.lowercased()
             if name.contains("virtual") || name.contains("quiet") { continue }
             let f = scr.frame
             guard f.contains(cocoaPt) else { continue }
-            if cocoaPt.y <= f.minY + 88 || cocoaPt.x <= f.minX + 76 || cocoaPt.x >= f.maxX - 76 {
+            if cocoaPt.y <= f.minY + 14 || cocoaPt.x <= f.minX + 12 || cocoaPt.x >= f.maxX - 12 {
                 return true
             }
         }

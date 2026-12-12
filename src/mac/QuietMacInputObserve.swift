@@ -228,7 +228,10 @@ extension QuietBackgroundDispatcher {
         count: Int = 1,
         holdMs: Int = 20
     ) {
-        let source = CGEventSource(stateID: .privateState)
+        let focusGuard = QuietDesktopFocusGuard.begin(targetPid: pid, reason: "quiet_mac_key_combo", waitTypingPause: false, shieldMs: 1800)
+        defer { focusGuard.finish(settleMs: 160) }
+
+        let source = makePrivateEventSource()
         let reps = max(1, min(20, count))
         let holdUs = useconds_t(max(8, min(500, holdMs)) * 1000)
 
@@ -293,7 +296,9 @@ extension QuietBackgroundDispatcher {
     /// (CGEventKeyboardSetUnicodeString documented ceiling) with clean empty flags.
     func postSilentUnicodeText(pid: pid_t, windowId: CGWindowID, text: String) {
         guard !text.isEmpty else { return }
-        let source = CGEventSource(stateID: .privateState)
+        let focusGuard = QuietDesktopFocusGuard.begin(targetPid: pid, reason: "quiet_mac_text", waitTypingPause: false, shieldMs: 1800)
+        defer { focusGuard.finish(settleMs: 140) }
+        let source = makePrivateEventSource()
         let units = Array(text.utf16)
         let chunkSize = 20
         var offset = 0
@@ -331,13 +336,15 @@ extension QuietBackgroundDispatcher {
         to target: CGPoint,
         dwellMs: Int = 120
     ) {
+        let src = makePrivateEventSource()
         let start = CGPoint(x: target.x - 14.0, y: target.y - 8.0)
         let steps = 4
         for i in 1...steps {
             if SafetyControl.shared.abortErrorIfActive() != nil { break }
             let t = Double(i) / Double(steps)
             let pt = CGPoint(x: start.x + (target.x - start.x) * t, y: start.y + (target.y - start.y) * t)
-            if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                mv.flags = []
                 WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: pt, windowOrigin: windowOrigin).postToPid(pid)
             }
             usleep(14_000)

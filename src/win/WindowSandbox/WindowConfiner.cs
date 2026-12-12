@@ -781,30 +781,45 @@ namespace QuietComputerUse.WindowSandbox
             }
 
             // 1. Return foreground focus to the user's previous active window via AttachThreadInput
+            //    (with a 30ms WM_NULL liveness probe to prevent deadlock if target window hangs)
             if (lastUserHwnd != IntPtr.Zero
                 && lastUserHwnd != targetHwnd
                 && Win32Native.IsWindow(lastUserHwnd)
                 && Win32Native.IsWindowVisible(lastUserHwnd)
                 && !Win32Native.IsIconic(lastUserHwnd))
             {
-                uint curTid = Win32Native.GetCurrentThreadId();
-                uint fgPid;
                 IntPtr fgHwnd = Win32Native.GetForegroundWindow();
-                uint fgTid = fgHwnd != IntPtr.Zero ? Win32Native.GetWindowThreadProcessId(fgHwnd, out fgPid) : 0;
-                bool attached = false;
-                if (fgTid != 0 && fgTid != curTid)
+                IntPtr probeRes;
+                IntPtr alive = fgHwnd != IntPtr.Zero
+                    ? Win32Native.SendMessageTimeoutW(
+                        fgHwnd,
+                        Win32Native.WM_NULL,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        Win32Native.SMTO_ABORTIFHUNG,
+                        30,
+                        out probeRes)
+                    : IntPtr.Zero;
+                if (alive != IntPtr.Zero)
                 {
-                    attached = Win32Native.AttachThreadInput(curTid, fgTid, true);
-                }
-                try
-                {
-                    Win32Native.SetForegroundWindow(lastUserHwnd);
-                }
-                finally
-                {
-                    if (attached)
+                    uint curTid = Win32Native.GetCurrentThreadId();
+                    uint fgPid;
+                    uint fgTid = Win32Native.GetWindowThreadProcessId(fgHwnd, out fgPid);
+                    bool attached = false;
+                    if (fgTid != 0 && fgTid != curTid)
                     {
-                        Win32Native.AttachThreadInput(curTid, fgTid, false);
+                        attached = Win32Native.AttachThreadInput(curTid, fgTid, true);
+                    }
+                    try
+                    {
+                        Win32Native.SetForegroundWindow(lastUserHwnd);
+                    }
+                    finally
+                    {
+                        if (attached)
+                        {
+                            Win32Native.AttachThreadInput(curTid, fgTid, false);
+                        }
                     }
                 }
             }

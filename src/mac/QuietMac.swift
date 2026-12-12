@@ -395,8 +395,202 @@ enum WindowEventStamper {
     }
 }
 
+final class QuietDesktopFocusGuard {
+    private static let guardDirPath = "/tmp/quiet-win-guard-\(getuid())"
+    private static let shieldFilePath = "/tmp/quiet-win-guard-\(getuid())/cdp-action-shield.json"
+
+    let targetPid: pid_t
+    let targetBundleId: String
+    let reason: String
+    let alreadyFrontmost: Bool
+    let beforeFrontPid: pid_t
+    let beforeFocusedWindowAX: AXUIElement?
+    private var finished = false
+
+    private init(
+        targetPid: pid_t,
+        targetBundleId: String,
+        reason: String,
+        alreadyFrontmost: Bool,
+        beforeFrontPid: pid_t,
+        beforeFocusedWindowAX: AXUIElement?
+    ) {
+        self.targetPid = targetPid
+        self.targetBundleId = targetBundleId
+        self.reason = reason
+        self.alreadyFrontmost = alreadyFrontmost
+        self.beforeFrontPid = beforeFrontPid
+        self.beforeFocusedWindowAX = beforeFocusedWindowAX
+    }
+
+    static func nowMs() -> Int64 {
+        return Int64(Date().timeIntervalSince1970 * 1000.0)
+    }
+
+    /// Always query the live frontmost PID directly from WindowServer via SystemWide AX
+    /// (headless stdio MCP servers don't continuously pump NSApplication RunLoop, so
+    /// `NSWorkspace.shared.frontmostApplication` can return a stale cached PID!).
+    static func liveFrontmostPid() -> pid_t {
+        let sysWide = AXUIElementCreateSystemWide()
+        var appRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(sysWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
+           let raw = appRef {
+            let appEl = unsafeBitCast(raw, to: AXUIElement.self)
+            var pid: pid_t = 0
+            if AXUIElementGetPid(appEl, &pid) == .success, pid > 0 {
+                return pid
+            }
+        }
+        RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.002))
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    }
+
+    static func writeActionShield(pid: pid_t, bundleId: String, durationMs: Int64 = 1800, reason: String = "quiet_mac_action") {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: guardDirPath) {
+            try? fm.createDirectory(atPath: guardDirPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let now = nowMs()
+        let dur = max(200, min(15000, durationMs))
+        let payload: [String: Any] = [
+            "version": 1,
+            "pid": Int(pid),
+            "bundleId": bundleId,
+            "startedAtMs": now,
+            "untilMs": now + dur,
+            "reason": reason,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return }
+        let url = URL(fileURLWithPath: shieldFilePath)
+        try? data.write(to: url, options: .atomic)
+        chmod(shieldFilePath, 0o600)
+    }
+
+    static func isGenuineUserSwitchGestureHID() -> Bool {
+        let src = CGEventSourceStateID.hidSystemState
+        let mouseDownAge = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseDown)
+        let mouseUpAge   = CGEventSource.secondsSinceLastEventType(src, eventType: .leftMouseUp)
+        let flagsAge     = CGEventSource.secondsSinceLastEventType(src, eventType: .flagsChanged)
+        let keyDownAge   = CGEventSource.secondsSinceLastEventType(src, eventType: .keyDown)
+        if min(mouseDownAge, mouseUpAge) < 0.60 {
+            if let mouseLoc = CGEvent(source: nil)?.location {
+                if mouseLoc.y <= 38.0 { return true }
+                if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+                    let owners: Set<String> = ["Dock", "Spotlight", "SystemUIServer", "Control Center"]
+                    for info in list {
+                        guard let owner = info[kCGWindowOwnerName as String] as? String, owners.contains(owner) else { continue }
+                        let layer = info[kCGWindowLayer as String] as? Int ?? -1
+                        if owner == "Dock" && layer < 10 { continue }
+                        guard let b = info[kCGWindowBounds as String] as? [String: Double] else { continue }
+                        let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+                        if rect.width >= 30 && rect.height >= 24 && rect.insetBy(dx: -10, dy: -10).contains(mouseLoc) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        if flagsAge < 0.50 && keyDownAge < 1.20 {
+            return true
+        }
+        return false
+    }
+
+    static func waitForTypingPause(maxWaitMs: Int = 180) {
+        let start = nowMs()
+        let src = CGEventSourceStateID.hidSystemState
+        while Int(nowMs() - start) < maxWaitMs {
+            let keyAge = CGEventSource.secondsSinceLastEventType(src, eventType: .keyDown)
+            if keyAge >= 0.16 { break }
+            usleep(20_000)
+        }
+    }
+
+    static func begin(
+        targetPid: pid_t,
+        reason: String,
+        waitTypingPause: Bool = false,
+        shieldMs: Int64 = 1800
+    ) -> QuietDesktopFocusGuard {
+        let targetApp = targetPid > 0 ? NSRunningApplication(processIdentifier: targetPid) : nil
+        let bundleId = targetApp?.bundleIdentifier ?? ""
+        if targetPid > 0 {
+            writeActionShield(pid: targetPid, bundleId: bundleId, durationMs: shieldMs, reason: reason)
+        }
+        let frontPid = liveFrontmostPid()
+        let alreadyFront = (targetPid <= 0) || (frontPid == targetPid) || (frontPid == getpid())
+        var focusedWin: AXUIElement? = nil
+        if !alreadyFront && frontPid > 0 {
+            let appEl = AXUIElementCreateApplication(frontPid)
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success, let w = winRef {
+                focusedWin = unsafeBitCast(w, to: AXUIElement.self)
+            }
+            if waitTypingPause {
+                waitForTypingPause(maxWaitMs: 180)
+            }
+        }
+        return QuietDesktopFocusGuard(
+            targetPid: targetPid,
+            targetBundleId: bundleId,
+            reason: reason,
+            alreadyFrontmost: alreadyFront,
+            beforeFrontPid: alreadyFront ? 0 : frontPid,
+            beforeFocusedWindowAX: focusedWin
+        )
+    }
+
+    private func restoreUserFocusNow() {
+        guard beforeFrontPid > 0, let prevApp = NSRunningApplication(processIdentifier: beforeFrontPid), !prevApp.isTerminated else {
+            return
+        }
+        let appEl = AXUIElementCreateApplication(beforeFrontPid)
+        _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if #available(macOS 14.0, *) {
+            _ = prevApp.activate()
+        } else {
+            _ = prevApp.activate(options: [.activateIgnoringOtherApps])
+        }
+        if let win = beforeFocusedWindowAX {
+            _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        }
+    }
+
+    func finish(settleMs: Int = 220) {
+        if finished { return }
+        finished = true
+        if targetPid > 0 {
+            Self.writeActionShield(pid: targetPid, bundleId: targetBundleId, durationMs: 1100, reason: reason + "_post")
+        }
+        guard !alreadyFrontmost, beforeFrontPid > 0, targetPid > 0, settleMs > 0 else { return }
+
+        let start = Self.nowMs()
+        let maxTotalMs: Int64 = 560
+        var deadline = start + Int64(settleMs)
+        var restoredCount = 0
+
+        while Self.nowMs() < deadline && (Self.nowMs() - start) < maxTotalMs {
+            if Self.liveFrontmostPid() == targetPid {
+                if Self.isGenuineUserSwitchGestureHID() {
+                    break
+                }
+                restoreUserFocusNow()
+                restoredCount += 1
+                // Extend observation briefly to catch secondary Qt/Electron popup activation
+                deadline = max(deadline, Self.nowMs() + 120)
+            }
+            usleep(10_000)
+        }
+        if restoredCount > 0 {
+            logErr("suppressed \(restoredCount) self-activation(s) during \(reason) on pid=\(targetPid) (\(targetBundleId)); restored focus to pid=\(beforeFrontPid)")
+        }
+    }
+}
+
 final class QuietBackgroundDispatcher {
     static let shared = QuietBackgroundDispatcher()
+    static let quietEventMagicTag: Int64 = 0x5155494554 // "QUIET"
     private let lock = NSLock()
     private var seqEventNum: Int64 = 2000
 
@@ -408,6 +602,12 @@ final class QuietBackgroundDispatcher {
         return v
     }
 
+    func makePrivateEventSource() -> CGEventSource? {
+        let src = CGEventSource(stateID: .privateState)
+        src?.userData = Self.quietEventMagicTag
+        return src
+    }
+
     func postSilentClick(
         pid: pid_t,
         windowId: CGWindowID,
@@ -416,20 +616,26 @@ final class QuietBackgroundDispatcher {
         button: CGMouseButton = .left,
         clickCount: Int = 1
     ) {
+        let focusGuard = QuietDesktopFocusGuard.begin(targetPid: pid, reason: "quiet_mac_click", waitTypingPause: true, shieldMs: 2200)
+        defer { focusGuard.finish(settleMs: 240) }
+
+        let src = makePrivateEventSource()
         let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
         let btnNum = Int64(button.rawValue)
         let count = max(1, min(3, clickCount))
 
-        // Hover warmup so Qt (WPS) / Electron / Chromium refresh hovered widget before mouseDown
-        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+        // Hover warmup so Qt (WeChat/WPS) / Electron / Chromium refresh hovered widget before mouseDown
+        if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+            mv.flags = []
             WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin).postToPid(pid)
         }
         usleep(14_000)
 
         for state in 1...count {
             let evNum = nextEventNumber()
-            if var down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: globalPoint, mouseButton: button) {
+            if var down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: globalPoint, mouseButton: button) {
+                down.flags = []
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(state))
                 down.setIntegerValueField(.mouseEventNumber, value: evNum)
                 down.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
@@ -437,7 +643,8 @@ final class QuietBackgroundDispatcher {
                 down.postToPid(pid)
             }
             usleep(24_000)
-            if var up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: globalPoint, mouseButton: button) {
+            if var up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: globalPoint, mouseButton: button) {
+                up.flags = []
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(state))
                 up.setIntegerValueField(.mouseEventNumber, value: evNum)
                 up.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
@@ -460,6 +667,17 @@ final class QuietBackgroundDispatcher {
         durationMs: Int = 260,
         steps: Int = 18
     ) -> String? {
+        let clampedHold = max(15, min(1500, holdMs))
+        let clampedDur = max(60, min(4000, durationMs))
+        let focusGuard = QuietDesktopFocusGuard.begin(
+            targetPid: pid,
+            reason: "quiet_mac_drag",
+            waitTypingPause: true,
+            shieldMs: Int64(clampedHold + clampedDur + 1800)
+        )
+        defer { focusGuard.finish(settleMs: 220) }
+
+        let src = makePrivateEventSource()
         let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
         let dragType: CGEventType = (button == .right) ? .rightMouseDragged : .leftMouseDragged
         let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
@@ -467,18 +685,18 @@ final class QuietBackgroundDispatcher {
 
         let evNum = nextEventNumber()
         let nSteps = max(6, min(60, steps))
-        let clampedHold = max(15, min(1500, holdMs))
-        let clampedDur = max(60, min(4000, durationMs))
         let stepUs = useconds_t(max(8_000, (clampedDur * 1000) / nSteps))
 
         // 1. Hover at start
-        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: button) {
+        if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: start, mouseButton: button) {
+            mv.flags = []
             WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: start, windowOrigin: windowOrigin).postToPid(pid)
         }
         usleep(14_000)
 
         // 2. Press button down and hold briefly to enter drag tracking in Qt/AppKit/Electron
-        if var down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: start, mouseButton: button) {
+        if var down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: start, mouseButton: button) {
+            down.flags = []
             down.setIntegerValueField(.mouseEventClickState, value: 1)
             down.setIntegerValueField(.mouseEventNumber, value: evNum)
             down.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
@@ -503,7 +721,8 @@ final class QuietBackgroundDispatcher {
             )
             let dx = Int64((curr.x - prev.x).rounded())
             let dy = Int64((curr.y - prev.y).rounded())
-            if var drag = CGEvent(mouseEventSource: nil, mouseType: dragType, mouseCursorPosition: curr, mouseButton: button) {
+            if var drag = CGEvent(mouseEventSource: src, mouseType: dragType, mouseCursorPosition: curr, mouseButton: button) {
+                drag.flags = []
                 drag.setIntegerValueField(.mouseEventClickState, value: 1)
                 drag.setIntegerValueField(.mouseEventNumber, value: evNum)
                 drag.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
@@ -519,7 +738,8 @@ final class QuietBackgroundDispatcher {
         // 4. Stationary dwell before release to suppress unwanted inertia/fling in Qt & AppKit
         let releasePt = (abortErr == nil) ? end : prev
         usleep(25_000)
-        if var up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: releasePt, mouseButton: button) {
+        if var up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: releasePt, mouseButton: button) {
+            up.flags = []
             up.setIntegerValueField(.mouseEventClickState, value: 1)
             up.setIntegerValueField(.mouseEventNumber, value: evNum)
             up.setIntegerValueField(.mouseEventButtonNumber, value: btnNum)
@@ -541,7 +761,9 @@ final class QuietBackgroundDispatcher {
         deltaY: Int32,
         deltaX: Int32 = 0
     ) {
-        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+        let src = makePrivateEventSource()
+        if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+            mv.flags = []
             WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin).postToPid(pid)
         }
         usleep(10_000)
@@ -552,7 +774,8 @@ final class QuietBackgroundDispatcher {
         let stepX = Int32(Double(deltaX) / Double(ticks))
 
         func emit(dy: Int32, dx: Int32, phase: Int64) {
-            guard var ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+            guard var ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+            ev.flags = []
             ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
             ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
             ev.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
@@ -579,7 +802,9 @@ final class QuietBackgroundDispatcher {
         linesY: Int32,
         linesX: Int32 = 0
     ) {
-        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+        let src = makePrivateEventSource()
+        if let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: globalPoint, mouseButton: .left) {
+            mv.flags = []
             WindowEventStamper.stamp(mv, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin).postToPid(pid)
         }
         usleep(10_000)
@@ -590,7 +815,8 @@ final class QuietBackgroundDispatcher {
         let stepX: Int32 = linesX == 0 ? 0 : (linesX > 0 ? max(1, linesX / Int32(ticks)) : min(-1, linesX / Int32(ticks)))
         for _ in 0..<ticks {
             if SafetyControl.shared.abortErrorIfActive() != nil { break }
-            guard var ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) else { break }
+            guard var ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) else { break }
+            ev.flags = []
             ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
             ev = WindowEventStamper.stamp(ev, windowId: windowId, globalPoint: globalPoint, windowOrigin: windowOrigin)
             ev.postToPid(pid)
@@ -600,14 +826,17 @@ final class QuietBackgroundDispatcher {
 
     /// Process-directed silent key press (e.g. PageDown 0x79 / PageUp 0x74 / Home 0x73 / End 0x77).
     func postSilentKey(pid: pid_t, keyCode: CGKeyCode, count: Int = 1) {
+        let src = makePrivateEventSource()
         let reps = max(1, min(20, count))
         for i in 0..<reps {
             if SafetyControl.shared.abortErrorIfActive() != nil { break }
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true) {
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true) {
+                down.flags = []
                 down.postToPid(pid)
             }
             usleep(22_000)
-            if let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
+            if let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) {
+                up.flags = []
                 up.postToPid(pid)
             }
             if i + 1 < reps { usleep(90_000) }
@@ -2070,12 +2299,67 @@ func toolPress(
     }
     let frame = (!geom.collapsed ? geom.frame : nil) ?? axFrame(el)
 
-    // Helper: safe window-targeted background click at @ref center (never enters top 28pt system titlebar unless explicit)
+    // Dynamic titlebar / traffic-light exclusion guard (handles native 32pt, Electron 44pt, WeChat 4.x 56pt)
+    func isPointInForbiddenTitlebar(pid: pid_t, winFrame wf: CGRect, pt: CGPoint) -> Bool {
+        let relY = pt.y - wf.origin.y
+        if relY < 0 { return false }
+        let appEl = axApp(pid)
+        var dynHeight: CGFloat = 0
+        if let win = axWindows(appEl).first(where: { w in
+            guard let f = axFrame(w) else { return false }
+            return abs(f.origin.x - wf.origin.x) < 12 && abs(f.origin.y - wf.origin.y) < 12
+        }) {
+            for attr in [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXFullScreenButtonAttribute] {
+                if let raw = axCopy(win, attr as String) {
+                    let btnEl = unsafeBitCast(raw, to: AXUIElement.self)
+                    if let bf = axFrame(btnEl), bf.width > 4, bf.height > 4 {
+                        if bf.insetBy(dx: -8, dy: -8).contains(pt) {
+                            return true
+                        }
+                        let symH = (bf.maxY - wf.origin.y) + max(0, bf.minY - wf.origin.y)
+                        if symH > dynHeight && symH <= 72 {
+                            dynHeight = symH
+                        }
+                    }
+                }
+            }
+        }
+        let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        let fallbackH: CGFloat
+        if bundle == "com.tencent.xinWeChat" || bundle.localizedCaseInsensitiveContains("wechat") {
+            fallbackH = 56
+        } else if bundle.localizedCaseInsensitiveContains("chrome")
+            || bundle.localizedCaseInsensitiveContains("edge")
+            || bundle.localizedCaseInsensitiveContains("electron")
+            || bundle.localizedCaseInsensitiveContains("vscode") {
+            fallbackH = 44
+        } else {
+            fallbackH = 32
+        }
+        let guardH = max(dynHeight, fallbackH)
+        if relY < guardH {
+            // Allow if AX hit-test explicitly lands on a real interactive control (e.g. search bar / button)
+            var hit: AXUIElement?
+            if AXUIElementCopyElementAtPosition(appEl, Float(pt.x), Float(pt.y), &hit) == .success, let h = hit {
+                let role = axString(h, kAXRoleAttribute as String) ?? ""
+                let sub = axString(h, kAXSubroleAttribute as String) ?? ""
+                if sub == "AXCloseButton" || sub == "AXMinimizeButton" || sub == "AXFullScreenButton" || sub == "AXZoomButton" {
+                    return true
+                }
+                if role == "AXTextField" || role == "AXSearchField" || role == "AXButton" || role == "AXRadioButton" || role == "AXTab" {
+                    return false
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    // Helper: safe window-targeted background click at @ref center (guards traffic lights & custom titlebar drag strip)
     func tryBackgroundCoordClick(explicit: Bool) -> String? {
         guard ownerPid > 0, ownerWid > 0, let wf = winFrame, let f = frame, f.width > 1, f.height > 1 else { return nil }
         let center = CGPoint(x: f.midX, y: f.midY)
-        // Guard against auto-clicking inside system window titlebar drag strip (top 28pt)
-        if !explicit && (center.y - wf.origin.y) < 28 && (center.y - wf.origin.y) >= 0 {
+        if !explicit && isPointInForbiddenTitlebar(pid: ownerPid, winFrame: wf, pt: center) {
             return nil
         }
         QuietBackgroundDispatcher.shared.postSilentClick(pid: ownerPid, windowId: ownerWid, windowOrigin: wf.origin, globalPoint: center, button: cgBtn, clickCount: clicks)
@@ -2096,11 +2380,15 @@ func toolPress(
     let primaryAct = reqAction.isEmpty ? (kAXPressAction as String) : reqAction
     CursorBridge.shared.emit(kind: "press", rect: frame, label: "\(primaryAct) · \(shortDesc)", app: ownerApp, pid: ownerPid, wid: ownerWid, winRect: winFrame)
 
+    let axFocusGuard = QuietDesktopFocusGuard.begin(targetPid: ownerPid, reason: "quiet_mac_ax_press", waitTypingPause: false, shieldMs: 1800)
+
     let e = AXUIElementPerformAction(el, primaryAct as CFString)
     if e == .success {
+        axFocusGuard.finish(settleMs: 140)
         return "ok: \(primaryAct) on \(ref) -> \(shortDesc)"
     }
     guard autoFallback && reqAction.isEmpty else {
+        axFocusGuard.finish(settleMs: 0)
         return "ERROR: \(primaryAct) failed (\(e.rawValue)); available actions: \(available.joined(separator: ", "))"
     }
 
@@ -2108,6 +2396,7 @@ func toolPress(
     let elRole = axString(el, kAXRoleAttribute as String) ?? ""
     if ["AXRow", "AXCell", "AXTab", "AXRadioButton"].contains(elRole) {
         if AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+            axFocusGuard.finish(settleMs: 140)
             return "ok: AXSelected=true (fallback) on \(ref) -> \(shortDesc)"
         }
     }
@@ -2116,6 +2405,7 @@ func toolPress(
     for alt in ["AXConfirm", "AXPick", "AXOpen"] {
         if alt != primaryAct && available.contains(alt) {
             if AXUIElementPerformAction(el, alt as CFString) == .success {
+                axFocusGuard.finish(settleMs: 180)
                 return "ok: \(alt) (fallback action) on \(ref) -> \(shortDesc)"
             }
         }
@@ -2126,6 +2416,7 @@ func toolPress(
         let cActs = axActions(child).filter { $0 != "AXRaise" }
         for cand in ["AXPress", "AXConfirm", "AXPick"] where cActs.contains(cand) {
             if AXUIElementPerformAction(child, cand as CFString) == .success {
+                axFocusGuard.finish(settleMs: 140)
                 return "ok: \(cand) via child \(describe(child).text) of \(ref)"
             }
         }
@@ -2140,17 +2431,20 @@ func toolPress(
         let pActs = axActions(parent).filter { $0 != "AXRaise" }
         for cand in ["AXPress", "AXConfirm", "AXPick"] where pActs.contains(cand) {
             if AXUIElementPerformAction(parent, cand as CFString) == .success {
+                axFocusGuard.finish(settleMs: 140)
                 return "ok: \(cand) via parent[\(hop)] \(describe(parent).text) of \(ref)"
             }
         }
         cur = parent
     }
 
-    // Fallback 5: Silent process-directed background click (handles Qt/WPS/Electron/WebArea widgets lacking AXPress)
+    // Fallback 5: Silent process-directed background click (handles Qt/WeChat/WPS/Electron/WebArea widgets lacking AXPress)
     if fallbackClick, let msg = tryBackgroundCoordClick(explicit: false) {
+        axFocusGuard.finish(settleMs: 0) // postSilentClick already ran its own 240ms guard
         return msg + " (postToPid fallback)"
     }
 
+    axFocusGuard.finish(settleMs: 0)
     return "ERROR: \(primaryAct) failed (\(e.rawValue)) and silent fallbacks found no clickable delegate; available actions: \(available.joined(separator: ", "))"
 }
 
@@ -2213,6 +2507,9 @@ func toolSet(_ ref: String, text: String, autoFallback: Bool = true, expect: Str
     let ownerWid = refWids[cleanRef] ?? 0
     let ownerApp = ownerPid > 0 ? appName(ownerPid) : ""
     CursorBridge.shared.emit(kind: "set", rect: frame, label: "写入 \(text.count) 字符", app: ownerApp, pid: ownerPid, wid: ownerWid)
+
+    let setFocusGuard = QuietDesktopFocusGuard.begin(targetPid: ownerPid, reason: "quiet_mac_set", waitTypingPause: false, shieldMs: 1800)
+    defer { setFocusGuard.finish(settleMs: 100) }
 
     let e = AXUIElementSetAttributeValue(targetEl, kAXValueAttribute as CFString, text as CFString)
     if e != .success { return "ERROR: set AXValue failed (\(e.rawValue))" }
@@ -2318,6 +2615,8 @@ func toolMenu(_ pid: pid_t, clickPath: String) -> String {
     }
     let menuWid = resolveWindowIdAndFrame(pid, windowIdx: 0).wid
     CursorBridge.shared.emit(kind: "menu", rect: menuRect, label: "菜单 · \(parts.joined(separator: " > "))", app: appName(pid), pid: pid, wid: menuWid)
+    let focusGuard = QuietDesktopFocusGuard.begin(targetPid: pid, reason: "quiet_mac_menu", waitTypingPause: false, shieldMs: 2200)
+    defer { focusGuard.finish(settleMs: 220) }
     let rc = AXUIElementPerformAction(item, kAXPressAction as CFString)
     if rc != .success {
         return "ERROR: AXPress on menu item failed (\(rc.rawValue))"

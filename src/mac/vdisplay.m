@@ -87,6 +87,25 @@ static NSString *launchLeasePathForBundle(NSString *bundleId) {
     return [NSString stringWithFormat:@"/tmp/quiet-win-guard-%u/%@.json", (unsigned)getuid(), safe];
 }
 
+static NSString *actionShieldPath(void) {
+    return [NSString stringWithFormat:@"/tmp/quiet-win-guard-%u/cdp-action-shield.json", (unsigned)getuid()];
+}
+
+static int64_t currentEpochMs(void) {
+    return (int64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+}
+
+static BOOL isSwitcherBundleId(NSString *bundle) {
+    if (!bundle.length) return NO;
+    return [bundle isEqualToString:@"com.apple.dock"] ||
+           [bundle isEqualToString:@"com.apple.Spotlight"] ||
+           [bundle isEqualToString:@"com.apple.systemuiserver"] ||
+           [bundle isEqualToString:@"com.apple.controlcenter"] ||
+           [bundle isEqualToString:@"com.raycast.macos"] ||
+           [bundle isEqualToString:@"com.runningwithcrayons.Alfred"] ||
+           [bundle isEqualToString:@"com.runningwithcrayons.Alfred-3"];
+}
+
 static BOOL hasActiveLaunchLeaseForBundle(NSString *bundleId) {
     NSString *path = launchLeasePathForBundle(bundleId);
     if (!path.length) return NO;
@@ -95,9 +114,27 @@ static BOOL hasActiveLaunchLeaseForBundle(NSString *bundleId) {
     NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![obj isKindOfClass:[NSDictionary class]]) return NO;
     int64_t untilMs = [obj[@"suppressRecallUntilMs"] longLongValue];
-    int64_t nowMs = (int64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
-    if (nowMs > untilMs) {
+    if (currentEpochMs() > untilMs) {
         unlink([path UTF8String]);
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL hasActiveActionShield(pid_t pid, NSString *bundleId) {
+    NSData *data = [NSData dataWithContentsOfFile:actionShieldPath()];
+    if (!data) return NO;
+    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return NO;
+    int64_t untilMs = [obj[@"untilMs"] longLongValue];
+    if (currentEpochMs() > untilMs) return NO;
+    int shieldPid = [obj[@"pid"] intValue];
+    NSString *shieldBundle = [obj[@"bundleId"] isKindOfClass:[NSString class]] ? obj[@"bundleId"] : @"";
+    if (shieldPid > 0 && pid > 0 && shieldPid != (int)pid) {
+        if (!bundleId.length || !shieldBundle.length || ![shieldBundle isEqualToString:bundleId]) {
+            return NO;
+        }
+    } else if (shieldPid <= 0 && shieldBundle.length && bundleId.length && ![shieldBundle isEqualToString:bundleId]) {
         return NO;
     }
     return YES;
@@ -110,7 +147,31 @@ static void clearLaunchLeaseForBundle(NSString *bundleId) {
 
 static BOOL isCocoaPointInDockZone(NSPoint cocoaPt, CGDirectDisplayID vDid);
 
-static BOOL isGenuineUserSwitchGestureHID(CGDirectDisplayID vDid) {
+static BOOL isQuartzPointInSystemSwitcher(CGPoint qPt) {
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!rawList) return NO;
+    NSArray *list = CFBridgingRelease(rawList);
+    for (NSDictionary *w in list) {
+        NSString *owner = w[(NSString *)kCGWindowOwnerName];
+        if (![owner isEqualToString:@"Dock"] &&
+            ![owner isEqualToString:@"Spotlight"] &&
+            ![owner isEqualToString:@"SystemUIServer"] &&
+            ![owner isEqualToString:@"Control Center"]) {
+            continue;
+        }
+        NSNumber *layer = w[(NSString *)kCGWindowLayer];
+        if ([owner isEqualToString:@"Dock"] && (!layer || layer.intValue < 10)) continue;
+        NSDictionary *bd = w[(NSString *)kCGWindowBounds];
+        if (!bd) continue;
+        CGRect r = CGRectMake([bd[@"X"] doubleValue], [bd[@"Y"] doubleValue], [bd[@"Width"] doubleValue], [bd[@"Height"] doubleValue]);
+        if (r.size.width >= 30 && r.size.height >= 24 && CGRectContainsPoint(CGRectInset(r, -10, -10), qPt)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL isGenuineUserSwitchGestureHID(CGDirectDisplayID vDid, int64_t lastSwitcherAtMs) {
     CGEventSourceStateID src = kCGEventSourceStateHIDSystemState;
     CFTimeInterval clickAge = MIN(
         CGEventSourceSecondsSinceLastEventType(src, kCGEventLeftMouseDown),
@@ -118,18 +179,42 @@ static BOOL isGenuineUserSwitchGestureHID(CGDirectDisplayID vDid) {
     );
     CFTimeInterval flagsAge = CGEventSourceSecondsSinceLastEventType(src, kCGEventFlagsChanged);
     CFTimeInterval keyAge   = CGEventSourceSecondsSinceLastEventType(src, kCGEventKeyDown);
-    if (clickAge < 0.55) {
+    if (clickAge < 0.65) {
         NSPoint pt = [NSEvent mouseLocation];
         CGRect mainB = CGDisplayBounds(CGMainDisplayID());
         CGFloat pH = mainB.size.height > 0 ? mainB.size.height : 956.0;
-        if ((pH - pt.y) <= 38.0 || isCocoaPointInDockZone(pt, vDid)) {
+        CGPoint qPt = CGPointMake(pt.x, pH - pt.y);
+        if (qPt.y <= 38.0 || isQuartzPointInSystemSwitcher(qPt) || isCocoaPointInDockZone(pt, vDid)) {
             return YES;
         }
     }
-    if (flagsAge < 0.45 && keyAge < 1.20) {
+    if (flagsAge < 0.55 && keyAge < 1.20) {
+        return YES;
+    }
+    if (lastSwitcherAtMs > 0 && (currentEpochMs() - lastSwitcherAtMs) < 900 &&
+        MIN(clickAge, MIN(flagsAge, keyAge)) < 0.90) {
         return YES;
     }
     return NO;
+}
+
+static void restorePreviousUserFocusPid(pid_t prevPid) {
+    if (prevPid <= 0 || prevPid == getpid()) return;
+    NSRunningApplication *prevApp = [NSRunningApplication runningApplicationWithProcessIdentifier:prevPid];
+    if (!prevApp || prevApp.isTerminated) return;
+    AXUIElementRef appEl = AXUIElementCreateApplication(prevPid);
+    if (appEl) {
+        AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute, kCFBooleanTrue);
+        CFRelease(appEl);
+    }
+    if (@available(macOS 14.0, *)) {
+        [prevApp activateWithOptions:0];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [prevApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+    }
 }
 
 static CGRect mainVisibleQuartzRect(void) {
@@ -229,7 +314,7 @@ static BOOL isCocoaPointInDockZone(NSPoint cocoaPt, CGDirectDisplayID vDid) {
         if (num && num.unsignedIntValue == vDid) continue;
         NSRect f = scr.frame;
         if (!NSPointInRect(cocoaPt, f)) continue;
-        if (cocoaPt.y <= f.origin.y + 88 || cocoaPt.x <= f.origin.x + 76 || cocoaPt.x >= NSMaxX(f) - 76) {
+        if (cocoaPt.y <= f.origin.y + 14 || cocoaPt.x <= f.origin.x + 12 || cocoaPt.x >= NSMaxX(f) - 12) {
             return YES;
         }
     }
@@ -429,7 +514,18 @@ int main(int argc, const char **argv) {
         NSApplication *nsApp = [NSApplication sharedApplication];
         [nsApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
 
-        // Co-resident Dock / activation recall monitor: lives as long as this virtual display exists!
+        // Authoritative full-lifecycle recall monitor: tracks user's foreground app and
+        // blocks launch/restart, CDP/desktop action shield, and background app self-activation
+        // (e.g. Qt6 WeChat / Chromium _blank) unless a genuine physical user switch gesture occurred.
+        __block pid_t lastUserFrontPid = 0;
+        __block int64_t lastSwitcherAtMs = 0;
+        NSRunningApplication *initFront = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (initFront && initFront.processIdentifier != getpid() &&
+            !isSwitcherBundleId(initFront.bundleIdentifier ?: @"") &&
+            !appHasWindowsStuckOnVirtual(initFront.processIdentifier, (CGDirectDisplayID)did)) {
+            lastUserFrontPid = initFront.processIdentifier;
+        }
+
         id activateObs = [[[NSWorkspace sharedWorkspace] notificationCenter]
             addObserverForName:NSWorkspaceDidActivateApplicationNotification
                         object:nil
@@ -437,19 +533,51 @@ int main(int argc, const char **argv) {
                     usingBlock:^(NSNotification *note) {
                         NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
                         if (!app) return;
+                        pid_t pid = app.processIdentifier;
+                        if (pid <= 0 || pid == getpid()) return;
                         NSString *bundle = app.bundleIdentifier ?: @"";
-                        BOOL userSwitched = isGenuineUserSwitchGestureHID((CGDirectDisplayID)did);
+
+                        if (isSwitcherBundleId(bundle)) {
+                            lastSwitcherAtMs = currentEpochMs();
+                            return;
+                        }
+                        if ([bundle isEqualToString:@"com.apple.notificationcenterui"] ||
+                            [bundle isEqualToString:@"com.apple.UserNotificationCenter"]) {
+                            return;
+                        }
+
+                        // Normal user app on physical screen -> remember as restore target and do nothing
+                        if (!appHasWindowsStuckOnVirtual(pid, (CGDirectDisplayID)did)) {
+                            lastUserFrontPid = pid;
+                            return;
+                        }
+
+                        BOOL userSwitched = isGenuineUserSwitchGestureHID((CGDirectDisplayID)did, lastSwitcherAtMs);
                         if (hasActiveLaunchLeaseForBundle(bundle)) {
                             if (userSwitched) {
                                 clearLaunchLeaseForBundle(bundle);
                             } else {
-                                return; // Active silent launch/restart shield -> never mis-recall!
+                                restorePreviousUserFocusPid(lastUserFrontPid);
+                                return;
+                            }
+                        } else if (hasActiveActionShield(pid, bundle)) {
+                            if (!userSwitched) {
+                                restorePreviousUserFocusPid(lastUserFrontPid);
+                                return;
                             }
                         } else if (app.launchDate && [[NSDate date] timeIntervalSinceDate:app.launchDate] < 4.5 && !userSwitched) {
-                            return; // Freshly launched app self-activating -> ignore!
+                            restorePreviousUserFocusPid(lastUserFrontPid);
+                            return;
+                        } else if (!userSwitched) {
+                            // Full-lifecycle gate: suppress background Qt/Electron/Chromium self-activation
+                            restorePreviousUserFocusPid(lastUserFrontPid);
+                            fprintf(stderr, "vdisplay: suppressed self-activation of %s (pid=%d); restored focus to pid=%d\n",
+                                    [(app.localizedName ?: @"?") UTF8String], (int)pid, (int)lastUserFrontPid);
+                            return;
                         }
-                        clearParkedForPid(app.processIdentifier);
-                        recallAppWindowsFromVirtual(app, (CGDirectDisplayID)did, @"vdisplay activation recall");
+
+                        clearParkedForPid(pid);
+                        recallAppWindowsFromVirtual(app, (CGDirectDisplayID)did, @"vdisplay genuine user switch recall");
                     }];
 
         id dockMon = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp

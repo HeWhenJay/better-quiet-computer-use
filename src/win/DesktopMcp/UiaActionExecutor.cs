@@ -166,37 +166,40 @@ namespace QuietComputerUse.DesktopMcp
 
             string uiaErr;
             bool allowFallback = false;
-            try
+            using (ForegroundFocusGuard pressGuard = ForegroundFocusGuard.Acquire(entry.Pid, rootHwnd, "quiet_win_uia_press", 140))
             {
-                string invokedName;
-                if (TryPerformPress(entry.Element, reqAction, out invokedName, out uiaErr))
+                try
                 {
-                    CursorReporter.ReportElementAction("press", entry.Pid, rootHwnd, bounds, invokedName);
-                    return string.Format("ok: {0} on {1} -> {2}", invokedName, entry.RefId, entry.Description);
+                    string invokedName;
+                    if (TryPerformPress(entry.Element, reqAction, out invokedName, out uiaErr))
+                    {
+                        CursorReporter.ReportElementAction("press", entry.Pid, rootHwnd, bounds, invokedName);
+                        return string.Format("ok: {0} on {1} -> {2}", invokedName, entry.RefId, entry.Description);
+                    }
+                    allowFallback = true;
                 }
-                allowFallback = true;
-            }
-            catch (ElementNotEnabledException ex)
-            {
-                return "ERROR: element is disabled (" + ex.Message + ")";
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return "ERROR: access denied (target window appears to run elevated as Administrator; silent UIA control requires matching privileges)";
-            }
-            catch (InvalidOperationException ex)
-            {
-                uiaErr = "ERROR: press operation invalid (" + ex.Message + ")";
-                allowFallback = true;
-            }
-            catch (COMException ex)
-            {
-                if (IsAccessDeniedComError(ex))
+                catch (ElementNotEnabledException ex)
                 {
-                    return FormatComError("press", ex);
+                    return "ERROR: element is disabled (" + ex.Message + ")";
                 }
-                uiaErr = FormatComError("press", ex);
-                allowFallback = true;
+                catch (UnauthorizedAccessException)
+                {
+                    return "ERROR: access denied (target window appears to run elevated as Administrator; silent UIA control requires matching privileges)";
+                }
+                catch (InvalidOperationException ex)
+                {
+                    uiaErr = "ERROR: press operation invalid (" + ex.Message + ")";
+                    allowFallback = true;
+                }
+                catch (COMException ex)
+                {
+                    if (IsAccessDeniedComError(ex))
+                    {
+                        return FormatComError("press", ex);
+                    }
+                    uiaErr = FormatComError("press", ex);
+                    allowFallback = true;
+                }
             }
 
             if (allowFallback && req.FallbackClick && rootHwnd != IntPtr.Zero)
@@ -254,53 +257,56 @@ namespace QuietComputerUse.DesktopMcp
             string safeText = text ?? string.Empty;
             Rect bounds = BackgroundInputDispatcher.ReadElementBoundsSafe(entry.Element);
             string result;
-            try
+            using (ForegroundFocusGuard setGuard = ForegroundFocusGuard.Acquire(entry.Pid, rootHwnd, "quiet_win_set", 120))
             {
-                // Avoid UIAutomationCore's Win32 EDIT ValuePattern.SetValue proxy calling SetFocus and raising
-                // background windows: for native Win32/WinForms EDIT HWNDs in non-foreground windows, try
-                // pure WM_SETTEXT + WM_GETTEXT read-back first before falling back to ValuePattern.
-                int nativeEditHandle = 0;
-                try { nativeEditHandle = entry.Element.Current.NativeWindowHandle; } catch { nativeEditHandle = 0; }
-                bool triedNativeFirst = false;
-                result = string.Empty;
-                if (nativeEditHandle != 0 && (rootHwnd == IntPtr.Zero || rootHwnd != Win32Native.GetForegroundWindow()))
+                try
                 {
-                    string editCls = Win32Native.GetWindowClassName(new IntPtr(nativeEditHandle));
-                    if (!string.IsNullOrEmpty(editCls) && editCls.IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) >= 0)
+                    // Avoid UIAutomationCore's Win32 EDIT ValuePattern.SetValue proxy calling SetFocus and raising
+                    // background windows: for native Win32/WinForms EDIT HWNDs in non-foreground windows, try
+                    // pure WM_SETTEXT + WM_GETTEXT read-back first before falling back to ValuePattern.
+                    int nativeEditHandle = 0;
+                    try { nativeEditHandle = entry.Element.Current.NativeWindowHandle; } catch { nativeEditHandle = 0; }
+                    bool triedNativeFirst = false;
+                    result = string.Empty;
+                    if (nativeEditHandle != 0 && (rootHwnd == IntPtr.Zero || rootHwnd != Win32Native.GetForegroundWindow()))
                     {
-                        triedNativeFirst = true;
-                        result = SetViaNativeHwnd(entry, safeText);
+                        string editCls = Win32Native.GetWindowClassName(new IntPtr(nativeEditHandle));
+                        if (!string.IsNullOrEmpty(editCls) && editCls.IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            triedNativeFirst = true;
+                            result = SetViaNativeHwnd(entry, safeText);
+                        }
                     }
-                }
 
-                if (!triedNativeFirst || !result.StartsWith("ok:", StringComparison.Ordinal))
-                {
-                    object patObj;
-                    if (entry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                    if (!triedNativeFirst || !result.StartsWith("ok:", StringComparison.Ordinal))
                     {
-                        result = SetViaValuePattern(entry, (ValuePattern)patObj, safeText);
-                    }
-                    else if (!triedNativeFirst)
-                    {
-                        result = SetViaNativeHwnd(entry, safeText);
+                        object patObj;
+                        if (entry.Element.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                        {
+                            result = SetViaValuePattern(entry, (ValuePattern)patObj, safeText);
+                        }
+                        else if (!triedNativeFirst)
+                        {
+                            result = SetViaNativeHwnd(entry, safeText);
+                        }
                     }
                 }
-            }
-            catch (ElementNotEnabledException ex)
-            {
-                return "ERROR: element is disabled (" + ex.Message + ")";
-            }
-            catch (InvalidOperationException ex)
-            {
-                return "ERROR: set operation invalid (" + ex.Message + ")";
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return "ERROR: access denied (target window appears to run elevated as Administrator; silent UIA write requires matching privileges)";
-            }
-            catch (COMException ex)
-            {
-                return FormatComError("set", ex);
+                catch (ElementNotEnabledException ex)
+                {
+                    return "ERROR: element is disabled (" + ex.Message + ")";
+                }
+                catch (InvalidOperationException ex)
+                {
+                    return "ERROR: set operation invalid (" + ex.Message + ")";
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return "ERROR: access denied (target window appears to run elevated as Administrator; silent UIA write requires matching privileges)";
+                }
+                catch (COMException ex)
+                {
+                    return FormatComError("set", ex);
+                }
             }
 
             if (result.StartsWith("ok:", StringComparison.Ordinal))
@@ -371,7 +377,11 @@ namespace QuietComputerUse.DesktopMcp
 
             try
             {
-                string result = InvokeMenuPath(winEl, menuBar, parts);
+                string result;
+                using (ForegroundFocusGuard menuGuard = ForegroundFocusGuard.Acquire(effectivePid, hWnd, "quiet_win_menu", 220))
+                {
+                    result = InvokeMenuPath(winEl, menuBar, parts);
+                }
                 if (result.StartsWith("ok:", StringComparison.Ordinal))
                 {
                     CursorReporter.ReportWindowAction("menu", effectivePid, hWnd, "菜单: " + UiaTreeBuilder.Clamp(trimmed, 24));
@@ -549,9 +559,12 @@ namespace QuietComputerUse.DesktopMcp
             BackgroundInputDispatcher.MapCoordToScreen(req.X.Value, req.Y.Value, req.CoordSpace, winRect, out screenX, out screenY);
 
             string detail;
-            if (!BackgroundInputDispatcher.PostClick(hWnd, screenX, screenY, req.Button, req.ClickCount, out detail))
+            using (ForegroundFocusGuard clickGuard = ForegroundFocusGuard.Acquire(effectivePid, hWnd, "quiet_win_click", 220))
             {
-                return detail;
+                if (!BackgroundInputDispatcher.PostClick(hWnd, screenX, screenY, req.Button, req.ClickCount, out detail))
+                {
+                    return detail;
+                }
             }
 
             CursorReporter.ReportPointAction("press", effectivePid, hWnd, screenX, screenY, null, "静默点击");
@@ -594,9 +607,12 @@ namespace QuietComputerUse.DesktopMcp
             int cx = (int)Math.Round(bounds.X + (bounds.Width / 2.0));
             int cy = (int)Math.Round(bounds.Y + (bounds.Height / 2.0));
             string detail;
-            if (!BackgroundInputDispatcher.PostClick(rootHwnd, cx, cy, button, clickCount, out detail))
+            using (ForegroundFocusGuard clickGuard = ForegroundFocusGuard.Acquire(entry.Pid, rootHwnd, "quiet_win_click", 220))
             {
-                return detail;
+                if (!BackgroundInputDispatcher.PostClick(rootHwnd, cx, cy, button, clickCount, out detail))
+                {
+                    return detail;
+                }
             }
 
             CursorReporter.ReportElementAction("press", entry.Pid, rootHwnd, bounds, "点击");
