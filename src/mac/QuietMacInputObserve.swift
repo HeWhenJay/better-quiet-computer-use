@@ -657,30 +657,22 @@ func toolHover(
     return "ok: silent hover at (\(Int(pt.x)),\(Int(pt.y))) on \(ownerApp) pid=\(targetPid) wid=\(wid) (0 physical cursor move, alternate_ui_revealed=\(altRevealed))"
 }
 
-func toolShotDesktop(path: String?, ocr: Bool, ocrBoxes: Bool) -> String {
+func toolShotDesktop(path: String?, ocr: Bool, ocrBoxes: Bool, fastOCR: Bool = true) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     let out = path ?? "/tmp/quiet-mac-desktop-\(Int(Date().timeIntervalSince1970)).png"
-    let displayId = CGMainDisplayID()
-    let bounds = CGDisplayBounds(displayId)
-
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    proc.arguments = ["-x", "-m", out]
-    do {
-        try proc.run()
-        proc.waitUntilExit()
-    } catch {
-        return "ERROR: desktop screencapture failed: \(error.localizedDescription)"
+    let dcap = FastFrameCache.shared.captureDesktopImage(maxDimension: 1920)
+    if let err = dcap.error { return err }
+    guard let img = dcap.image else { return "ERROR: desktop capture returned empty image" }
+    guard FastFrameCache.shared.saveCGImage(img, to: out) else {
+        return "ERROR: failed to save desktop screenshot to \(out)"
     }
-    guard proc.terminationStatus == 0, FileManager.default.fileExists(atPath: out) else {
-        return "ERROR: desktop screencapture returned status \(proc.terminationStatus) (grant Screen Recording permission)"
-    }
+    let bounds = dcap.frame
 
     let cap = CaptureRegistry.shared.register(scope: "desktop", pid: 0, wid: 0, frame: bounds, path: out)
-    let header = "saved: \(out) (scope=desktop, display=\(Int(bounds.width))x\(Int(bounds.height)), capture_id=\(cap.captureId), silent)"
+    let header = "saved: \(out) (scope=desktop, display=\(Int(bounds.width))x\(Int(bounds.height)), method=\(dcap.method), capture_id=\(cap.captureId), silent)"
 
     if ocrBoxes {
-        let boxes = visionOCRBoxes(imagePath: out, windowFrame: bounds)
+        let boxes = visionOCRBoxesFromImage(img, windowFrame: bounds, fast: fastOCR)
         let body = boxes.isEmpty ? "(no text recognized)" : boxes.map { b in
             let r = b.screenRect
             return "\"\(oneLine(b.text))\" @\(Int(r.origin.x)),\(Int(r.origin.y)) \(Int(r.size.width))x\(Int(r.size.height))"
@@ -688,7 +680,8 @@ func toolShotDesktop(path: String?, ocr: Bool, ocrBoxes: Bool) -> String {
         return "\(header)\n--- OCR BOXES (\(boxes.count)) ---\n\(body)"
     }
     if ocr {
-        let extracted = visionOCR(imagePath: out)
+        let boxes = visionOCRBoxesFromImage(img, windowFrame: bounds, fast: fastOCR)
+        let extracted = boxes.isEmpty ? "(no text recognized)" : boxes.map { $0.text }.joined(separator: "\n")
         return "\(header)\n--- OCR ---\n\(extracted)"
     }
     return header
@@ -702,45 +695,88 @@ func toolObserve(
     limit: Int,
     depth: Int,
     bounds: Bool,
-    path: String?
+    path: String?,
+    mode: String = "auto"
 ) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
 
+    let t0 = CFAbsoluteTimeGetCurrent()
     var sections: [String] = []
     let wInfo = resolveWindowIdAndFrame(pid, windowIdx: windowIdx)
     let wf = wInfo.frame
     let ownerApp = appName(pid)
+    let normMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+    // Dual-channel auto routing: probe AX tree first (~12-30ms)
+    let treeText = toolTree(pid, window: windowIdx, limit: limit, depth: depth, query: "", role: "", bounds: bounds)
+    let axActionableCount = treeText.components(separatedBy: "\n").filter { $0.contains("@a") }.count
+    let sparseAX = axActionableCount < 6
+    let channel = (normMode == "visual" || (normMode == "auto" && sparseAX)) ? "visual_stream" : "semantic_ax"
+
+    let wantShot: Bool = {
+        if normMode == "semantic" { return false }
+        if normMode == "visual" || normMode == "full" { return true }
+        return includeScreenshot
+    }()
+    let wantOCR: Bool = includeOCR || (normMode == "visual") || (normMode == "auto" && sparseAX)
 
     var captureId = ""
     var shotPath = ""
-    if includeScreenshot {
-        let outPath = path ?? "/tmp/quiet-mac-observe-\(pid)-\(windowIdx).png"
-        let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: outPath)
-        if let err = cap.error {
-            sections.append("screenshot: \(err)")
-        } else if let saved = cap.path {
-            shotPath = saved
-            let reg = CaptureRegistry.shared.register(
-                scope: "window",
-                pid: pid,
-                wid: cap.wid,
-                frame: cap.frame ?? wf ?? .zero,
-                path: saved
-            )
-            captureId = reg.captureId
-            sections.append("screenshot: \(saved)")
-            sections.append("capture_id: \(captureId)")
-            if includeOCR {
-                let text = visionOCR(imagePath: saved)
-                sections.append("--- OCR ---\n\(clamp(text, 4000))")
+    var dirtySummary = ""
+    var capMethod = ""
+
+    if wantShot || wantOCR {
+        let hot = FastFrameCache.shared.captureHotImage(
+            pid: pid,
+            windowIdx: windowIdx,
+            maxAgeMs: 80,
+            maxDimension: 1600
+        )
+        if let img = hot.image, hot.error == nil {
+            capMethod = hot.method
+            let diff = FastFrameCache.shared.diffAgainstBaseline(wid: hot.wid, grid: hot.grid, updateBaseline: true)
+            if diff.hasBaseline {
+                dirtySummary = " changed=\(String(format: "%.1f%%", diff.changedRatio * 100.0))"
             }
+            if wantShot {
+                let outPath = path ?? "/tmp/quiet-mac-observe-\(pid)-\(windowIdx).png"
+                if FastFrameCache.shared.saveCGImage(img, to: outPath) {
+                    shotPath = outPath
+                    let reg = CaptureRegistry.shared.register(
+                        scope: "window",
+                        pid: pid,
+                        wid: hot.wid,
+                        frame: hot.frame ?? wf ?? .zero,
+                        path: outPath
+                    )
+                    captureId = reg.captureId
+                    sections.append("screenshot: \(outPath)")
+                    sections.append("capture_id: \(captureId)")
+                }
+            }
+            if wantOCR {
+                let boxes = visionOCRBoxesFromImage(img, windowFrame: hot.frame ?? wf, fast: true)
+                if channel == "visual_stream" {
+                    let body = boxes.prefix(40).map { b in
+                        let r = b.winRect
+                        return "\"\(oneLine(clamp(b.text, 56)))\" @\(Int(r.midX)),\(Int(r.midY))"
+                    }.joined(separator: "\n")
+                    sections.append("--- FAST VISUAL OCR (\(boxes.count) boxes, window-local centers) ---\n\(body.isEmpty ? "(no text)" : body)")
+                } else {
+                    let txt = boxes.map { $0.text }.joined(separator: "\n")
+                    sections.append("--- OCR ---\n\(clamp(txt, 4000))")
+                }
+            }
+        } else if let err = hot.error {
+            sections.append("screenshot: \(err)")
         }
     }
 
-    let treeText = toolTree(pid, window: windowIdx, limit: limit, depth: depth, query: "", role: "", bounds: bounds)
+    let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
     let frameStr = wf.map { "@\(Int($0.origin.x)),\(Int($0.origin.y)) \(Int($0.width))x\(Int($0.height))" } ?? "(unknown)"
-    let meta = "observe: \(ownerApp) pid=\(pid) window=\(windowIdx) wid=\(wInfo.wid) frame=\(frameStr)\(captureId.isEmpty ? "" : " capture_id=\(captureId)")\(shotPath.isEmpty ? "" : " screenshot=\(shotPath)")"
+    let methodTag = capMethod.isEmpty ? "" : " method=\(capMethod)"
+    let meta = "observe: \(ownerApp) pid=\(pid) window=\(windowIdx) wid=\(wInfo.wid) channel=\(channel) ax_nodes=\(axActionableCount)\(methodTag)\(dirtySummary) elapsed=\(elapsedMs)ms frame=\(frameStr)\(captureId.isEmpty ? "" : " capture_id=\(captureId)")\(shotPath.isEmpty ? "" : " screenshot=\(shotPath)")"
 
     if sections.isEmpty {
         return "\(meta)\n--- TREE ---\n\(treeText)"
@@ -766,6 +802,7 @@ let INPUT_OBSERVE_TOOLS: [[String: Any]] = [
                 "text": ["type": "string", "description": "Optional background Unicode text to type directly to custom canvases/terminals (20-unit chunked)"],
                 "count": ["type": "number", "description": "Repeat count (1-20, default 1)"],
                 "hold_ms": ["type": "number", "description": "Key hold duration in ms (default 20)"],
+                "delta": ["type": "boolean", "description": "Append compact dual-channel UI delta after key press (default false)"],
             ],
         ],
     ],
@@ -803,14 +840,15 @@ let INPUT_OBSERVE_TOOLS: [[String: Any]] = [
     ],
     [
         "name": "observe",
-        "description": "Single-call bimodal window observation (analogous to Cua `get_window_state`): silently captures both the compact Accessibility tree (with `@aN` refs) and a silent window screenshot registered under a fresh `capture_id`, with optional Vision OCR.",
+        "description": "Dual-channel high-speed window observation: probes the compact Accessibility tree first (~15ms) and automatically routes between `semantic_ax` (rich AX controls) and `visual_stream` (ScreenCaptureKit in-memory hot frame + pixel dirty-diff + fast Vision OCR for sparse-AX / canvas / Electron / WPS windows).",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "pid": ["type": "number", "description": "Process id from `apps`"],
                 "window": ["type": "number", "description": "Window index (0-based), default 0"],
-                "include_screenshot": ["type": "boolean", "description": "Capture silent window PNG and mint capture_id (default true)"],
-                "include_ocr": ["type": "boolean", "description": "Also run offline Vision OCR on the captured window (default false)"],
+                "mode": ["type": "string", "description": "auto (default: auto-route semantic_ax vs visual_stream) | semantic (AX-only ultra-fast ~15ms, no screenshot) | visual (force hot frame + pixel diff + fast OCR) | full (always screenshot + AX)"],
+                "include_screenshot": ["type": "boolean", "description": "Capture silent window PNG via ScreenCaptureKit and mint capture_id (default true; ignored when mode='semantic')"],
+                "include_ocr": ["type": "boolean", "description": "Also run in-memory fast Vision OCR on the captured window (default false; auto-enabled when AX is sparse)"],
                 "limit": ["type": "number", "description": "Max AX nodes (default 160)"],
                 "depth": ["type": "number", "description": "Max AX tree depth (default 10)"],
                 "bounds": ["type": "boolean", "description": "Include element bounding boxes (default true)"],
@@ -830,10 +868,13 @@ func dispatchInputObserveTool(_ name: String, _ a: [String: Any]) -> [String: An
     switch name {
     case "key", "press_key", "hotkey":
         let mods = (a["modifiers"] as? [String]) ?? []
-        let r = toolKey(
-            pid: pid_t(num("pid", 0)),
-            windowIdx: num("window", 0),
-            ref: str("ref"),
+        let kPid = pid_t(num("pid", 0))
+        let kWin = num("window", 0)
+        let kRef = str("ref")
+        var r = toolKey(
+            pid: kPid,
+            windowIdx: kWin,
+            ref: kRef,
             key: str("key"),
             hotkey: str("hotkey"),
             modifiers: mods,
@@ -841,6 +882,14 @@ func dispatchInputObserveTool(_ name: String, _ a: [String: Any]) -> [String: An
             count: num("count", 1),
             holdMs: num("hold_ms", 20)
         )
+        if flag("delta") && !r.hasPrefix("ERROR") {
+            let cleanR = kRef.hasPrefix("@") ? String(kRef.dropFirst()) : kRef
+            let inferredPid = kPid > 0 ? kPid : (refPids[cleanR] ?? 0)
+            if inferredPid > 0 {
+                let d = DualChannelDeltaEngine.shared.formatDelta(pid: inferredPid, windowIdx: kWin)
+                if !d.isEmpty { r += "\n" + d }
+            }
+        }
         return textResult(r, isError: r.hasPrefix("ERROR"))
 
     case "clipboard":
@@ -871,7 +920,8 @@ func dispatchInputObserveTool(_ name: String, _ a: [String: Any]) -> [String: An
             limit: num("limit", 160),
             depth: num("depth", 10),
             bounds: flag("bounds", true),
-            path: a["path"] as? String
+            path: a["path"] as? String,
+            mode: str("mode").isEmpty ? "auto" : str("mode")
         )
         return textResult(r, isError: r.hasPrefix("ERROR"))
 

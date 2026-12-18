@@ -1267,45 +1267,17 @@ struct OCRBox {
     let screenRect: CGRect   // Quartz global coordinates (points)
 }
 
-func visionOCRBoxes(imagePath: String, windowFrame: CGRect?) -> [OCRBox] {
+func visionOCRBoxes(imagePath: String, windowFrame: CGRect?, fast: Bool = false) -> [OCRBox] {
     let url = URL(fileURLWithPath: imagePath)
     guard let imgSrc = CGImageSourceCreateWithURL(url as CFURL, nil),
           let cgImg = CGImageSourceCreateImageAtIndex(imgSrc, 0, nil) else {
         return []
     }
-    let wf = windowFrame ?? CGRect(x: 0, y: 0, width: CGFloat(cgImg.width), height: CGFloat(cgImg.height))
-    var out: [OCRBox] = []
-    let req = VNRecognizeTextRequest { req, _ in
-        guard let results = req.results as? [VNRecognizedTextObservation] else { return }
-        for obs in results {
-            guard let top = obs.topCandidates(1).first else { continue }
-            let bb = obs.boundingBox // normalized [0..1], bottom-left origin
-            let rx = bb.origin.x * wf.size.width
-            let ry = (1.0 - bb.origin.y - bb.size.height) * wf.size.height
-            let rw = bb.size.width * wf.size.width
-            let rh = bb.size.height * wf.size.height
-            let wr = CGRect(x: rx, y: ry, width: rw, height: rh)
-            let sr = CGRect(x: wf.origin.x + rx, y: wf.origin.y + ry, width: rw, height: rh)
-            out.append(OCRBox(text: top.string, confidence: top.confidence, winRect: wr, screenRect: sr))
-        }
-    }
-    req.recognitionLevel = .accurate
-    req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-    req.usesLanguageCorrection = true
-    let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
-    try? handler.perform([req])
-    // Sort naturally top-to-bottom, left-to-right
-    out.sort {
-        if abs($0.winRect.origin.y - $1.winRect.origin.y) > 8 {
-            return $0.winRect.origin.y < $1.winRect.origin.y
-        }
-        return $0.winRect.origin.x < $1.winRect.origin.x
-    }
-    return out
+    return visionOCRBoxesFromImage(cgImg, windowFrame: windowFrame, fast: fast)
 }
 
-func visionOCR(imagePath: String) -> String {
-    let boxes = visionOCRBoxes(imagePath: imagePath, windowFrame: nil)
+func visionOCR(imagePath: String, fast: Bool = false) -> String {
+    let boxes = visionOCRBoxes(imagePath: imagePath, windowFrame: nil, fast: fast)
     return boxes.isEmpty ? "(no text recognized)" : boxes.map { $0.text }.joined(separator: "\n")
 }
 
@@ -1388,14 +1360,15 @@ let TOOLS: [[String: Any]] = [
                     "items": ["type": "object"],
                 ],
                 "stop_on_error": ["type": "boolean", "description": "Abort remaining steps on first error (default true)"],
-                "step_delay_ms": ["type": "number", "description": "Delay between steps in milliseconds (default 60, max 2000)"],
+                "step_delay_ms": ["type": "number", "description": "Delay between steps in milliseconds (default 25, max 2000)"],
+                "final_delta": ["type": "boolean", "description": "Append compact dual-channel UI delta (semantic_ax or visual_stream pixel-diff + fast OCR) at the end of batch when pid is known (default true)"],
             ],
             "required": ["steps"],
         ],
     ],
     [
         "name": "ocr_find",
-        "description": "Locate visible text on custom-drawn / Electron / Canvas / WebView controls via silent window capture + Apple Vision OCR bounding boxes, then silently hit-test the underlying AX element (`AXUIElementCopyElementAtPosition`) and register an actionable @aN ref without raising windows or touching the physical mouse.",
+        "description": "Locate visible text on custom-drawn / Electron / Canvas / WebView controls via zero-disk ScreenCaptureKit in-memory capture + Apple Vision OCR bounding boxes, then silently hit-test the underlying AX element (`AXUIElementCopyElementAtPosition`) and register an actionable @aN ref without raising windows or touching the physical mouse.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -1405,6 +1378,7 @@ let TOOLS: [[String: Any]] = [
                 "match_index": ["type": "number", "description": "0-based match index to select when multiple matches exist (default 0; aligns with quiet-win)"],
                 "resolve_ax": ["type": "boolean", "description": "If true (default), silently resolves underlying AX element at match center into an @aN ref"],
                 "highlight": ["type": "boolean", "description": "If true (default), highlights the first match with quiet-cursor"],
+                "fast": ["type": "boolean", "description": "Use fast Vision OCR level for 4x-6x speedup (~70-120ms, default true); set false for maximum accuracy on tiny/blurry fonts"],
                 "limit": ["type": "number", "description": "Max matches to return, default 15"],
             ],
             "required": ["pid"],
@@ -1429,6 +1403,7 @@ let TOOLS: [[String: Any]] = [
                 "auto_fallback": ["type": "boolean", "description": "If true (default) and AXPress fails, try semantic actions, AXSelected, clickable child/ancestor, and silent coordinate click fallback"],
                 "fallback_click": ["type": "boolean", "description": "Allow silent background postToPid click fallback when AX actions fail (default true)"],
                 "expect": ["type": "string", "description": "Optional case-insensitive substring expected in target element description; refuses click if mismatched (stale-ref guard)"],
+                "delta": ["type": "boolean", "description": "Append compact dual-channel UI delta after click (semantic_ax diff or visual_stream pixel-diff + fast OCR) to avoid extra observe round-trips (default false)"],
             ],
         ],
     ],
@@ -1443,6 +1418,7 @@ let TOOLS: [[String: Any]] = [
                 "auto_fallback": ["type": "boolean", "description": "Try editable descendant or AXSelectedText fallback for custom containers (default true)"],
                 "expect": ["type": "string", "description": "Optional case-insensitive substring expected in target element description; refuses write if mismatched"],
                 "strict_verify": ["type": "boolean", "description": "If true, returns ERROR instead of readback_unverified warning when async WebView readback lags past 480ms (default false)"],
+                "delta": ["type": "boolean", "description": "Append compact dual-channel UI delta after write (default false)"],
             ],
             "required": ["ref", "text"],
         ],
@@ -1516,8 +1492,9 @@ let TOOLS: [[String: Any]] = [
                 "pid": ["type": "number", "description": "Process id from `apps` (required when scope='window')"],
                 "window": ["type": "number", "description": "Window index (0-based), default 0"],
                 "path": ["type": "string", "description": "Optional PNG output path"],
-                "ocr": ["type": "boolean", "description": "If true, runs macOS Vision OCR on the captured image and returns extracted text directly."],
+                "ocr": ["type": "boolean", "description": "If true, runs in-memory macOS Vision OCR on the captured image and returns extracted text directly."],
                 "ocr_boxes": ["type": "boolean", "description": "If true, returns OCR text lines annotated with Quartz screen coordinates (@x,y wxh)."],
+                "fast_ocr": ["type": "boolean", "description": "Use fast Vision OCR mode when ocr/ocr_boxes is enabled (default true; set false for maximum accuracy)."],
             ],
         ],
     ],
@@ -1891,7 +1868,7 @@ func interruptibleSleep(ms: Int) -> String? {
     return nil
 }
 
-func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, defaultPid: pid_t = 0, defaultWindow: Int = 0) -> String {
+func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, defaultPid: pid_t = 0, defaultWindow: Int = 0, finalDelta: Bool = true) -> String {
     guard !steps.isEmpty else { return "ERROR: steps array is empty" }
     guard steps.count <= 50 else { return "ERROR: max 50 steps per batch call (got \(steps.count))" }
 
@@ -1900,6 +1877,8 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
     var lines: [String] = []
     var okCount = 0
     var failCount = 0
+    var lastActivePid: pid_t = defaultPid
+    var lastActiveWin: Int = defaultWindow
     let delay = max(0, min(stepDelayMs, 2000))
 
     func resolveVarRef(_ raw: String) -> String {
@@ -1920,24 +1899,67 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
         return defaultWindow
     }
 
-    for (i, step) in steps.enumerated() {
-        if let err = SafetyControl.shared.abortErrorIfActive() {
-            lines.append("[\(i + 1)/\(steps.count)] ABORTED: \(err)")
+    var executedSteps = 0
+    func runSteps(_ list: [[String: Any]], prefix: String = "", depth: Int = 0) -> Bool {
+        if depth > 3 {
+            lines.append("[\(prefix)] ERROR: if_found nesting exceeded max depth 3")
             failCount += 1
-            break
+            return false
         }
-        let op = ((step["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let stepHint = "步骤 \(i + 1)/\(steps.count) · \(op)"
-        var statusCmd: [String: Any] = ["cmd": "status_bar", "text": "AI 批处理 · \(stepHint)", "state": "active", "hold": 3.5]
-        let curPid = stepPid(step)
-        if curPid > 0 {
-            statusCmd["pid"] = Int(curPid)
-            statusCmd["app"] = appName(curPid)
-        }
-        _ = CursorBridge.shared.command(statusCmd, autoStart: false)
+        for (i, step) in list.enumerated() {
+            executedSteps += 1
+            let tag = prefix.isEmpty ? "\(i + 1)/\(list.count)" : "\(prefix).\(i + 1)"
+            if executedSteps > 80 {
+                lines.append("[\(tag)] ERROR: batch exceeded max 80 executed steps")
+                failCount += 1
+                return false
+            }
+            if let err = SafetyControl.shared.abortErrorIfActive() {
+                lines.append("[\(tag)] ABORTED: \(err)")
+                failCount += 1
+                return false
+            }
+            let op = ((step["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let stepHint = "步骤 \(tag) · \(op)"
+            var statusCmd: [String: Any] = ["cmd": "status_bar", "text": "AI 批处理 · \(stepHint)", "state": "active", "hold": 3.5]
+            let curPid = stepPid(step)
+            if curPid > 0 {
+                lastActivePid = curPid
+                lastActiveWin = stepWin(step)
+                statusCmd["pid"] = Int(curPid)
+                statusCmd["app"] = appName(curPid)
+            }
+            _ = CursorBridge.shared.command(statusCmd, autoStart: false)
 
-        let res: String
-        switch op {
+            if op == "if_found" {
+                let pid = stepPid(step)
+                let win = stepWin(step)
+                let q = (step["query"] as? String) ?? (step["text"] as? String) ?? ""
+                let role = (step["role"] as? String) ?? ""
+                let useOCR = (step["ocr"] as? Bool) ?? false
+                var matched = false
+                if pid > 0 {
+                    if !useOCR && AXIsProcessTrusted() {
+                        let f = findMatchesInWindow(pid, window: win, query: q, role: role, actionable: false, limit: 1, maxNodes: 1200, depth: 18, reset: false, visibleOnly: true)
+                        matched = !f.matches.isEmpty
+                    }
+                    if !matched && (useOCR || !AXIsProcessTrusted()) && !q.isEmpty {
+                        let ocrRes = ocrFindMatches(pid, windowIdx: win, query: q, matchIndex: 0, resolveAX: false, highlight: false, limit: 1, fast: true)
+                        matched = !ocrRes.lines.isEmpty
+                    }
+                }
+                let branch = matched ? ((step["then"] as? [[String: Any]]) ?? []) : ((step["else"] as? [[String: Any]]) ?? [])
+                okCount += 1
+                lines.append("[\(tag)] if_found(\(q)): \(matched ? "THEN" : "ELSE") (\(branch.count) substeps)")
+                if !branch.isEmpty {
+                    let okBranch = runSteps(branch, prefix: tag, depth: depth + 1)
+                    if !okBranch && stopOnError { return false }
+                }
+                continue
+            }
+
+            let res: String
+            switch op {
         case "press":
             let ref = resolveVarRef((step["ref"] as? String) ?? "")
             let pid = stepPid(step)
@@ -2001,6 +2023,60 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
                 res = abortErr
             } else {
                 res = "ok: waited \(max(0, min(ms, 10_000)))ms"
+            }
+        case "wait_change":
+            let pid = stepPid(step)
+            guard pid > 0 else { res = "ERROR: pid is required for wait_change"; break }
+            let win = stepWin(step)
+            let timeoutMs = (step["timeout_ms"] as? NSNumber)?.intValue ?? 2500
+            let minRatio = (step["min_change_ratio"] as? NSNumber)?.doubleValue ?? 0.015
+            let settleMs = (step["settle_quiet_ms"] as? NSNumber)?.intValue ?? 120
+            let w = FastFrameCache.shared.waitForVisualChange(pid: pid, windowIdx: win, timeoutMs: timeoutMs, minChangeRatio: minRatio, settleQuietMs: settleMs)
+            if let err = w.error {
+                res = err
+            } else if w.changed {
+                res = "ok: visual changed \(String(format: "%.1f%%", w.changedRatio * 100.0)) and settled in \(w.elapsedMs)ms"
+            } else {
+                res = "ok: no visual change above \(String(format: "%.1f%%", minRatio * 100.0)) within \(w.elapsedMs)ms"
+            }
+        case "wait_text":
+            let pid = stepPid(step)
+            guard pid > 0 else { res = "ERROR: pid is required for wait_text"; break }
+            let win = stepWin(step)
+            let needle = ((step["text"] as? String) ?? (step["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !needle.isEmpty else { res = "ERROR: text/query is required for wait_text"; break }
+            let absent = (step["absent"] as? Bool) ?? false
+            let timeoutMs = max(200, min((step["timeout_ms"] as? NSNumber)?.intValue ?? 5000, 30_000))
+            let useFastOCR = (step["fast"] as? Bool) ?? true
+            let deadline = CFAbsoluteTimeGetCurrent() + Double(timeoutMs) / 1000.0
+            let wt0 = CFAbsoluteTimeGetCurrent()
+            var matched = false
+            var channel = "semantic_ax"
+            var aborted: String? = nil
+            while CFAbsoluteTimeGetCurrent() < deadline {
+                if let err = SafetyControl.shared.abortErrorIfActive() { aborted = err; break }
+                var foundNow = false
+                if AXIsProcessTrusted() {
+                    let f = findMatchesInWindow(pid, window: win, query: needle, role: "", actionable: false, limit: 1, maxNodes: 900, depth: 16, reset: false, visibleOnly: true)
+                    if !f.matches.isEmpty { foundNow = true; channel = "semantic_ax" }
+                }
+                if !foundNow {
+                    let ocrRes = ocrFindMatches(pid, windowIdx: win, query: needle, matchIndex: 0, resolveAX: false, highlight: false, limit: 1, fast: useFastOCR)
+                    if !ocrRes.lines.isEmpty { foundNow = true; channel = "visual_ocr" }
+                }
+                if absent ? !foundNow : foundNow {
+                    matched = true
+                    break
+                }
+                usleep(90_000)
+            }
+            let elapsed = Int((CFAbsoluteTimeGetCurrent() - wt0) * 1000)
+            if let a = aborted {
+                res = a
+            } else if matched {
+                res = "ok: wait_text '\(needle)' \(absent ? "disappeared" : "appeared") via \(channel) in \(elapsed)ms"
+            } else {
+                res = "ERROR: wait_text timeout (\(timeoutMs)ms) waiting for \(absent ? "absence of " : "")'\(needle)'"
             }
         case "find":
             let pid = stepPid(step)
@@ -2085,7 +2161,8 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
             let matchIdx = (step["match_index"] as? NSNumber)?.intValue ?? 0
             let resolveAX = (step["resolve_ax"] as? Bool) ?? true
             let highlight = (step["highlight"] as? Bool) ?? true
-            let ocrRes = ocrFindMatches(pid, windowIdx: win, query: q, matchIndex: matchIdx, resolveAX: resolveAX, highlight: highlight, limit: max(5, matchIdx + 1))
+            let fastOCR = (step["fast"] as? Bool) ?? true
+            let ocrRes = ocrFindMatches(pid, windowIdx: win, query: q, matchIndex: matchIdx, resolveAX: resolveAX, highlight: highlight, limit: max(5, matchIdx + 1), fast: fastOCR)
             if let err = ocrRes.error {
                 res = err
             } else if let firstRef = ocrRes.firstRef {
@@ -2164,38 +2241,49 @@ func toolBatch(_ steps: [[String: Any]], stopOnError: Bool, stepDelayMs: Int, de
                 maxRegions: (step["max_regions"] as? NSNumber)?.intValue ?? 60,
                 backend: (step["backend"] as? String) ?? "native",
                 endpointOverride: (step["endpoint"] as? String) ?? "",
-                outputPath: step["path"] as? String
+                outputPath: step["path"] as? String,
+                fast: (step["fast"] as? Bool) ?? false
             )
         default:
             res = "ERROR: unknown batch op '\(op)'"
         }
 
-        let failed = res.hasPrefix("ERROR")
-        if failed { failCount += 1 } else { okCount += 1 }
-        lines.append("[\(i + 1)/\(steps.count)] \(op): \(oneLine(res))")
+            let failed = res.hasPrefix("ERROR")
+            if failed { failCount += 1 } else { okCount += 1 }
+            lines.append("[\(tag)] \(op): \(oneLine(res))")
 
-        if failed && stopOnError { break }
-        if i + 1 < steps.count && op != "wait" {
-            let nextOp = ((steps[i + 1]["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            // Give Qt/Electron/WPS canvases breathing room to paint between consecutive scrolls or before shot
-            let extraRenderMs = (op == "scroll" && (nextOp == "scroll" || nextOp == "shot" || nextOp == "ocr_find")) ? 140 : 0
-            let effectiveDelay = max(delay, extraRenderMs)
-            if effectiveDelay > 0 {
-                if let abortErr = interruptibleSleep(ms: effectiveDelay) {
-                    lines.append("[\(i + 1)/\(steps.count)] ABORTED: \(abortErr)")
-                    failCount += 1
-                    break
+            if failed && stopOnError { return false }
+            if i + 1 < list.count && op != "wait" && op != "wait_change" && op != "wait_text" {
+                let nextOp = ((list[i + 1]["op"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let extraRenderMs = (op == "scroll" && (nextOp == "scroll" || nextOp == "shot" || nextOp == "ocr_find")) ? 90 : 0
+                let effectiveDelay = max(delay, extraRenderMs)
+                if effectiveDelay > 0 {
+                    if let abortErr = interruptibleSleep(ms: effectiveDelay) {
+                        lines.append("[\(tag)] ABORTED: \(abortErr)")
+                        failCount += 1
+                        return false
+                    }
                 }
             }
         }
+        return true
     }
+
+    _ = runSteps(steps)
 
     let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
     let summary = "batch complete: ok=\(okCount) failed=\(failCount) total=\(steps.count) elapsed=\(elapsedMs)ms"
     if failCount > 0 && stopOnError {
         return "ERROR: \(summary)\n" + lines.joined(separator: "\n")
     }
-    return summary + "\n" + lines.joined(separator: "\n")
+    var out = summary + "\n" + lines.joined(separator: "\n")
+    if finalDelta && lastActivePid > 0 {
+        let deltaStr = DualChannelDeltaEngine.shared.formatDelta(pid: lastActivePid, windowIdx: lastActiveWin)
+        if !deltaStr.isEmpty {
+            out += "\n\n" + deltaStr
+        }
+    }
+    return out
 }
 
 func resolve(_ ref: String) -> AXUIElement? {
@@ -3019,11 +3107,18 @@ func resolveWindowIdAndFrame(_ pid: pid_t, windowIdx: Int) -> (wid: CGWindowID, 
 }
 
 func captureWindowSilent(_ pid: pid_t, windowIdx: Int, path: String?) -> (wid: CGWindowID, frame: CGRect?, path: String?, error: String?) {
+    let out = path ?? "/tmp/quiet-mac-\(pid)-\(windowIdx).png"
+    let hot = FastFrameCache.shared.captureHotImage(pid: pid, windowIdx: windowIdx, maxAgeMs: 0, maxDimension: 1800)
+    if let img = hot.image, hot.error == nil {
+        if FastFrameCache.shared.saveCGImage(img, to: out) {
+            return (hot.wid, hot.frame, out, nil)
+        }
+    }
+    // Fallback to silent screencapture CLI if ScreenCaptureKit or image save unavailable
     let info = resolveWindowIdAndFrame(pid, windowIdx: windowIdx)
     guard info.wid != 0 else {
-        return (0, nil, nil, "ERROR: could not resolve window id for pid \(pid) window \(windowIdx)")
+        return (0, nil, nil, hot.error ?? "ERROR: could not resolve window id for pid \(pid) window \(windowIdx)")
     }
-    let out = path ?? "/tmp/quiet-mac-\(pid)-\(windowIdx).png"
     try? FileManager.default.removeItem(atPath: out)
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -3038,7 +3133,7 @@ func captureWindowSilent(_ pid: pid_t, windowIdx: Int, path: String?) -> (wid: C
     return (info.wid, info.frame, out, nil)
 }
 
-func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool, ocrBoxes: Bool = false) -> String {
+func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool, ocrBoxes: Bool = false, fastOCR: Bool = true) -> String {
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
     let info = resolveWindowIdAndFrame(pid, windowIdx: windowIdx)
     CursorBridge.shared.emit(
@@ -3050,23 +3145,49 @@ func toolShot(_ pid: pid_t, windowIdx: Int, path: String?, ocr: Bool, ocrBoxes: 
         wid: info.wid,
         winRect: info.frame
     )
-    let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: path)
-    if let err = cap.error { return err }
-    let out = cap.path!
-    let reg = CaptureRegistry.shared.register(scope: "window", pid: pid, wid: cap.wid, frame: cap.frame ?? info.frame ?? .zero, path: out)
+    let out = path ?? "/tmp/quiet-mac-\(pid)-\(windowIdx).png"
+    let hot = FastFrameCache.shared.captureHotImage(pid: pid, windowIdx: windowIdx, maxAgeMs: 0, maxDimension: 1800)
+    let capWid: CGWindowID
+    let capFrame: CGRect?
+    let inMemImage: CGImage?
+    let capMethod: String
+
+    if let img = hot.image, hot.error == nil, FastFrameCache.shared.saveCGImage(img, to: out) {
+        capWid = hot.wid
+        capFrame = hot.frame
+        inMemImage = img
+        capMethod = hot.method
+    } else {
+        let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: out)
+        if let err = cap.error { return err }
+        capWid = cap.wid
+        capFrame = cap.frame
+        inMemImage = nil
+        capMethod = "screencapture"
+    }
+
+    let reg = CaptureRegistry.shared.register(scope: "window", pid: pid, wid: capWid, frame: capFrame ?? info.frame ?? .zero, path: out)
     if ocrBoxes {
-        let boxes = visionOCRBoxes(imagePath: out, windowFrame: cap.frame)
+        let boxes = inMemImage != nil
+            ? visionOCRBoxesFromImage(inMemImage!, windowFrame: capFrame, fast: fastOCR)
+            : visionOCRBoxes(imagePath: out, windowFrame: capFrame, fast: fastOCR)
         let body = boxes.isEmpty ? "(no text recognized)" : boxes.map { b in
             let r = b.screenRect
             return "\"\(oneLine(b.text))\" @\(Int(r.origin.x)),\(Int(r.origin.y)) \(Int(r.size.width))x\(Int(r.size.height))"
         }.joined(separator: "\n")
-        return "saved: \(out) (windowId=\(cap.wid), capture_id=\(reg.captureId), silent, not raised)\n--- OCR BOXES (\(boxes.count)) ---\n\(body)"
+        return "saved: \(out) (windowId=\(capWid), capture_id=\(reg.captureId), method=\(capMethod), silent, not raised)\n--- OCR BOXES (\(boxes.count)) ---\n\(body)"
     }
     if ocr {
-        let extracted = visionOCR(imagePath: out)
-        return "saved: \(out) (windowId=\(cap.wid), capture_id=\(reg.captureId), silent, not raised)\n--- OCR ---\n\(extracted)"
+        let extracted: String
+        if let img = inMemImage {
+            let boxes = visionOCRBoxesFromImage(img, windowFrame: capFrame, fast: fastOCR)
+            extracted = boxes.isEmpty ? "(no text recognized)" : boxes.map { $0.text }.joined(separator: "\n")
+        } else {
+            extracted = visionOCR(imagePath: out, fast: fastOCR)
+        }
+        return "saved: \(out) (windowId=\(capWid), capture_id=\(reg.captureId), method=\(capMethod), silent, not raised)\n--- OCR ---\n\(extracted)"
     }
-    return "saved: \(out) (windowId=\(cap.wid), capture_id=\(reg.captureId), silent, not raised)"
+    return "saved: \(out) (windowId=\(capWid), capture_id=\(reg.captureId), method=\(capMethod), silent, not raised)"
 }
 
 func normalizeOCRText(_ s: String) -> String {
@@ -3075,14 +3196,14 @@ func normalizeOCRText(_ s: String) -> String {
     return String(s.lowercased().unicodeScalars.filter { !stripSet.contains($0) })
 }
 
-func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, matchIndex: Int = 0, resolveAX: Bool, highlight: Bool, limit: Int) -> (lines: [String], firstRef: String?, summaryLine: String, totalBoxes: Int, sampleTexts: [String], error: String?) {
+func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, matchIndex: Int = 0, resolveAX: Bool, highlight: Bool, limit: Int, fast: Bool = true) -> (lines: [String], firstRef: String?, summaryLine: String, totalBoxes: Int, sampleTexts: [String], error: String?) {
     if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return ([], nil, "", 0, [], err) }
-    let tmpPath = "/tmp/quiet-mac-ocrfind-\(pid)-\(windowIdx).png"
-    let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: tmpPath)
-    if let err = cap.error { return ([], nil, "", 0, [], err) }
-    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+    let hot = FastFrameCache.shared.captureHotImage(pid: pid, windowIdx: windowIdx, maxAgeMs: 120, maxDimension: 1600)
+    if let err = hot.error { return ([], nil, "", 0, [], err) }
+    guard let cgImg = hot.image else { return ([], nil, "", 0, [], "ERROR: empty window image") }
+    let cap: (wid: CGWindowID, frame: CGRect?) = (hot.wid, hot.frame)
 
-    let allBoxes = visionOCRBoxes(imagePath: tmpPath, windowFrame: cap.frame)
+    let allBoxes = visionOCRBoxesFromImage(cgImg, windowFrame: cap.frame, fast: fast)
     let qLower = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let qNorm = normalizeOCRText(query)
     let matched: [OCRBox]
@@ -3164,8 +3285,8 @@ func ocrFindMatches(_ pid: pid_t, windowIdx: Int, query: String, matchIndex: Int
     return (outLines, selectedRef ?? fallbackRef, summary, allBoxes.count, sampleTexts, nil)
 }
 
-func toolOCRFind(_ pid: pid_t, windowIdx: Int, query: String, matchIndex: Int = 0, resolveAX: Bool, highlight: Bool, limit: Int) -> String {
-    let res = ocrFindMatches(pid, windowIdx: windowIdx, query: query, matchIndex: matchIndex, resolveAX: resolveAX, highlight: highlight, limit: limit)
+func toolOCRFind(_ pid: pid_t, windowIdx: Int, query: String, matchIndex: Int = 0, resolveAX: Bool, highlight: Bool, limit: Int, fast: Bool = true) -> String {
+    let res = ocrFindMatches(pid, windowIdx: windowIdx, query: query, matchIndex: matchIndex, resolveAX: resolveAX, highlight: highlight, limit: limit, fast: fast)
     if let err = res.error { return err }
     var out = ["app: \(appName(pid)) (\(pid)) window \(windowIdx) [ocr_matches=\(res.lines.count), total_ocr_boxes=\(res.totalBoxes)]"]
     if res.lines.isEmpty {
@@ -3313,29 +3434,34 @@ func executeCoreTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
     case "batch":
         let steps = (a["steps"] as? [[String: Any]]) ?? []
         let stopOnError = (a["stop_on_error"] as? Bool) ?? true
-        let delayMs = num("step_delay_ms", 60)
+        let delayMs = num("step_delay_ms", 25)
         let defPid = pid_t(num("pid", 0))
         let defWin = num("window", 0)
-        let r = toolBatch(steps, stopOnError: stopOnError, stepDelayMs: delayMs, defaultPid: defPid, defaultWindow: defWin)
+        let finalDelta = (a["final_delta"] as? Bool) ?? true
+        let r = toolBatch(steps, stopOnError: stopOnError, stepDelayMs: delayMs, defaultPid: defPid, defaultWindow: defWin, finalDelta: finalDelta)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "ocr_find":
         let pid = pid_t(num("pid", 0))
         guard pid > 0 else { return textResult("ERROR: pid is required (see `apps`)", isError: true) }
         let resolveAX = (a["resolve_ax"] as? Bool) ?? true
         let highlight = (a["highlight"] as? Bool) ?? true
+        let fastOCR = (a["fast"] as? Bool) ?? true
         let r = toolOCRFind(pid, windowIdx: num("window", 0), query: str("query"), matchIndex: num("match_index", 0),
-                            resolveAX: resolveAX, highlight: highlight, limit: num("limit", 15))
+                            resolveAX: resolveAX, highlight: highlight, limit: num("limit", 15), fast: fastOCR)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "press":
         let autoFallback = (a["auto_fallback"] as? Bool) ?? true
         let fallbackClick = (a["fallback_click"] as? Bool) ?? true
-        let r = toolPress(
-            str("ref"),
+        let refStr = str("ref")
+        let explicitPid = pid_t(num("pid", 0))
+        let winIdx = num("window", 0)
+        var r = toolPress(
+            refStr,
             action: str("action"),
             autoFallback: autoFallback,
             expect: str("expect"),
-            pid: pid_t(num("pid", 0)),
-            window: num("window", 0),
+            pid: explicitPid,
+            window: winIdx,
             x: dbl("x"),
             y: dbl("y"),
             coordSpace: str("coord_space").isEmpty ? "window" : str("coord_space"),
@@ -3344,10 +3470,27 @@ func executeCoreTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
             fallbackClick: fallbackClick,
             captureId: str("capture_id")
         )
+        if flag("delta") && !r.hasPrefix("ERROR") {
+            let cleanR = refStr.hasPrefix("@") ? String(refStr.dropFirst()) : refStr
+            let inferredPid = explicitPid > 0 ? explicitPid : (refPids[cleanR] ?? VisualRegionStore.shared.resolve(refStr)?.pid ?? 0)
+            if inferredPid > 0 {
+                let d = DualChannelDeltaEngine.shared.formatDelta(pid: inferredPid, windowIdx: winIdx)
+                if !d.isEmpty { r += "\n" + d }
+            }
+        }
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "set":
         let autoFallback = (a["auto_fallback"] as? Bool) ?? true
-        let r = toolSet(str("ref"), text: str("text"), autoFallback: autoFallback, expect: str("expect"), strictVerify: flag("strict_verify"))
+        let refStr = str("ref")
+        var r = toolSet(refStr, text: str("text"), autoFallback: autoFallback, expect: str("expect"), strictVerify: flag("strict_verify"))
+        if flag("delta") && !r.hasPrefix("ERROR") {
+            let cleanR = refStr.hasPrefix("@") ? String(refStr.dropFirst()) : refStr
+            let inferredPid = refPids[cleanR] ?? 0
+            if inferredPid > 0 {
+                let d = DualChannelDeltaEngine.shared.formatDelta(pid: inferredPid, windowIdx: 0)
+                if !d.isEmpty { r += "\n" + d }
+            }
+        }
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "menu":
         let pid = pid_t(num("pid", 0))
@@ -3393,13 +3536,14 @@ func executeCoreTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "shot":
         let scope = str("scope").lowercased()
+        let fastOCR = (a["fast_ocr"] as? Bool) ?? true
         if scope == "desktop" {
-            let r = toolShotDesktop(path: a["path"] as? String, ocr: flag("ocr"), ocrBoxes: flag("ocr_boxes"))
+            let r = toolShotDesktop(path: a["path"] as? String, ocr: flag("ocr"), ocrBoxes: flag("ocr_boxes"), fastOCR: fastOCR)
             return textResult(r, isError: r.hasPrefix("ERROR"))
         }
         let pid = pid_t(num("pid", 0))
         guard pid > 0 else { return textResult("ERROR: pid is required when scope='window'", isError: true) }
-        let r = toolShot(pid, windowIdx: num("window", 0), path: a["path"] as? String, ocr: flag("ocr"), ocrBoxes: flag("ocr_boxes"))
+        let r = toolShot(pid, windowIdx: num("window", 0), path: a["path"] as? String, ocr: flag("ocr"), ocrBoxes: flag("ocr_boxes"), fastOCR: fastOCR)
         return textResult(r, isError: r.hasPrefix("ERROR"))
     case "cursor":
         return textResult(toolCursor(a))

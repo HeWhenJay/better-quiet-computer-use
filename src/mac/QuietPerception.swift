@@ -119,24 +119,20 @@ private func visionNormToLocalTopLeft(_ norm: CGRect, winSize: CGSize) -> CGRect
 /// Extract text, icon contours, button rectangles, and salient visual objects
 /// directly using zero-dependency macOS Vision frameworks.
 private func detectNativeVisualCandidates(
-    imagePath: String,
+    cgImg: CGImage,
     winFrame: CGRect,
-    includeIcons: Bool
+    includeIcons: Bool,
+    fast: Bool = false
 ) -> [RawVisualCandidate] {
-    guard let nsImg = NSImage(contentsOfFile: imagePath),
-          let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-        return []
-    }
-
     let winSize = winFrame.size
     var out: [RawVisualCandidate] = []
     let minDim: CGFloat = 10.0
     let maxW = winSize.width * 0.85
     let maxH = winSize.height * 0.75
 
-    // 1. Vision OCR text regions
+    // 1. Vision OCR text regions (in-memory CGImage, zero disk round-trip)
     let textReq = VNRecognizeTextRequest()
-    textReq.recognitionLevel = .accurate
+    textReq.recognitionLevel = fast ? .fast : .accurate
     textReq.usesLanguageCorrection = false
     textReq.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
 
@@ -147,14 +143,16 @@ private func detectNativeVisualCandidates(
     let contourReq = VNDetectContoursRequest()
     let saliencyReq = VNGenerateObjectnessBasedSaliencyImageRequest()
 
+    let runHeavyIcons = includeIcons && !fast
     if includeIcons {
-        rectReq.maximumObservations = 48
+        rectReq.maximumObservations = fast ? 24 : 48
         rectReq.minimumConfidence = 0.45
         rectReq.minimumAspectRatio = 0.12
         rectReq.maximumAspectRatio = 1.0
         rectReq.minimumSize = 0.012
         requests.append(rectReq)
-
+    }
+    if runHeavyIcons {
         contourReq.contrastAdjustment = 1.8
         contourReq.detectsDarkOnLight = true
         contourReq.maximumImageDimension = 960
@@ -409,15 +407,11 @@ private func fuseAndRankCandidates(
 
 /// Render Set-of-Mark (SoM) numbered overlay onto a PNG for direct multimodal selection.
 private func renderSetOfMarkImage(
-    sourcePath: String,
+    cgImg: CGImage,
     outputPath: String,
     regions: [VisualRegion],
     winSize: CGSize
 ) -> Bool {
-    guard let srcImg = NSImage(contentsOfFile: sourcePath),
-          let cgImg = srcImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-        return false
-    }
 
     let pixW = cgImg.width
     let pixH = cgImg.height
@@ -541,7 +535,8 @@ func toolPerceive(
     maxRegions: Int,
     backend: String,
     endpointOverride: String,
-    outputPath: String?
+    outputPath: String?,
+    fast: Bool = false
 ) -> String {
     if let err = SafetyControl.shared.abortErrorIfActive() { return err }
     let t0 = CFAbsoluteTimeGetCurrent()
@@ -552,34 +547,43 @@ func toolPerceive(
         if let err = SafetyControl.shared.sensitiveBlockError(pid: pid) { return err }
     }
 
-    let rawPath = "/tmp/quiet-mac-perceive-raw-\(pid)-\(windowIdx)-\(Int(Date().timeIntervalSince1970)).png"
-    defer { try? FileManager.default.removeItem(atPath: rawPath) }
-
     let targetFrame: CGRect
     let targetWid: CGWindowID
+    let capturedImg: CGImage
+    let captureMethod: String
+    var dirtySummary = ""
+
     if isDesktop {
-        let bounds = CGDisplayBounds(CGMainDisplayID())
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        proc.arguments = ["-x", "-m", rawPath]
-        do { try proc.run(); proc.waitUntilExit() } catch {
-            return "ERROR: desktop capture failed: \(error.localizedDescription)"
-        }
-        guard proc.terminationStatus == 0, FileManager.default.fileExists(atPath: rawPath) else {
-            return "ERROR: desktop capture failed (status \(proc.terminationStatus))"
-        }
-        targetFrame = bounds
+        let dcap = FastFrameCache.shared.captureDesktopImage(maxDimension: fast ? 1440 : 1920)
+        if let err = dcap.error { return err }
+        guard let img = dcap.image else { return "ERROR: desktop capture returned empty image" }
+        capturedImg = img
+        targetFrame = dcap.frame
         targetWid = 0
+        captureMethod = dcap.method
     } else {
-        let cap = captureWindowSilent(pid, windowIdx: windowIdx, path: rawPath)
-        if let err = cap.error { return err }
-        guard let f = cap.frame else { return "ERROR: unable to resolve window frame for pid=\(pid)" }
+        let hot = FastFrameCache.shared.captureHotImage(
+            pid: pid,
+            windowIdx: windowIdx,
+            maxAgeMs: fast ? 100 : 0,
+            maxDimension: fast ? 1280 : 1600
+        )
+        if let err = hot.error { return err }
+        guard let img = hot.image, let f = hot.frame else {
+            return "ERROR: unable to capture window frame for pid=\(pid)"
+        }
+        capturedImg = img
         targetFrame = f
-        targetWid = cap.wid
+        targetWid = hot.wid
+        captureMethod = hot.method
+        let diff = FastFrameCache.shared.diffAgainstBaseline(wid: targetWid, grid: hot.grid, updateBaseline: true)
+        if diff.hasBaseline {
+            dirtySummary = " changed=\(String(format: "%.1f%%", diff.changedRatio * 100.0))"
+        }
     }
 
     var candidates: [RawVisualCandidate] = []
-    var backendUsed = "native-vision"
+    var backendUsed = fast ? "native-vision-fast" : "native-vision"
     var extNote = ""
 
     let envEndpoint = ProcessInfo.processInfo.environment["QUIET_PERCEPTION_ENDPOINT"] ?? ""
@@ -587,22 +591,30 @@ func toolPerceive(
     let wantExternal = (backend.lowercased() == "external" || backend.lowercased() == "hybrid") && !endpoint.isEmpty
 
     if wantExternal {
-        let ext = detectExternalPerceptionCandidates(endpoint: endpoint, imagePath: rawPath, winFrame: targetFrame)
-        if !ext.candidates.isEmpty {
-            candidates.append(contentsOf: ext.candidates)
-            backendUsed = (backend.lowercased() == "external") ? "external" : "hybrid(external+native)"
-        } else if let e = ext.error {
-            extNote = " [external fallback: \(e)]"
+        let rawPath = "/tmp/quiet-mac-perceive-raw-\(pid)-\(windowIdx)-\(Int(Date().timeIntervalSince1970)).png"
+        defer { try? FileManager.default.removeItem(atPath: rawPath) }
+        if FastFrameCache.shared.saveCGImage(capturedImg, to: rawPath) {
+            let ext = detectExternalPerceptionCandidates(endpoint: endpoint, imagePath: rawPath, winFrame: targetFrame)
+            if !ext.candidates.isEmpty {
+                candidates.append(contentsOf: ext.candidates)
+                backendUsed = (backend.lowercased() == "external") ? "external" : "hybrid(external+native)"
+            } else if let e = ext.error {
+                extNote = " [external fallback: \(e)]"
+            }
         }
     }
 
     if backend.lowercased() != "external" || candidates.isEmpty {
-        candidates.append(contentsOf: detectNativeVisualCandidates(imagePath: rawPath, winFrame: targetFrame, includeIcons: includeIcons))
+        candidates.append(contentsOf: detectNativeVisualCandidates(cgImg: capturedImg, winFrame: targetFrame, includeIcons: includeIcons, fast: fast))
     }
 
+    var axCount = 0
     if includeAX && !isDesktop && pid > 0 {
-        candidates.append(contentsOf: collectAXVisualCandidates(pid: pid, windowIdx: windowIdx, winFrame: targetFrame))
+        let axCands = collectAXVisualCandidates(pid: pid, windowIdx: windowIdx, winFrame: targetFrame)
+        axCount = axCands.count
+        candidates.append(contentsOf: axCands)
     }
+    let channel = (!isDesktop && axCount >= 6) ? "semantic_ax+visual" : "visual_stream"
 
     let limit = max(10, min(150, maxRegions))
     let fused = fuseAndRankCandidates(candidates, maxRegions: limit)
@@ -637,10 +649,9 @@ func toolPerceive(
     let outPath = outputPath ?? "/tmp/quiet-mac-perceive-\(isDesktop ? "desktop" : "\(pid)-\(windowIdx)").png"
     var annotatedSaved = false
     if annotate {
-        annotatedSaved = renderSetOfMarkImage(sourcePath: rawPath, outputPath: outPath, regions: regions, winSize: targetFrame.size)
-    } else {
-        try? FileManager.default.removeItem(atPath: outPath)
-        annotatedSaved = (try? FileManager.default.copyItem(atPath: rawPath, toPath: outPath)) != nil
+        annotatedSaved = renderSetOfMarkImage(cgImg: capturedImg, outputPath: outPath, regions: regions, winSize: targetFrame.size)
+    } else if outputPath != nil {
+        annotatedSaved = FastFrameCache.shared.saveCGImage(capturedImg, to: outPath)
     }
 
     let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
@@ -658,7 +669,7 @@ func toolPerceive(
 
     var lines: [String] = []
     let ownerDesc = isDesktop ? "desktop" : "\(appName(pid)) pid=\(pid) wid=\(targetWid)"
-    lines.append("perceive: \(ownerDesc) regions=\(regions.count) backend=\(backendUsed)\(extNote) elapsed=\(elapsedMs)ms capture_id=\(captureId)")
+    lines.append("perceive: \(ownerDesc) channel=\(channel) method=\(captureMethod)\(dirtySummary) regions=\(regions.count) backend=\(backendUsed)\(extNote) elapsed=\(elapsedMs)ms capture_id=\(captureId)")
     if annotatedSaved {
         lines.append("annotated_image: \(outPath) (Set-of-Mark numbered badges 1..\(regions.count); inspect visually or click directly via `press(ref: \"@vN\")`)")
     }
@@ -736,6 +747,7 @@ let PERCEPTION_TOOLS: [[String: Any]] = [
                 "include_icons": ["type": "boolean", "description": "Detect icon contours, rectangles & salient visual objects (default true)"],
                 "include_ax": ["type": "boolean", "description": "Fuse actionable AX control bounds with visual detections (default true)"],
                 "annotate": ["type": "boolean", "description": "Draw high-contrast Set-of-Mark numbered boxes onto output PNG (default true)"],
+                "fast": ["type": "boolean", "description": "Fast hot-frame mode (~80-150ms): uses ScreenCaptureKit in-memory frame + fast Vision OCR and skips heavy contour/saliency passes (default false)"],
                 "max_regions": ["type": "number", "description": "Max fused regions to return (10-150, default 60)"],
                 "backend": ["type": "string", "description": "native (default: zero-dependency Apple Vision) | hybrid | external (uses QUIET_PERCEPTION_ENDPOINT)"],
                 "endpoint": ["type": "string", "description": "Optional external detector HTTP endpoint override"],
@@ -761,7 +773,8 @@ func dispatchPerceptionTool(_ name: String, _ a: [String: Any]) -> [String: Any]
         maxRegions: num("max_regions", 60),
         backend: str("backend").isEmpty ? "native" : str("backend"),
         endpointOverride: str("endpoint"),
-        outputPath: a["path"] as? String
+        outputPath: a["path"] as? String,
+        fast: flag("fast", false)
     )
     return textResult(r, isError: r.hasPrefix("ERROR"))
 }

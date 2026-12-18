@@ -601,6 +601,7 @@ const state = {
   hostAgentWindowIds: new Set(),
   hostAgentWids: new Set(),
   lastHostGuardSpawnAtMs: 0,
+  tabSnapshots: new Map(),
 };
 
 function markExpectNewTab(windowMs = 3500) {
@@ -909,6 +910,7 @@ async function finishAttach(ws) {
         if (id) {
           state.sessions.delete(id);
           state.agentTabs.delete(id);
+          state.tabSnapshots.delete(id);
           if (state.active === id) state.active = null;
         }
         return;
@@ -1347,13 +1349,349 @@ function pageSnapshot(limit) {
     text = document.body ? clean(document.body.innerText).slice(0, 3000) : "";
   } catch (e) {}
 
+  // Dual-channel auto detection: semantic DOM vs visual canvas/video/SVG-dominated surface
+  let canvasRatio = 0;
+  try {
+    const vw = Math.max(1, window.innerWidth || 1280);
+    const vh = Math.max(1, window.innerHeight || 800);
+    const vpArea = vw * vh;
+    for (const el of document.querySelectorAll("canvas,video,svg,iframe")) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 90) continue;
+      const ratio = (r.width * r.height) / vpArea;
+      if (ratio > canvasRatio) canvasRatio = ratio;
+    }
+  } catch (e) {}
+  const channel = elements.length < 4 && canvasRatio >= 0.28 ? "visual_canvas" : "semantic_dom";
+
   return {
     url: location.href,
     title: document.title,
     frames: docs.length - 1,
+    channel: channel,
+    canvasRatio: Math.round(canvasRatio * 100) / 100,
     headings: headings,
     elements: elements,
     text: text,
+  };
+}
+
+function pageWaitSettled(quietMs, initialIdleMs, maxWaitMs) {
+  /* Event-driven MutationObserver DOM settle detector with strict timeout (NO-HANG, no rAF). */
+  const qMs = Math.max(25, Number(quietMs) || 60);
+  const idleMs = Math.max(30, Number(initialIdleMs) || 85);
+  const capMs = Math.max(qMs + 20, Number(maxWaitMs) || 550);
+  const startUrl = location.href;
+  const startAt = Date.now();
+  return new Promise((resolve) => {
+    let settled = false;
+    let mutated = false;
+    let mutations = 0;
+    let quietTimer = null;
+    let idleTimer = null;
+    let capTimer = null;
+    let obs = null;
+    const finish = (reason) => {
+      if (settled) return;
+      settled = true;
+      try { if (obs) obs.disconnect(); } catch (e) {}
+      if (quietTimer) clearTimeout(quietTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (capTimer) clearTimeout(capTimer);
+      resolve({
+        settled: true,
+        reason,
+        mutated,
+        mutations,
+        urlChanged: location.href !== startUrl,
+        elapsedMs: Date.now() - startAt,
+      });
+    };
+    const root = document.documentElement || document.body || document;
+    try {
+      obs = new MutationObserver((list) => {
+        mutated = true;
+        mutations += list.length;
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        if (quietTimer) clearTimeout(quietTimer);
+        quietTimer = setTimeout(() => finish("mutated_settled"), qMs);
+      });
+      obs.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+    } catch (e) {
+      return finish("observer_unavailable");
+    }
+    idleTimer = setTimeout(() => {
+      if (!mutated) finish("idle_no_mutation");
+    }, idleMs);
+    capTimer = setTimeout(() => finish("max_wait_cap"), capMs);
+  });
+}
+
+function pageCompactSnapshot(limit) {
+  /* Fast compact semantic snapshot + dual-channel detector for zero-round-trip Action-with-Delta. */
+  const cap = Number(limit) > 0 ? Number(limit) : 180;
+  const SEL =
+    'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[role="switch"],[role="menuitem"],[contenteditable=""],[contenteditable="true"],[onclick]';
+  const docs = [document];
+  for (const f of document.querySelectorAll("iframe,frame")) {
+    try { if (f.contentDocument) docs.push(f.contentDocument); } catch (e) {}
+  }
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const s = getComputedStyle(el);
+    return !(s.visibility === "hidden" || s.display === "none" || Number(s.opacity) === 0);
+  };
+  const clean = (s) => String(s || "").replace(/\s+/g, " ").trim().replace(/"/g, "'");
+  const labelOf = (el) => {
+    let t = clean(el.innerText);
+    if (!t) {
+      t = clean(
+        el.getAttribute("aria-label") ||
+          el.getAttribute("placeholder") ||
+          el.getAttribute("title") ||
+          el.getAttribute("alt") ||
+          el.value ||
+          ""
+      );
+    }
+    if (!t) t = clean(el.getAttribute("name") || el.id || "");
+    return t.slice(0, 72);
+  };
+
+  for (const doc of docs) {
+    for (const el of doc.querySelectorAll("[data-pi-ref]")) el.removeAttribute("data-pi-ref");
+  }
+
+  const items = [];
+  let n = 0;
+  let full = false;
+  for (const doc of docs) {
+    if (full) break;
+    for (const el of doc.querySelectorAll(SEL)) {
+      if (!isVisible(el)) continue;
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (tag === "input" && type === "hidden") continue;
+      const ref = "e" + ++n;
+      el.setAttribute("data-pi-ref", ref);
+      const lbl = labelOf(el);
+      const parts = ["@" + ref, type ? tag + "[" + type + "]" : tag];
+      if (lbl) parts.push('"' + lbl + '"');
+      let stateSig = "";
+      if ((tag === "input" || tag === "textarea") && el.value) {
+        const v = clean(el.value).slice(0, 40);
+        parts.push('value="' + v + '"');
+        stateSig += "|v:" + v;
+      }
+      if (tag === "select") {
+        const o = el.options[el.selectedIndex];
+        if (o) {
+          const sv = clean(o.text).slice(0, 40);
+          parts.push('selected="' + sv + '"');
+          stateSig += "|s:" + sv;
+        }
+      }
+      if (el.getAttribute("aria-expanded")) {
+        const ex = el.getAttribute("aria-expanded");
+        parts.push("expanded=" + ex);
+        stateSig += "|ex:" + ex;
+      }
+      if (el.checked === true) {
+        parts.push("[checked]");
+        stateSig += "|chk:1";
+      }
+      if (el.disabled || el.getAttribute("aria-disabled") === "true") {
+        parts.push("[disabled]");
+        stateSig += "|dis:1";
+      }
+      const hrefRaw = tag === "a" ? String(el.getAttribute("href") || "").slice(0, 64) : "";
+      const idOrName = String(el.id || el.getAttribute("name") || "").slice(0, 32);
+      const sig = `${tag}:${type}:${idOrName}:${hrefRaw || lbl.slice(0, 40)}`;
+      items.push({ ref: "@" + ref, sig, stateSig, line: parts.join(" ") });
+      if (items.length >= cap) {
+        full = true;
+        break;
+      }
+    }
+  }
+
+  let canvasRatio = 0;
+  try {
+    const vw = Math.max(1, window.innerWidth || 1280);
+    const vh = Math.max(1, window.innerHeight || 800);
+    const vpArea = vw * vh;
+    for (const el of document.querySelectorAll("canvas,video,svg,iframe")) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 120 || r.height < 90) continue;
+      const ratio = (r.width * r.height) / vpArea;
+      if (ratio > canvasRatio) canvasRatio = ratio;
+    }
+  } catch (e) {}
+  const channel = items.length < 4 && canvasRatio >= 0.28 ? "visual_canvas" : "semantic_dom";
+
+  return {
+    url: location.href,
+    title: document.title || "",
+    readyState: document.readyState || "",
+    channel,
+    canvasRatio: Math.round(canvasRatio * 100) / 100,
+    total: items.length,
+    items,
+  };
+}
+
+function pageWaitCondition(selector, textNeedle, absent, timeoutMs) {
+  /* Event-driven MutationObserver wait for CSS selector or text to appear/disappear (NO-HANG). */
+  const maxMs = Math.max(100, Math.min(60000, Number(timeoutMs) || 5000));
+  const wantAbsent = Boolean(absent);
+  const needle = String(textNeedle || "").trim().toLowerCase();
+  const sel = String(selector || "").trim();
+  const startAt = Date.now();
+
+  const matchesNow = () => {
+    let ok = false;
+    if (sel) {
+      try {
+        const el = document.querySelector(sel);
+        if (el) {
+          const r = el.getBoundingClientRect();
+          const s = getComputedStyle(el);
+          ok = r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+          if (ok && needle) {
+            ok = String(el.innerText || el.textContent || "").toLowerCase().includes(needle);
+          }
+        }
+      } catch (e) { ok = false; }
+    } else if (needle) {
+      const bodyTxt = String((document.body && document.body.innerText) || "").toLowerCase();
+      ok = bodyTxt.includes(needle);
+    }
+    return wantAbsent ? !ok : ok;
+  };
+
+  if (matchesNow()) {
+    return Promise.resolve({ ok: true, matched: true, elapsedMs: 0 });
+  }
+
+  return new Promise((resolve) => {
+    let done = false;
+    let obs = null;
+    let pollTimer = null;
+    let capTimer = null;
+    const finish = (matched) => {
+      if (done) return;
+      done = true;
+      try { if (obs) obs.disconnect(); } catch (e) {}
+      if (pollTimer) clearInterval(pollTimer);
+      if (capTimer) clearTimeout(capTimer);
+      resolve({ ok: matched, matched, elapsedMs: Date.now() - startAt });
+    };
+    const check = () => { if (matchesNow()) finish(true); };
+    try {
+      const root = document.documentElement || document.body || document;
+      obs = new MutationObserver(check);
+      obs.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
+    } catch (e) {}
+    pollTimer = setInterval(check, 60);
+    capTimer = setTimeout(() => finish(matchesNow()), maxMs);
+  });
+}
+
+function pageCheckCondition(selector, textNeedle) {
+  const sel = String(selector || "").trim();
+  const needle = String(textNeedle || "").trim().toLowerCase();
+  if (sel) {
+    try {
+      const el = document.querySelector(sel);
+      if (!el) return { matched: false };
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      const vis = r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
+      if (!vis) return { matched: false };
+      if (needle) {
+        return { matched: String(el.innerText || el.textContent || "").toLowerCase().includes(needle) };
+      }
+      return { matched: true };
+    } catch (e) { return { matched: false }; }
+  }
+  if (needle) {
+    const bodyTxt = String((document.body && document.body.innerText) || "").toLowerCase();
+    return { matched: bodyTxt.includes(needle) };
+  }
+  return { matched: false };
+}
+
+function pageFindElementRef(textNeedle, selector, roleFilter, inputOnly) {
+  /* Zero-snapshot inline element lookup for macro batch ops (find_click / find_type). */
+  const docs = [document];
+  for (const f of document.querySelectorAll("iframe,frame")) {
+    try { if (f.contentDocument) docs.push(f.contentDocument); } catch (e) {}
+  }
+  const isVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const s = getComputedStyle(el);
+    return !(s.visibility === "hidden" || s.display === "none" || Number(s.opacity) === 0);
+  };
+  const sel = String(selector || "").trim();
+  const needle = String(textNeedle || "").trim().toLowerCase();
+  const wantRole = String(roleFilter || "").trim().toLowerCase();
+
+  let chosen = null;
+  if (sel) {
+    for (const doc of docs) {
+      try {
+        const list = Array.from(doc.querySelectorAll(sel)).filter(isVisible);
+        if (list.length) {
+          if (needle) {
+            chosen = list.find((el) => String(el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.value || "").toLowerCase().includes(needle)) || null;
+          } else {
+            chosen = list[0];
+          }
+          if (chosen) break;
+        }
+      } catch (e) {}
+    }
+  }
+  if (!chosen && needle) {
+    const querySel = inputOnly
+      ? 'input:not([type="hidden"]),textarea,select,[contenteditable=""],[contenteditable="true"],[role="textbox"],[role="combobox"]'
+      : 'a[href],button,input:not([type="hidden"]),select,textarea,summary,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="combobox"],[role="switch"],[role="menuitem"],[contenteditable=""],[contenteditable="true"],[onclick]';
+    let bestScore = -1;
+    for (const doc of docs) {
+      for (const el of doc.querySelectorAll(querySel)) {
+        if (!isVisible(el)) continue;
+        const tag = (el.tagName || "").toLowerCase();
+        const r = String(el.getAttribute("role") || "").toLowerCase();
+        if (wantRole && tag !== wantRole && r !== wantRole) continue;
+        const txt = String(
+          el.innerText ||
+            el.getAttribute("aria-label") ||
+            el.getAttribute("placeholder") ||
+            el.getAttribute("title") ||
+            el.getAttribute("name") ||
+            ""
+        ).replace(/\s+/g, " ").trim().toLowerCase();
+        if (!txt || !txt.includes(needle)) continue;
+        const score = txt === needle ? 100 : Math.max(1, 60 - Math.min(50, txt.length - needle.length));
+        if (score > bestScore) {
+          bestScore = score;
+          chosen = el;
+        }
+      }
+    }
+  }
+  if (!chosen) {
+    return { ok: false, error: `find element matched 0 targets (selector='${sel}', text='${textNeedle || ""}')` };
+  }
+  const ref = "m" + Math.floor(Math.random() * 900000 + 100000);
+  chosen.setAttribute("data-pi-ref", ref);
+  return {
+    ok: true,
+    ref: "@" + ref,
+    tag: (chosen.tagName || "").toLowerCase(),
+    label: String(chosen.innerText || chosen.getAttribute("aria-label") || chosen.getAttribute("placeholder") || "").replace(/\s+/g, " ").trim().slice(0, 60),
   };
 }
 
@@ -1485,7 +1823,7 @@ function pageResolveTarget(ref, rawX, rawY) {
   let el = null;
   let ownerFrame = null;
   let ownerDoc = document;
-  if (ref && /^e\d+$/.test(ref)) {
+  if (ref && /^[em]\d+$/.test(ref)) {
     for (let i = 0; i < docs.length; i++) {
       el = docs[i].querySelector('[data-pi-ref="' + ref + '"]');
       if (el) {
@@ -1607,7 +1945,7 @@ function pageClick(ref, preferBackground, isWinPlatform) {
     } catch (e) {}
   }
   let el = null;
-  if (/^e\d+$/.test(ref)) {
+  if (/^[em]\d+$/.test(ref)) {
     for (const doc of docs) {
       el = doc.querySelector('[data-pi-ref="' + ref + '"]');
       if (el) break;
@@ -1674,7 +2012,7 @@ function pageType(ref, text, submit) {
   let el = null;
   // @ref first, then a CSS selector, so no snapshot is needed when the target
   // is easy to name.
-  if (/^e\d+$/.test(ref)) {
+  if (/^[em]\d+$/.test(ref)) {
     for (const doc of docs) {
       el = doc.querySelector('[data-pi-ref="' + ref + '"]');
       if (el) break;
@@ -1842,7 +2180,7 @@ function pageCursorFx(ref, kind, label, accentColor) {
       }
       let el = null;
       let ownerFrame = null;
-      if (/^e\d+$/.test(ref)) {
+      if (/^[em]\d+$/.test(ref)) {
         for (let i = 0; i < docs.length; i++) {
           el = docs[i].querySelector('[data-pi-ref="' + ref + '"]');
           if (el) {
@@ -2059,19 +2397,128 @@ function pageCursorFx(ref, kind, label, accentColor) {
 
 /* --------------------------------------------------------------- waiting ---- */
 
+async function waitSettled({ quietMs = 60, initialIdleMs = 85, maxWaitMs = 500 } = {}) {
+  try {
+    return await run(pageWaitSettled, quietMs, initialIdleMs, maxWaitMs);
+  } catch {
+    // Full page navigation destroyed previous JS context -> wait cleanly for new document load
+    await waitForLoad(5000);
+    return { settled: true, reason: "navigation_reload", urlChanged: true };
+  }
+}
+
 async function waitForLoad(maxMs = 20000) {
   const deadline = Date.now() + maxMs;
   while (Date.now() < deadline) {
     try {
       const s = await evaluate("document.readyState");
       if (s === "complete") {
-        await sleep(300);
+        try {
+          await run(pageWaitSettled, 45, 55, 260);
+        } catch {
+          await sleep(60);
+        }
         return true;
       }
     } catch {}
-    await sleep(150);
+    await sleep(55);
   }
   return false;
+}
+
+function recordTabSnapshotFromFull(targetId, snap) {
+  if (!targetId || !snap) return;
+  const sigMap = new Map();
+  for (const line of snap.elements || []) {
+    const cleanLine = String(line || "");
+    const withoutRef = cleanLine.replace(/^@e\d+\s+/, "");
+    sigMap.set(withoutRef, { line: cleanLine, stateSig: withoutRef });
+  }
+  state.tabSnapshots.set(targetId, {
+    url: snap.url || "",
+    title: snap.title || "",
+    sigMap,
+    capturedAt: Date.now(),
+  });
+}
+
+async function computeActionDelta({ beforeTabIds = null, limit = 180 } = {}) {
+  try {
+    const activeId = state.active;
+    const prev = activeId ? state.tabSnapshots.get(activeId) : null;
+    const cur = await run(pageCompactSnapshot, limit);
+    if (!cur) return null;
+
+    const newSigMap = new Map();
+    const added = [];
+    const changed = [];
+    for (const item of cur.items || []) {
+      const key = item.sig;
+      const dedupKey = newSigMap.has(key) ? `${key}#${newSigMap.size}` : key;
+      newSigMap.set(dedupKey, { line: item.line, stateSig: item.stateSig });
+      if (prev) {
+        const old = prev.sigMap.get(dedupKey) || prev.sigMap.get(item.line.replace(/^@e\d+\s+/, ""));
+        if (!old) {
+          if (added.length < 24) added.push(item.line);
+        } else if (old.stateSig !== item.stateSig && old.line.replace(/^@e\d+\s+/, "") !== item.line.replace(/^@e\d+\s+/, "")) {
+          if (changed.length < 12) changed.push(item.line);
+        }
+      }
+    }
+
+    let removedCount = 0;
+    if (prev) {
+      for (const k of prev.sigMap.keys()) {
+        if (!newSigMap.has(k)) removedCount++;
+      }
+    }
+
+    let newTabs = [];
+    if (beforeTabIds) {
+      try {
+        const nowTabs = await listTabs();
+        newTabs = nowTabs
+          .map((t, idx) => ({ index: idx, targetId: t.targetId, title: t.title, url: t.url }))
+          .filter((t) => !beforeTabIds.has(t.targetId))
+          .map(({ index, title, url }) => ({ index, title, url }));
+      } catch {}
+    }
+
+    if (activeId) {
+      state.tabSnapshots.set(activeId, {
+        url: cur.url || "",
+        title: cur.title || "",
+        sigMap: newSigMap,
+        capturedAt: Date.now(),
+      });
+    }
+
+    const urlChanged = prev ? prev.url !== cur.url : false;
+    const titleChanged = prev ? prev.title !== cur.title : false;
+    const out = {
+      channel: cur.channel,
+      totalInteractive: cur.total,
+    };
+    if (!prev || urlChanged) out.url = cur.url;
+    if (urlChanged) out.urlChanged = true;
+    if (!prev || titleChanged) out.title = cur.title;
+    if (newTabs.length) out.newTabs = newTabs;
+    if (!prev) {
+      // First delta on this tab -> send top 20 actionable elements so caller can act immediately
+      out.elementsPreview = (cur.items || []).slice(0, 20).map((it) => it.line);
+    } else {
+      if (added.length) out.added = added;
+      if (changed.length) out.changed = changed;
+      if (removedCount > 0) out.removedCount = removedCount;
+    }
+    if (cur.channel === "visual_canvas") {
+      out.canvasRatio = cur.canvasRatio;
+      out.hint = "visual_canvas detected (low DOM semantics): prefer screenshot + coordinate click/drag";
+    }
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ tools --- */
@@ -2079,10 +2526,14 @@ async function waitForLoad(maxMs = 20000) {
 const TOOLS = [
   {
     name: "navigate",
-    description: "Open a URL and wait for the page to load. Then call `snapshot`.",
+    description:
+      "Open a URL and wait for DOM load/settle. Automatically returns a compact `delta` (channel + ready-to-click `@eN` elements preview) unless `delta: false`.",
     inputSchema: {
       type: "object",
-      properties: { url: { type: "string", description: "Absolute URL, e.g. https://example.com" } },
+      properties: {
+        url: { type: "string", description: "Absolute URL, e.g. https://example.com" },
+        delta: { type: "boolean", description: "Include compact UI delta/elements preview (default true)" },
+      },
       required: ["url"],
     },
   },
@@ -2111,19 +2562,21 @@ const TOOLS = [
         button: { type: "string", enum: ["left", "middle", "right"], description: "Mouse button, default left" },
         click_count: { type: "number", description: "1 (default single click), 2 (double-click), or 3 (triple-click)" },
         foreground: { type: "boolean", description: "Set true to disable automatic Cmd/Ctrl background-tab downgrade for _blank links (default false)" },
+        delta: { type: "boolean", description: "Auto-return compact DOM/tab delta with fresh `@eN` refs after settle to save extra snapshot round-trips (default true)" },
       },
     },
   },
   {
     name: "type",
     description:
-      "Type text into an input, textarea or contenteditable element (@ref from the snapshot, or a CSS selector). submit=true also presses Enter and submits the form.",
+      "Type text into an input, textarea or contenteditable element (@ref from the snapshot, or a CSS selector). submit=true also presses Enter and submits the form. Automatically waits for DOM settle and includes compact `delta` unless `delta: false`.",
     inputSchema: {
       type: "object",
       properties: {
         ref: { type: "string", description: "@e12, e12, or a CSS selector like input[name=q]" },
         text: { type: "string" },
         submit: { type: "boolean", description: "Submit the form afterwards. Default false." },
+        delta: { type: "boolean", description: "Include compact UI delta after settle (default true)" },
       },
       required: ["ref", "text"],
     },
@@ -2133,7 +2586,10 @@ const TOOLS = [
     description: "Press a key on the focused element: Enter, Escape, Tab, ArrowDown, PageDown...",
     inputSchema: {
       type: "object",
-      properties: { key: { type: "string" } },
+      properties: {
+        key: { type: "string" },
+        delta: { type: "boolean", description: "Include compact UI delta after settle (default true)" },
+      },
       required: ["key"],
     },
   },
@@ -2178,11 +2634,14 @@ const TOOLS = [
   },
   {
     name: "wait",
-    description: "Wait for a CSS selector to appear, or just wait N seconds when no selector is given.",
+    description:
+      "Event-driven MutationObserver wait for a CSS selector or page text to appear (or disappear when `absent: true`), or wait N seconds when neither is given.",
     inputSchema: {
       type: "object",
       properties: {
-        selector: { type: "string" },
+        selector: { type: "string", description: "Optional CSS selector to wait for" },
+        text: { type: "string", description: "Optional visible text substring to wait for" },
+        absent: { type: "boolean", description: "Wait until selector/text disappears (default false)" },
         seconds: { type: "number", description: "Max seconds to wait, default 10" },
       },
     },
@@ -2218,16 +2677,17 @@ const TOOLS = [
   {
     name: "batch",
     description:
-      "Execute up to 50 browser steps (`navigate`, `click`, `type`, `press`, `scroll`, `drag`, `wait`, `snapshot`, `screenshot`, `back`, `eval`) in a single MCP round-trip. Supports optional `save_as` / `$var` binding across steps and checks emergency stop before every step.",
+      "High-speed macro runner: execute up to 50 browser steps in a single MCP round-trip with zero intermediate LLM waits. Supports all core ops (`navigate`, `click`, `type`, `press`, `scroll`, `drag`, `wait`, `snapshot`, `screenshot`, `back`, `eval`, `tabs`) PLUS event-driven fast macro ops: `wait_text`, `wait_selector`, `wait_change`, `find_click` (click by visible text/selector without prior snapshot), `find_type` (type by label/placeholder/selector), and `if_exists` (`then`/`else` conditional branching). Returns one compact final UI delta automatically.",
     inputSchema: {
       type: "object",
       properties: {
         steps: {
           type: "array",
-          description: "Ordered array of step objects (max 50), each with `op`, optional `save_as`, and tool-specific fields.",
+          description: "Ordered array of step objects (max 50), each with `op`, optional `save_as`, and op-specific fields.",
           items: { type: "object" },
         },
         stop_on_error: { type: "boolean", description: "Stop on first error (default true)" },
+        final_delta: { type: "boolean", description: "Append compact UI delta with fresh @refs at the end of batch (default true)" },
       },
       required: ["steps"],
     },
@@ -2341,6 +2801,13 @@ const json = (o) => text(JSON.stringify(o, null, 2));
 function formatSnapshot(s, wantText) {
   const out = [`URL: ${s.url}`];
   if (s.title) out.push(`TITLE: ${s.title}`);
+  if (s.channel) {
+    out.push(
+      s.channel === "visual_canvas"
+        ? `CHANNEL: visual_canvas (canvasRatio=${s.canvasRatio || 0}; low DOM semantics — prefer screenshot + coordinate click/drag)`
+        : `CHANNEL: semantic_dom`
+    );
+  }
   if (s.frames > 0) out.push(`IFRAMES: ${s.frames} (same-origin frames included)`);
   if (s.headings.length) out.push("", "HEADINGS:", ...s.headings.map((h) => "  " + h));
   out.push("", `INTERACTIVE (${s.elements.length}):`);
@@ -2384,14 +2851,18 @@ async function executeClick(args) {
     hasXY ? Number(args.y) : null
   );
   const preferBackground = args.foreground !== true;
+  const wantDelta = args.delta !== false && !args._inBatch;
+  const beforeTabIds = wantDelta ? new Set((await listTabs().catch(() => [])).map((t) => t.targetId)) : null;
+
   if (!info || !info.ok) {
     if (info && info.reason === "zero_rect" && cleanRef) {
       markExpectNewTab(3500);
       armActionShield("cdp_click_fallback", 2200);
       const fallback = await run(pageClick, cleanRef, preferBackground, IS_WIN);
       armActionShield("cdp_click_post", 1200);
-      await sleep(300);
-      return json(fallback);
+      await waitSettled({ quietMs: 55, initialIdleMs: 85, maxWaitMs: 420 });
+      const delta = wantDelta ? await computeActionDelta({ beforeTabIds }) : null;
+      return json(delta ? { ...fallback, delta } : fallback);
     }
     return json({ ok: false, error: (info && info.error) || `click target unavailable: ${info && info.reason}` });
   }
@@ -2429,8 +2900,9 @@ async function executeClick(args) {
   if (info.occluded && cleanRef && btn === "left" && clicks === 1) {
     const fallback = await run(pageClick, cleanRef, preferBackground, IS_WIN);
     armActionShield("cdp_click_post", 1200);
-    await sleep(350);
-    return json({ ...fallback, occluded: true });
+    await waitSettled({ quietMs: 55, initialIdleMs: 85, maxWaitMs: 420 });
+    const delta = wantDelta ? await computeActionDelta({ beforeTabIds }) : null;
+    return json(delta ? { ...fallback, occluded: true, delta } : { ...fallback, occluded: true });
   }
 
   if (sid) {
@@ -2440,7 +2912,7 @@ async function executeClick(args) {
         { type: "mouseMoved", x: info.x, y: info.y, button: "none", buttons: 0, modifiers: cdpModifiers },
         sid
       );
-      await sleep(16);
+      await sleep(12);
       for (let clickIndex = 1; clickIndex <= clicks; clickIndex++) {
         await state.cdp.send(
           "Input.dispatchMouseEvent",
@@ -2455,7 +2927,7 @@ async function executeClick(args) {
           },
           sid
         );
-        await sleep(26);
+        await sleep(22);
         await state.cdp.send(
           "Input.dispatchMouseEvent",
           {
@@ -2469,11 +2941,16 @@ async function executeClick(args) {
           },
           sid
         );
-        if (clickIndex < clicks) await sleep(36);
+        if (clickIndex < clicks) await sleep(30);
       }
       armActionShield("cdp_click_post", 1200);
-      await sleep(350);
-      return json({
+      await waitSettled({
+        quietMs: 55,
+        initialIdleMs: useBackgroundModifier ? 140 : 80,
+        maxWaitMs: 450,
+      });
+      const delta = wantDelta ? await computeActionDelta({ beforeTabIds }) : null;
+      const out = {
         ok: true,
         method: "cdp_trusted",
         button: btn,
@@ -2484,7 +2961,9 @@ async function executeClick(args) {
         y: Math.round(info.y),
         tag: info.tag,
         label: info.label,
-      });
+      };
+      if (delta) out.delta = delta;
+      return json(out);
     } catch {}
   }
 
@@ -2492,8 +2971,9 @@ async function executeClick(args) {
     ? await run(pageClick, cleanRef, preferBackground, IS_WIN)
     : { ok: false, error: "CDP mouse click failed" };
   armActionShield("cdp_click_post", 1200);
-  await sleep(350);
-  return json(fallback);
+  await waitSettled({ quietMs: 55, initialIdleMs: 85, maxWaitMs: 420 });
+  const delta = wantDelta ? await computeActionDelta({ beforeTabIds }) : null;
+  return json(delta ? { ...fallback, delta } : fallback);
 }
 
 async function executeScroll(args) {
@@ -2764,12 +3244,17 @@ async function executeBatch(args) {
   if (steps.length > 50) throw new Error(`max 50 steps per batch (got ${steps.length})`);
 
   const stopOnError = args.stop_on_error !== false;
+  const wantFinalDelta = args.final_delta !== false;
   const startedAt = Date.now();
+  const beforeTabIds = wantFinalDelta ? new Set((await listTabs().catch(() => [])).map((t) => t.targetId)) : null;
   const results = [];
   const vars = new Map();
   let okCount = 0;
   let failCount = 0;
-  const allowed = new Set([
+  let executedBudget = 0;
+  const MAX_TOTAL_STEPS = 80;
+
+  const coreAllowed = new Set([
     "navigate",
     "click",
     "type",
@@ -2781,35 +3266,122 @@ async function executeBatch(args) {
     "screenshot",
     "back",
     "eval",
+    "tabs",
+  ]);
+  const macroOps = new Set([
+    "wait_text",
+    "wait_selector",
+    "wait_change",
+    "find_click",
+    "find_type",
+    "if_exists",
   ]);
 
-  try {
-    for (let idx = 0; idx < steps.length; idx++) {
-      checkEmergencyStop(`batch[${idx + 1}]`);
-      const step = steps[idx] || {};
+  async function runStepList(list, prefix = "", depth = 0) {
+    if (depth > 3) throw new Error("batch if_exists nesting exceeded max depth 3");
+    for (let idx = 0; idx < list.length; idx++) {
+      if (++executedBudget > MAX_TOTAL_STEPS) {
+        throw new Error(`batch exceeded max ${MAX_TOTAL_STEPS} total executed steps`);
+      }
+      const tag = prefix ? `${prefix}.${idx + 1}` : `${idx + 1}/${list.length}`;
+      checkEmergencyStop(`batch[${tag}]`);
+      const step = list[idx] || {};
       const op = String(step.op || "").trim().toLowerCase();
-      if (!allowed.has(op)) {
+      if (!coreAllowed.has(op) && !macroOps.has(op)) {
         failCount++;
-        results.push(`[${idx + 1}/${steps.length}] ${op || "?"}: ERROR unknown/disallowed batch op`);
-        if (stopOnError) break;
+        results.push(`[${tag}] ${op || "?"}: ERROR unknown/disallowed batch op`);
+        if (stopOnError) return false;
         continue;
       }
       try {
         const resolvedArgs = resolveBatchValue(step, vars);
-        const stepResult = await callTool(op, resolvedArgs);
-        const summary = (stepResult && stepResult.content && stepResult.content[0] && stepResult.content[0].text) || "ok";
+        let summary = "ok";
+
+        if (op === "wait_text" || op === "wait_selector") {
+          const timeoutMs = Number(resolvedArgs.timeout_ms || (resolvedArgs.seconds ? Number(resolvedArgs.seconds) * 1000 : 5000));
+          const sel = op === "wait_selector" ? String(resolvedArgs.selector || "") : String(resolvedArgs.selector || "");
+          const txt = op === "wait_text" ? String(resolvedArgs.text || "") : String(resolvedArgs.text || "");
+          const absent = Boolean(resolvedArgs.absent);
+          const w = await run(pageWaitCondition, sel, txt, absent, timeoutMs);
+          if (!w || !w.matched) {
+            throw new Error(`timeout after ${timeoutMs}ms waiting for ${absent ? "absence of " : ""}${sel || txt}`);
+          }
+          summary = `matched in ${w.elapsedMs}ms`;
+        } else if (op === "wait_change") {
+          const quietMs = Number(resolvedArgs.quiet_ms || 65);
+          const timeoutMs = Number(resolvedArgs.timeout_ms || 2500);
+          const w = await waitSettled({ quietMs, initialIdleMs: Math.min(timeoutMs, 1200), maxWaitMs: timeoutMs });
+          summary = `${w.reason} (${w.elapsedMs || 0}ms, mutations=${w.mutations || 0})`;
+        } else if (op === "find_click") {
+          const found = await run(
+            pageFindElementRef,
+            resolvedArgs.text || "",
+            resolvedArgs.selector || "",
+            resolvedArgs.role || "",
+            false
+          );
+          if (!found || !found.ok) throw new Error((found && found.error) || "find_click target not found");
+          const clickRes = await callTool("click", {
+            ref: found.ref,
+            button: resolvedArgs.button,
+            click_count: resolvedArgs.click_count,
+            foreground: resolvedArgs.foreground,
+            _inBatch: true,
+            delta: false,
+          });
+          summary = `clicked ${found.tag} "${found.label}" -> ${((clickRes?.content?.[0]?.text) || "ok").replace(/\s+/g, " ").slice(0, 100)}`;
+        } else if (op === "find_type") {
+          const found = await run(
+            pageFindElementRef,
+            resolvedArgs.text || "",
+            resolvedArgs.selector || "",
+            resolvedArgs.role || "",
+            true
+          );
+          if (!found || !found.ok) throw new Error((found && found.error) || "find_type input not found");
+          const val = resolvedArgs.value !== undefined ? resolvedArgs.value : (resolvedArgs.input || "");
+          const typeRes = await callTool("type", {
+            ref: found.ref,
+            text: String(val),
+            submit: Boolean(resolvedArgs.submit),
+            _inBatch: true,
+            delta: false,
+          });
+          summary = `typed into ${found.tag} "${found.label}" -> ${((typeRes?.content?.[0]?.text) || "ok").replace(/\s+/g, " ").slice(0, 100)}`;
+        } else if (op === "if_exists") {
+          const chk = await run(pageCheckCondition, resolvedArgs.selector || "", resolvedArgs.text || "");
+          const matched = Boolean(chk && chk.matched);
+          const branch = matched ? (Array.isArray(step.then) ? step.then : []) : (Array.isArray(step.else) ? step.else : []);
+          okCount++;
+          results.push(`[${tag}] if_exists(${resolvedArgs.selector || resolvedArgs.text || ""}): ${matched ? "THEN" : "ELSE"} (${branch.length} substeps)`);
+          if (branch.length) {
+            const okBranch = await runStepList(branch, tag, depth + 1);
+            if (!okBranch && stopOnError) return false;
+          }
+          continue;
+        } else {
+          // Core op: disable per-step delta overhead inside batch; one unified final_delta is emitted at the end
+          const stepResult = await callTool(op, { ...resolvedArgs, _inBatch: true, delta: false });
+          summary = (stepResult && stepResult.content && stepResult.content[0] && stepResult.content[0].text) || "ok";
+        }
+
         if (step.save_as) {
           const varName = String(step.save_as).trim().replace(/^\$/, "");
           if (varName) vars.set(varName, parseBatchOutput(summary));
         }
         okCount++;
-        results.push(`[${idx + 1}/${steps.length}] ${op}: ${String(summary).replace(/\s+/g, " ").slice(0, 160)}`);
+        results.push(`[${tag}] ${op}: ${String(summary).replace(/\s+/g, " ").slice(0, 160)}`);
       } catch (err) {
         failCount++;
-        results.push(`[${idx + 1}/${steps.length}] ${op}: ERROR ${(err && err.message) || err}`);
-        if (stopOnError) break;
+        results.push(`[${tag}] ${op}: ERROR ${(err && err.message) || err}`);
+        if (stopOnError) return false;
       }
     }
+    return true;
+  }
+
+  try {
+    await runStepList(steps);
   } finally {
     vars.clear();
   }
@@ -2817,6 +3389,10 @@ async function executeBatch(args) {
   const header = `batch complete: ok=${okCount} failed=${failCount} total=${steps.length} elapsed=${Date.now() - startedAt}ms`;
   if (failCount > 0 && stopOnError) {
     throw new Error(`${header}\n${results.join("\n")}`);
+  }
+  const finalDelta = wantFinalDelta ? await computeActionDelta({ beforeTabIds }) : null;
+  if (finalDelta) {
+    return text(`${header}\n${results.join("\n")}\n\nFINAL DELTA:\n${JSON.stringify(finalDelta, null, 2)}`);
   }
   return text(`${header}\n${results.join("\n")}`);
 }
@@ -3066,19 +3642,25 @@ async function callTool(name, args = {}) {
       let hostLabel = url;
       try { hostLabel = new URL(url).hostname || url; } catch {}
       emitPiPBrowserEvent("inspect", `打开 ${hostLabel}`).catch(() => {});
+      if (state.active) state.tabSnapshots.delete(state.active);
       await state.cdp.send("Page.navigate", { url }, sid);
       const ok = await waitForLoad();
       armActionShield("cdp_navigate_post", 1200);
       const info = await run(pageInfo);
       emitPiPBrowserEvent("inspect", `已加载 ${hostLabel}`, { title: info?.title || hostLabel }).catch(() => {});
+      const wantDelta = args.delta !== false && !args._inBatch;
+      const delta = wantDelta ? await computeActionDelta() : null;
       return text(
-        `${ok ? "loaded" : "load timed out (page may still be usable)"}\n${JSON.stringify(info)}`,
+        delta
+          ? `${ok ? "loaded" : "load timed out (page may still be usable)"}\n${JSON.stringify({ ...info, delta })}`
+          : `${ok ? "loaded" : "load timed out (page may still be usable)"}\n${JSON.stringify(info)}`,
       );
     }
     case "snapshot": {
       const want = Number(args.limit);
       const limit = Math.min(1000, Math.max(1, Number.isFinite(want) && want > 0 ? want : 300));
       const s = await run(pageSnapshot, limit);
+      if (state.active) recordTabSnapshotFromFull(state.active, s);
       emitPiPBrowserEvent("inspect", "读取页面快照", { title: s?.title || "" }).catch(() => {});
       return text(formatSnapshot(s, args.text));
     }
@@ -3087,6 +3669,7 @@ async function callTool(name, args = {}) {
     case "type": {
       const cleanRef = String(args.ref || "").replace(/^@/, "");
       const txt = String(args.text == null ? "" : args.text);
+      const wantDelta = args.delta !== false && !args._inBatch;
       armActionShield(args.submit ? "cdp_type_submit" : "cdp_type", args.submit ? 2500 : 1500);
       let fx = null;
       if (CURSOR_ENABLED) {
@@ -3101,11 +3684,17 @@ async function callTool(name, args = {}) {
       }).catch(() => {});
       const r = await run(pageType, cleanRef, txt, Boolean(args.submit));
       armActionShield("cdp_type_post", 1200);
-      await sleep(r.submitted ? 900 : 200);
-      return json(r);
+      await waitSettled(
+        r.submitted
+          ? { quietMs: 75, initialIdleMs: 130, maxWaitMs: 850 }
+          : { quietMs: 40, initialIdleMs: 55, maxWaitMs: 220 }
+      );
+      const delta = wantDelta ? await computeActionDelta() : null;
+      return json(delta ? { ...r, delta } : r);
     }
     case "press": {
       const key = String(args.key || "Enter");
+      const wantDelta = args.delta !== false && !args._inBatch;
       markExpectNewTab(3000);
       armActionShield("cdp_press", 1800);
       emitPiPBrowserEvent("press", `按键 ${key}`).catch(() => {});
@@ -3136,29 +3725,35 @@ async function callTool(name, args = {}) {
         }
       }
       const r = viaCdp ? { ok: true, key, trusted: true } : await run(pagePress, key);
-      await sleep(300);
-      return json(r);
+      await waitSettled({ quietMs: 55, initialIdleMs: 80, maxWaitMs: 400 });
+      const delta = wantDelta ? await computeActionDelta() : null;
+      return json(delta ? { ...r, delta } : r);
     }
     case "scroll":
       return executeScroll(args);
     case "drag":
       return executeDrag(args);
     case "wait": {
-      const seconds = Math.min(120, Math.max(0.2, Number(args.seconds || 10)));
-      if (!args.selector) {
+      const seconds = Math.min(120, Math.max(0.1, Number(args.seconds || 10)));
+      if (!args.selector && !args.text) {
         await sleep(seconds * 1000);
         return text(`waited ${seconds}s`);
       }
-      const deadline = Date.now() + seconds * 1000;
-      while (Date.now() < deadline) {
-        const found = await evaluate(`!!document.querySelector(${JSON.stringify(args.selector)})`);
-        if (found) {
-          await sleep(200);
-          return text(`selector appeared: ${args.selector}`);
-        }
-        await sleep(250);
+      const w = await run(
+        pageWaitCondition,
+        args.selector || "",
+        args.text || "",
+        Boolean(args.absent),
+        Math.round(seconds * 1000)
+      );
+      if (w && w.matched) {
+        return text(
+          `${args.absent ? "disappeared" : "appeared"} in ${w.elapsedMs}ms: ${args.selector || args.text}`
+        );
       }
-      return text(`timeout: selector not found within ${seconds}s: ${args.selector}`);
+      return text(
+        `timeout: ${args.selector || args.text} did not ${args.absent ? "disappear" : "appear"} within ${seconds}s`
+      );
     }
     case "eval": {
       markExpectNewTab(3000);
@@ -3168,12 +3763,19 @@ async function callTool(name, args = {}) {
     }
     case "back": {
       armActionShield("cdp_back", 2000);
+      if (state.active) state.tabSnapshots.delete(state.active);
       await evaluate("history.back()");
-      await sleep(400);
+      await sleep(120);
       const ok = await waitForLoad();
       armActionShield("cdp_back_post", 1000);
       const info = await run(pageInfo);
-      return text(`${ok ? "loaded" : "load timed out"}\n${JSON.stringify(info)}`);
+      const wantDelta = args.delta !== false && !args._inBatch;
+      const delta = wantDelta ? await computeActionDelta() : null;
+      return text(
+        delta
+          ? `${ok ? "loaded" : "load timed out"}\n${JSON.stringify({ ...info, delta })}`
+          : `${ok ? "loaded" : "load timed out"}\n${JSON.stringify(info)}`
+      );
     }
     case "tabs": {
       const action = String(args.action || "list");
@@ -3194,7 +3796,7 @@ async function callTool(name, args = {}) {
         state.agentTabs.add(t.targetId);
         const sid = await attach(t.targetId, true);
         if (!sid) throw new Error("could not switch to that tab");
-        await sleep(250);
+        await sleep(35);
         return text(`switched to tab ${args.index}: ${t.url}`);
       }
       if (action === "new") {

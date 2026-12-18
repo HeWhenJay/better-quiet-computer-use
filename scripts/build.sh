@@ -16,8 +16,12 @@ swiftc -O -parse-as-library \
   -framework ApplicationServices \
   -framework AppKit \
   -framework CoreGraphics \
+  -framework ImageIO \
+  -framework UniformTypeIdentifiers \
   -framework Vision \
+  -framework ScreenCaptureKit \
   "$ROOT_DIR/src/mac/QuietMac.swift" \
+  "$ROOT_DIR/src/mac/QuietFastVision.swift" \
   "$ROOT_DIR/src/mac/QuietMacInputObserve.swift" \
   "$ROOT_DIR/src/mac/QuietPerception.swift" \
   "$ROOT_DIR/src/mac/QuietRecorder.swift" \
