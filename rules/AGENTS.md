@@ -18,9 +18,13 @@
   - 所有文本写入原地提交并回读校验，菜单调用走后台菜单栏通道；WPS Office / PDF 视觉翻页直接用 `scroll`（`pages: 1` 或 `mode: "page_key"`），拖动滑块/画布/框选直接用 `drag`；Windows 定位多窗口时优先传稳定的 `wid`（`HWND`），多步操作优先用 `batch` 串联，全程遵守 `control` 急停哨兵与敏感应用保护。
 - **启动/重启 GUI 应用或隐藏界面保活渲染（60fps）**：
   - 使用 `quiet-display` MCP 的 `quiet_launch_app`、`quiet_restart_app` 或 `quiet_confine_app`：macOS 内置预挂载 15ms 启动拦截护盾 + 跨 PID `watchdisp --bundle` 续盯 + 三端防误召回租约，严禁手工 `kill` + `open -a` 重启导致窗口跳到最顶层；Windows 通过免驱动离屏安全沙盒与 `SW_SHOWNOACTIVATE` 启动隔离，并支持用户点击任务栏或画中画自动拉回主屏。
-- **后台静默网页操控（默认复用日常浏览器，杜绝双开 Chrome）**：
-  - 常规网页操作**直接调用 `quiet-browser` MCP**（默认 `PI_BROWSER_MODE=host-first`：自动附着用户日常已开启 `chrome://inspect/#remote-debugging` 本地远程调试的 Chrome/Edge/Brave，并在**独立后台标签页**中执行 `navigate`/`snapshot`/`click`/`scroll`/`drag`/`screenshot`/`batch`，绝不篡改用户已打开的个人标签页、绝不拉起第二个 Chrome 进程）；**不要在常规任务前盲目先调 `quiet_start`**。
+- **后台静默网页操控（默认复用日常浏览器离屏专属窗口，杜绝双开与抢焦）**：
+  - 常规网页操作**直接调用 `quiet-browser` MCP**（默认 `PI_BROWSER_MODE=host-first`：复用日常 Chrome/Edge/Brave 登录态，首次打开 Agent 页面时在同一进程内创建虚拟屏专属离屏窗口并挂载 `quietwin guard-host` 防抢焦护盾，绝不篡改用户主屏窗口与标签页、绝不双开第二个浏览器；严禁绕过 `quiet-browser` 手写裸 `osascript` 操作 Chrome）；**不要在常规任务前盲目先调 `quiet_start`**。
   - 仅当用户未开启日常浏览器远程调试（自动平滑回退），或明确需要干净隔离配置目录/独立沙盒窗口时，才使用 `quiet-display` 的 `quiet_start(browser: "auto" | "chrome" | "edge")` 或 `attach_host_browser(mode: "sandbox")` 启动虚拟屏常驻浏览器。
+- **极速双通道与可选快脑原则（不绑死模型、执行中不打断）**：
+  - 默认用当前宿主主模型执行，充分利用动作增量 `delta`、条件宏 `batch` 与双通道自动分流（语义通道 vs 热帧视觉通道）提速；**执行过程中严禁中途打断用户询问是否更换模型**。
+  - 仅当本轮任务全部完成后、且工具返回值携带了 `fast_brain_tip` 时，在最终回复末尾自然补充一句轻量提示（告知用户可指定/配置专门的快速视觉模型来进一步提速，支持 OpenAI 兼容 / Gemini 含 Live / Anthropic / 本机 Ollama·MLX）。
+  - 若用户已配置或明确指定快脑模型，可调用 `fast_run` 执行多步/纯视觉高速微循环（硬编码分级门控：支付/永久删除/系统安全永久拦截，投简历/表单提交仅在用户当次明确授权时放行，全局双击 `Esc` 随时秒停）。
 - **静默操控 Gemini（网页版优先，桌面端作降级）**：
   - **优先通道（`gemini-web` MCP，跨平台 macOS / Windows）**：日常问答、代码/文档分析、Deep Research、Canvas、多媒体生成与文件上传，**一律优先调用 `gemini-web` MCP**（默认 `GEMINI_WEB_BROWSER_MODE=host-first`：优先附着用户日常已开启远程调试的 Chrome/Edge/Brave 复用现有 Google 登录态并便于实时查看进度，未开启时自动回退至 `quiet-display` 静默虚拟屏浏览器；由浏览器统一回收内存，避免原生桌面客户端长时运行卡顿或抢占桌面点击；闲置后可调用 `gemini_web_control(action: "close_tab")` 释放标签页内存）。
   - **降级通道（`gemini-desktop` MCP，仅 macOS）**：当 `gemini-web` 因未登录/浏览器不可用而自动触发降级（`backend: "auto"` 默认启用），或明确需要 macOS 原生桌面端专属能力（如任务模式本地文件夹挂载、屏幕共享、迷你对话）时，再降级使用 `gemini-desktop` MCP（15 个语义工具，严禁手工用底层 `quiet-mac` 拼装点击操作 Gemini 菜单；深度推理优先 `carbon`/`neon`，长思考采用 `wait_for_reply: false` 异步读取）。Windows 环境下仅使用 `gemini-web`。

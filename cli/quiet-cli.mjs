@@ -15,6 +15,13 @@ import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  readFastBrainConfig,
+  sanitizeFastBrainConfig,
+  saveFastBrainConfig,
+  clearFastBrainConfig,
+  probeAvailableFastModels,
+} from "../mcp/fast-brain.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = dirname(__dirname);
@@ -231,6 +238,7 @@ Usage:
   quiet-cli key <pid> <hotkey-or-key>
   quiet-cli clipboard [read|types|snapshot|restore]
   quiet-cli host-tabs [all|chrome|safari]
+  quiet-cli fast-brain [status|probe|set <provider> <model>|clear]
   quiet-cli vm-status
   quiet-cli vm-risk "<task description>"
   quiet-cli export-config --target <mcp|claude-code|cursor|codex|windsurf|antigravity> [--with-gemini] [--no-vm]
@@ -322,6 +330,39 @@ async function main() {
     const task = argv.slice(1).join(" ");
     if (!task) throw new Error('Usage: quiet-cli vm-risk "<task description>"');
     printResult(await invokeMcpOnce("vm", "tools/call", { name: "vm_assess_risk", arguments: { task } }));
+    return;
+  }
+  if (cmd === "fast-brain") {
+    const sub = String(argv[1] || "status").trim().toLowerCase();
+    if (sub === "probe") {
+      console.log(JSON.stringify(await probeAvailableFastModels(), null, 2));
+      return;
+    }
+    if (sub === "clear") {
+      console.log(JSON.stringify(clearFastBrainConfig(), null, 2));
+      return;
+    }
+    if (sub === "set" || sub === "configure") {
+      const provider = argv[2];
+      const model = argv[3];
+      if (!provider || !model) {
+        throw new Error("Usage: quiet-cli fast-brain set <provider> <model> [--base-url URL] [--api-key-env ENV] [--api-key KEY]");
+      }
+      const flagVal = (flag) => {
+        const idx = argv.indexOf(flag);
+        return idx >= 0 && argv[idx + 1] ? argv[idx + 1] : undefined;
+      };
+      const saved = saveFastBrainConfig({
+        provider,
+        model,
+        base_url: flagVal("--base-url"),
+        api_key_env: flagVal("--api-key-env"),
+        api_key: flagVal("--api-key"),
+      });
+      console.log(JSON.stringify(saved, null, 2));
+      return;
+    }
+    console.log(JSON.stringify(sanitizeFastBrainConfig(readFastBrainConfig()), null, 2));
     return;
   }
 

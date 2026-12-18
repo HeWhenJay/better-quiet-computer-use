@@ -45,6 +45,26 @@ import {
   listHostBrowserTabs,
   executeHostBrowserAction,
 } from "./host-browser-bridge.mjs";
+import {
+  readFastBrainConfig,
+  sanitizeFastBrainConfig,
+  saveFastBrainConfig,
+  clearFastBrainConfig,
+  probeAvailableFastModels,
+  runFastBrainLoop,
+  DesktopMcpBridge,
+  recordSessionActivity,
+  consumeFastBrainEndTipIfReady,
+} from "./fast-brain.mjs";
+
+let sharedDesktopBridge = null;
+function getDesktopBridge() {
+  if (!sharedDesktopBridge) sharedDesktopBridge = new DesktopMcpBridge();
+  return sharedDesktopBridge;
+}
+process.on("exit", () => {
+  try { sharedDesktopBridge?.close(); } catch {}
+});
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROFILE =
@@ -2515,6 +2535,9 @@ async function computeActionDelta({ beforeTabIds = null, limit = 180 } = {}) {
       out.canvasRatio = cur.canvasRatio;
       out.hint = "visual_canvas detected (low DOM semantics): prefer screenshot + coordinate click/drag";
     }
+    recordSessionActivity({ isVisual: cur.channel === "visual_canvas", count: 1 });
+    const fastTip = consumeFastBrainEndTipIfReady();
+    if (fastTip) out.fast_brain_tip = fastTip;
     return out;
   } catch {
     return null;
@@ -2786,6 +2809,57 @@ const TOOLS = [
         expression: { type: "string", description: "JavaScript expression when action='eval'" },
         url: { type: "string", description: "Target URL when action='navigate'" },
       },
+    },
+  },
+  {
+    name: "fast_brain_config",
+    description:
+      "Inspect, auto-probe, configure, or clear the optional model-agnostic Fast-Brain specialist model used by `fast_run`. Supports OpenAI-compatible APIs (OpenAI, OpenRouter, Groq, Cerebras, DeepSeek, Bailian, LM Studio, MLX), Google Gemini REST, Google Gemini 4 Live (`gemini-live`), Anthropic, and local Ollama. When unconfigured, all tasks default 100% to your current host main model.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["status", "probe", "configure", "clear"],
+          description: "status (default) | probe (auto-detect local Ollama/LM Studio/MLX & env API keys) | configure (save provider/model) | clear (revert to main-model-only)",
+        },
+        provider: {
+          type: "string",
+          description: "openai | openrouter | groq | cerebras | gemini | gemini-live | anthropic | ollama | lmstudio | mlx",
+        },
+        model: { type: "string", description: "Model name, e.g. gemini-2.5-flash, gemini-4-live, gpt-4o-mini, qwen2.5vl:7b" },
+        base_url: { type: "string", description: "Optional custom OpenAI-compatible / Ollama / Gemini base URL" },
+        api_key_env: { type: "string", description: "Preferred: environment variable name holding the API key (e.g. GEMINI_API_KEY)" },
+        api_key: { type: "string", description: "Optional API key stored locally with 0600 permissions in ~/.quiet-computer-use/fast-brain.json" },
+        max_steps: { type: "number", description: "Default max steps per fast_run call (2-30, default 12)" },
+        timeout_sec: { type: "number", description: "Default timeout per fast_run call in seconds (10-180, default 45)" },
+      },
+    },
+  },
+  {
+    name: "fast_run",
+    description:
+      "Run a high-speed autonomous micro-loop driven by the user's optional specialist Fast-Brain model (`fast_brain_config`) across either `browser` (reusing the current CDP session) or `desktop` (driving quiet-mac/quiet-win dual-channel perception). Enforces hard-coded Tiered Safety Gate (L3 payment/permanent-delete/system-security always blocked; L2 business writes like job-apply/form-submit allowed only when `allow_business_actions: true`) and global double-ESC emergency stop. Gracefully returns `not_configured` (fallback to main model) if no fast model is configured.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "Concise natural-language goal for the fast micro-loop" },
+        target: { type: "string", enum: ["browser", "desktop"], description: "browser (default) | desktop" },
+        pid: { type: "number", description: "Target app PID (required when target='desktop')" },
+        window: { type: "number", description: "Target window index (default 0, for target='desktop')" },
+        allow_business_actions: {
+          type: "boolean",
+          description: "Set true ONLY when the user explicitly instructed business writes (e.g. batch job apply/greet/form submit). L3 high-risk actions (payment/permanent-delete/security) remain permanently blocked. Default false.",
+        },
+        vision: { type: "boolean", description: "Force-attach JPEG screenshots on every step (default false: auto-attaches only on visual_canvas / visual_stream surfaces)" },
+        max_steps: { type: "number", description: "Override max steps for this call (1-30)" },
+        timeout_sec: { type: "number", description: "Override timeout in seconds (8-180)" },
+        provider: { type: "string", description: "Optional per-call provider override" },
+        model: { type: "string", description: "Optional per-call model override" },
+        base_url: { type: "string", description: "Optional per-call base URL override" },
+        dry_run: { type: "boolean", description: "Plan first step without executing actions (default false)" },
+      },
+      required: ["goal"],
     },
   },
   {
@@ -3593,6 +3667,178 @@ async function callTool(name, args = {}) {
       cdpAvailable: false,
       message: `Bound ${spec.appName} in zero-restart silent Apple Events mode (no local CDP port exposed). Use \`host_tabs\` and \`host_eval\` to inspect/navigate/eval tabs silently without disturbing your browser. For full CDP snapshot/click, enable chrome://inspect/#remote-debugging or launch with --remote-debugging-port=0.`,
     });
+  }
+
+  if (name === "fast_brain_config") {
+    const action = String(args.action || "status").trim().toLowerCase();
+    if (action === "probe") {
+      return json({ ok: true, ...(await probeAvailableFastModels()) });
+    }
+    if (action === "configure") {
+      const saved = saveFastBrainConfig(args);
+      return json({
+        ok: true,
+        action: "configured",
+        config: saved,
+        message: `Fast-Brain configured: ${saved.provider}/${saved.model} (saved to ${saved.configPath})`,
+      });
+    }
+    if (action === "clear") {
+      const cleared = clearFastBrainConfig();
+      return json({
+        ok: true,
+        action: "cleared",
+        config: cleared,
+        message: "Fast-Brain config cleared; reverted to host main-model-only mode.",
+      });
+    }
+    return json({ ok: true, config: sanitizeFastBrainConfig(readFastBrainConfig()) });
+  }
+
+  if (name === "fast_run") {
+    const goal = String(args.goal || "").trim();
+    if (!goal) throw new Error("goal is required for fast_run");
+    const target = String(args.target || "browser").trim().toLowerCase() === "desktop" ? "desktop" : "browser";
+    const allowBusiness = Boolean(args.allow_business_actions);
+    const forceVision = Boolean(args.vision);
+    const configOverrides = {
+      provider: args.provider,
+      model: args.model,
+      base_url: args.base_url,
+      max_steps: args.max_steps,
+      timeout_sec: args.timeout_sec,
+    };
+
+    if (target === "desktop") {
+      const pid = Number(args.pid || 0);
+      if (!pid) throw new Error("pid is required for fast_run(target='desktop')");
+      const winIdx = Number(args.window || 0);
+      const bridge = getDesktopBridge();
+      let lastExecSummary = "";
+
+      const res = await runFastBrainLoop({
+        goal,
+        target: "desktop",
+        configOverrides,
+        allowBusinessActions: allowBusiness,
+        dryRun: Boolean(args.dry_run),
+        meta: { pid },
+        observeState: async () => {
+          const obsText = await bridge.callTool("observe", {
+            pid,
+            window: winIdx,
+            mode: forceVision ? "visual" : "auto",
+            include_screenshot: false,
+            include_ocr: false,
+            limit: 120,
+            depth: 9,
+          });
+          const isVisual = forceVision || /channel=visual_stream/i.test(obsText);
+          let imageBase64 = null;
+          let imageMime = "image/jpeg";
+          if (isVisual) {
+            const tmpShot = join(tmpdir(), `quiet-fb-desk-${pid}-${Date.now()}.jpg`);
+            try {
+              await bridge.callTool("shot", { pid, window: winIdx, path: tmpShot });
+              if (existsSync(tmpShot)) {
+                imageBase64 = readFileSync(tmpShot).toString("base64");
+              }
+            } catch {} finally {
+              try { rmSync(tmpShot, { force: true }); } catch {}
+            }
+          }
+          const firstLine = obsText.split("\n")[0] || "";
+          const appMatch = firstLine.match(/^observe:\s+(.+?)\s+pid=/);
+          return {
+            channel: isVisual ? "visual_stream" : "semantic_ax",
+            text: obsText,
+            signature: obsText.slice(0, 500),
+            imageBase64,
+            imageMime,
+            lastExecSummary,
+            context: { appName: appMatch ? appMatch[1] : "", title: firstLine },
+          };
+        },
+        executeAction: async (act) => {
+          const op = String(act.op || "").trim().toLowerCase();
+          let out = "";
+          if (op === "wait_change" || op === "wait_text") {
+            out = await bridge.callTool("batch", {
+              pid,
+              window: winIdx,
+              final_delta: false,
+              steps: [act],
+            });
+          } else {
+            const payload = { ...act };
+            delete payload.op;
+            delete payload.label;
+            if (!payload.pid) payload.pid = pid;
+            if (payload.window === undefined) payload.window = winIdx;
+            out = await bridge.callTool(op, payload);
+          }
+          lastExecSummary = `${op} -> ${String(out).replace(/\s+/g, " ").slice(0, 140)}`;
+          return out;
+        },
+      });
+      return json(res);
+    }
+
+    // Browser target: reuse current CDP session directly
+    await ensureBrowser();
+    let lastExecSummary = "";
+    const res = await runFastBrainLoop({
+      goal,
+      target: "browser",
+      configOverrides,
+      allowBusinessActions: allowBusiness,
+      dryRun: Boolean(args.dry_run),
+      meta: { pid: state.attachedMode === "host-cdp" ? state.hostBrowserPid : getBrowserMeta().pid },
+      observeState: async () => {
+        const snap = await run(pageCompactSnapshot, 150);
+        const isVisual = forceVision || snap?.channel === "visual_canvas";
+        let imageBase64 = null;
+        if (isVisual) {
+          try {
+            const sid = await activeSession();
+            const shot = await state.cdp.send("Page.captureScreenshot", { format: "jpeg", quality: 60 }, sid);
+            if (shot?.data) imageBase64 = shot.data;
+          } catch {}
+        }
+        const lines = [
+          `URL: ${snap?.url || ""}`,
+          `TITLE: ${snap?.title || ""}`,
+          `CHANNEL: ${snap?.channel || "semantic_dom"} (${snap?.total || 0} interactive)`,
+          ...(snap?.items || []).slice(0, 120).map((it) => it.line),
+        ];
+        return {
+          channel: snap?.channel || "semantic_dom",
+          text: lines.join("\n"),
+          signature: `${snap?.url}|${snap?.title}|${snap?.total}|${(snap?.items || []).slice(0, 15).map((i) => i.sig).join(",")}`,
+          imageBase64,
+          imageMime: "image/jpeg",
+          lastExecSummary,
+          context: { url: snap?.url || "", title: snap?.title || "" },
+        };
+      },
+      executeAction: async (act) => {
+        const op = String(act.op || "").trim().toLowerCase();
+        const macroSet = new Set(["find_click", "find_type", "wait_text", "wait_selector", "wait_change", "if_exists"]);
+        let r;
+        if (macroSet.has(op)) {
+          r = await executeBatch({ steps: [act], stop_on_error: true, final_delta: false });
+        } else {
+          const payload = { ...act, _inBatch: true, delta: false };
+          delete payload.op;
+          delete payload.label;
+          r = await callTool(op, payload);
+        }
+        const txt = (r?.content || []).map((c) => c.text || "").join(" ");
+        lastExecSummary = `${op} -> ${txt.replace(/\s+/g, " ").slice(0, 140)}`;
+        return txt;
+      },
+    });
+    return json(res);
   }
 
   if (name === "host_eval") {

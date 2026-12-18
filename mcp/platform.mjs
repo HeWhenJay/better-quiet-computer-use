@@ -9,8 +9,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
+import tls from "node:tls";
 import crypto from "node:crypto";
-import { tmpdir, userInfo } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -510,6 +511,12 @@ export async function terminateProcess(pid, graceMs = 1000) {
  * 手写握手与帧编解码，四个 LTS 版本的运行行为一致。返回对象的 `ready` 在握手
  * 完成时 resolve、握手失败或超时 reject；`close()` 之后不会再留下定时器。
  */
+export function fastBrainConfigPath() {
+  const override = String(process.env.QUIET_FAST_BRAIN_CONFIG || "").trim();
+  if (override) return override;
+  return join(homedir(), ".quiet-computer-use", "fast-brain.json");
+}
+
 export function connectWs(url, opts = {}) {
   const timeoutMs =
     typeof opts === "number" && Number.isFinite(opts) && opts > 0
@@ -517,22 +524,24 @@ export function connectWs(url, opts = {}) {
       : Number(opts?.timeoutMs) > 0
         ? Number(opts.timeoutMs)
         : 15000;
-  return new Rfc6455WebSocket(url, { timeoutMs });
+  const headers = opts && typeof opts === "object" && opts.headers ? opts.headers : null;
+  return new Rfc6455WebSocket(url, { timeoutMs, headers });
 }
 
 class Rfc6455WebSocket {
-  constructor(url, { timeoutMs }) {
+  constructor(url, { timeoutMs, headers = null }) {
     let parsed;
     try {
       parsed = new URL(url);
     } catch {
       throw new Error(`unsupported ws url: ${url}`);
     }
-    if (parsed.protocol !== "ws:") throw new Error(`unsupported ws url: ${url}`);
+    const isSecure = parsed.protocol === "wss:";
+    if (parsed.protocol !== "ws:" && !isSecure) throw new Error(`unsupported ws url: ${url}`);
 
     this.url = url;
     this.host = parsed.hostname.replace(/^\[|\]$/g, "");
-    this.port = Number(parsed.port || 80);
+    this.port = Number(parsed.port || (isSecure ? 443 : 80));
     this.path = (parsed.pathname || "/") + parsed.search;
     this.hostHeader = parsed.host;
 
@@ -554,17 +563,29 @@ class Rfc6455WebSocket {
     }, timeoutMs);
     this.timer.unref?.();
 
-    this.sock = net.connect({ host: this.host, port: this.port });
-    this.sock.setNoDelay(true);
+    this.sock = isSecure
+      ? tls.connect({ host: this.host, port: this.port, servername: this.host })
+      : net.connect({ host: this.host, port: this.port });
+    this.sock.setNoDelay?.(true);
 
-    this.sock.on("connect", () => {
+    const extraHeaderLines =
+      headers && typeof headers === "object"
+        ? Object.entries(headers)
+            .filter(([k, v]) => k && v !== undefined && v !== null)
+            .map(([k, v]) => `${k}: ${String(v)}\r\n`)
+            .join("")
+        : "";
+
+    this.sock.on(isSecure ? "secureConnect" : "connect", () => {
       this.sock.write(
         `GET ${this.path} HTTP/1.1\r\n` +
           `Host: ${this.hostHeader}\r\n` +
           `Upgrade: websocket\r\n` +
           `Connection: Upgrade\r\n` +
           `Sec-WebSocket-Key: ${this.key}\r\n` +
-          `Sec-WebSocket-Version: 13\r\n\r\n`
+          `Sec-WebSocket-Version: 13\r\n` +
+          extraHeaderLines +
+          `\r\n`
       );
     });
 

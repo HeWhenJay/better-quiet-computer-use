@@ -42,9 +42,12 @@ description: Zero-intrusion silent macOS & Windows Computer Use and invisible vi
   - `vm_list()` / `vm_create(name, os?, ...)` / `vm_start(name)` / `vm_stop(name)` / `vm_exec(name, ...)` / `vm_destroy(name)`：按需懒加载，零后台常驻开销。
 - **双保险铁律**：用户未主动要求隔离时默认不用 VM；遇到高风险任务或 MCP 返回 `NEEDS_ISOLATION_CONFIRMATION` 时，必须先向用户确认在宿主机继续（`control(action: "confirm_risk", decision: "host")`）还是切入 `quiet-vm` 强隔离。
 
-### 5. 免扩展接管本机日常浏览器与 CLI / SDK
-- `quiet-browser` 默认启用 `PI_BROWSER_MODE=host-first`（共 17 工具，含 `host_tabs(browser?)`、`attach_host_browser(mode: "host"|"sandbox", ...)`、`host_eval(...)`）：只要用户日常 Chrome / Edge / Brave 已开启 `chrome://inspect/#remote-debugging` 本地远程调试，即自动零抢焦复用该浏览器并在**独立后台标签页**中执行任务（彻底避免双开两个 Chrome、绝不篡改用户现有标签页、绝不强行重启或关闭日常浏览器）；未开启时平滑回退到 `quiet-display` 虚拟屏沙盒浏览器，也可随时用 `attach_host_browser(mode: "sandbox")` 切回隔离沙盒。
-- 根目录提供统一 CLI（`cli/quiet-cli` / `cli/quiet-cli.cmd`，支持 `export-config --target mcp|claude-code|cursor|codex|windsurf|antigravity`）与零外部依赖 Python SDK（`sdk/python`）及 TypeScript/ESM SDK（`sdk/ts`）。
+### 5. 免扩展接管本机日常浏览器、可选多厂商快脑与 CLI / SDK
+- `quiet-browser` 默认启用 `PI_BROWSER_MODE=host-first`（共 19 工具，含 `host_tabs(browser?)`、`attach_host_browser(mode: "host"|"sandbox", ...)`、`host_eval(...)`、`fast_brain_config(...)`、`fast_run(...)`）：只要用户日常 Chrome / Edge / Brave 已开启 `chrome://inspect/#remote-debugging` 本地远程调试，即自动零抢焦复用该浏览器并在虚拟屏离屏专属窗口中执行任务（彻底避免双开两个 Chrome、绝不篡改用户主屏窗口与标签页）；未开启时平滑回退到 `quiet-display` 虚拟屏沙盒浏览器。
+- **可选多厂商快脑（零模型绑定，默认退回主模型）**：
+  - `fast_brain_config(action?: "status"|"probe"|"configure"|"clear", provider?, model?, base_url?, api_key_env?|api_key?)`：自动探测本机 `Ollama` / `LM Studio` / `MLX` 及常见云端环境变量，配置任意 OpenAI 兼容 / Google Gemini（含 `gemini-live` `Gemini 4 Live` 双向 WebSocket）/ Anthropic / 本机模型；凭据默认仅存环境变量名或 `0600` 本地配置 `~/.quiet-computer-use/fast-brain.json`。
+  - `fast_run(goal, target?: "browser"|"desktop", pid?, window?, allow_business_actions?, vision?, max_steps?, timeout_sec?)`：跨浏览器与桌面双目标的高速自主微循环，内置硬编码分级安全刹车（L3 支付/永久删除/系统权限永久拦截；L2 投简历/常规表单提交仅当 `allow_business_actions: true` 时放行；全局双击 `Esc` 秒停）。未配置快脑时优雅返回 `not_configured` 交回当前主模型；多步/纯视觉任务中**绝不中途打断提问**，仅在任务全部完成后若返回了 `fast_brain_tip` 才于末尾附一句轻量加速提示。
+- 根目录提供统一 CLI（`cli/quiet-cli` / `cli/quiet-cli.cmd`，支持 `fast-brain status|probe|set|clear` 与 `export-config --target mcp|claude-code|cursor|codex|windsurf|antigravity`）与零外部依赖 Python SDK（`sdk/python`）及 TypeScript/ESM SDK（`sdk/ts`）。
 
 ### 2. `quiet-display`（虚拟显示器 / 离屏安全沙盒 + 零置顶启动与原子重启，8 工具）
 - **macOS**：创建位于物理屏幕右下对角偏移 `(maxRightX + 120, maxBottomY + 120)` 的 `CGVirtualDisplay`（无共享边，物理鼠标绝不会误入），配合 `quietwin` 四层零置顶启动/重启护盾与 Dock 点击自动召回。
@@ -56,7 +59,7 @@ description: Zero-intrusion silent macOS & Windows Computer Use and invisible vi
   - `quiet_restart_app(target, confine?, args?, graceMs?)`：原子零置顶静默重启任意应用（支持名称 / PID / macOS BundleID / 可执行路径），先解析路径/优雅退出旧实例，再无焦点冷启动并重新挂载守护，彻底杜绝重启跳到最顶层抢焦点！
   - `quiet_confine_app(target)` / `quiet_release_app(target)`：将已运行应用关入隔离区（清除暂停标记），或解除守护安全移回主屏。
 
-### 3. `quiet-browser`（默认复用日常浏览器离屏专属窗口 + 极速语义双通道 CDP 控制，17 工具）
+### 3. `quiet-browser`（默认复用日常浏览器离屏专属窗口 + 极速语义双通道 + 可选快脑，19 工具）
 默认 `PI_BROWSER_MODE=host-first`：优先复用用户日常 Chrome / Edge / Brave 的登录态（不双开第二个浏览器、不碰用户原有主屏窗口，首次打开 Agent 页面时默认在同一进程内创建虚拟屏专属离屏窗口，并由 `quietwin guard-host` 拦截任何自激活与 Z-order 弹层）；未开启远程调试或显式切到 `sandbox` 时自动回退到 `quiet-display` 虚拟屏沙盒浏览器（`visibilityState = "visible"`，60fps 全速渲染，无 headless 指纹，主屏 0 像素打扰）：
 - **极速工作流**：`navigate`/`click`/`type`/`press`/`back` 默认采用 `MutationObserver` 事件驱动稳定等待并自动返回紧凑 `delta`（含 `channel: "semantic_dom" | "visual_canvas"`、新标签页与新增可点击 `@eN` 元素），无需每点一步就补一次 `snapshot`；`wait` 原生支持 `selector`/`text`/`absent` 事件等待。
 - **超级条件宏 `batch`**：单次调用最多串联 50 步（支持 `navigate`/`click`/`type`/`press`/`scroll`/`drag`/`wait`/`tabs`/`snapshot`/`screenshot`/`back`/`eval` + 宏指令 `find_click`、`find_type`、`wait_text`、`wait_selector`、`wait_change`、`if_exists` 条件分支），末尾自动附带统一 `FINAL DELTA`，将 8–10 轮云端思考压成 1 轮本地毫秒级连贯执行。
