@@ -60,9 +60,12 @@ namespace QuietComputerUse.DesktopMcp
 
             int pid = McpStdioServer.GetInt(args, "pid", 0);
             long windowArg = McpStdioServer.GetLong(args, "window", 0);
-            bool includeIcons = McpStdioServer.GetBool(args, "include_icons", true);
+            bool fastMode = McpStdioServer.GetBool(args, "fast", false);
+            bool hasExplicitIcons = args != null && args.ContainsKey("include_icons");
+            bool hasExplicitAnnotate = args != null && args.ContainsKey("annotate");
+            bool includeIcons = hasExplicitIcons ? McpStdioServer.GetBool(args, "include_icons", true) : !fastMode;
             bool includeAx = McpStdioServer.GetBool(args, "include_ax", true);
-            bool annotate = McpStdioServer.GetBool(args, "annotate", true);
+            bool annotate = hasExplicitAnnotate ? McpStdioServer.GetBool(args, "annotate", true) : !fastMode;
             int maxRegions = Math.Max(10, Math.Min(150, McpStdioServer.GetInt(args, "max_regions", 60)));
             string backend = McpStdioServer.GetString(args, "backend", "native").Trim().ToLowerInvariant();
             string endpoint = McpStdioServer.GetString(args, "endpoint", string.Empty).Trim();
@@ -75,7 +78,11 @@ namespace QuietComputerUse.DesktopMcp
             IntPtr hWnd = IntPtr.Zero;
             int effectivePid = pid;
             Rectangle captureRect;
-            CaptureResult cap;
+            byte[] bgraPixels;
+            int capWidth;
+            int capHeight;
+            string savedPath = string.Empty;
+            string diffTag = string.Empty;
 
             if (scope == "desktop")
             {
@@ -85,7 +92,12 @@ namespace QuietComputerUse.DesktopMcp
                 string outPath = string.IsNullOrEmpty(customPath)
                     ? Path.Combine(Path.GetTempPath(), "quiet-win-perceive-desktop-" + DateTime.UtcNow.Ticks + ".png")
                     : customPath;
-                cap = InputObserveTools.CaptureScreenBounds(captureRect, outPath);
+                CaptureResult dcap = InputObserveTools.CaptureScreenBounds(captureRect, outPath);
+                if (!dcap.Ok) return dcap.Error;
+                bgraPixels = dcap.BgraPixels;
+                capWidth = dcap.Width;
+                capHeight = dcap.Height;
+                savedPath = dcap.SavedPath;
             }
             else
             {
@@ -103,27 +115,39 @@ namespace QuietComputerUse.DesktopMcp
                     Win32Native.GetWindowThreadProcessId(hWnd, out p);
                     effectivePid = (int)p;
                 }
-                Win32Native.RECT wr;
-                if (!Win32Native.GetWindowRect(hWnd, out wr))
+
+                HotFrameResult hot = FastFrameCache.CaptureHotFrame(hWnd, effectivePid, fastMode ? 80 : 0);
+                if (!hot.Ok) return hot.Error;
+                HotFrameDiff diff = FastFrameCache.DiffAgainstBaseline(hot.Wid, hot.LumaGrid, true);
+                if (diff.HasBaseline)
                 {
-                    return "ERROR: GetWindowRect failed for perceive target";
+                    diffTag = string.Format(System.Globalization.CultureInfo.InvariantCulture, " changed={0:F1}%", diff.ChangedRatio * 100.0);
                 }
-                string outPath = string.IsNullOrEmpty(customPath)
-                    ? Path.Combine(Path.GetTempPath(), string.Format("quiet-win-perceive-{0}-{1}.png", effectivePid, hWnd.ToInt64()))
-                    : customPath;
-                cap = WindowCapturer.CaptureWindow(hWnd, effectivePid, outPath);
-                captureRect = new Rectangle(wr.Left, wr.Top, cap.Ok ? cap.Width : wr.Width, cap.Ok ? cap.Height : wr.Height);
+
+                bgraPixels = hot.BgraPixels;
+                capWidth = hot.Width;
+                capHeight = hot.Height;
+                captureRect = new Rectangle(hot.WinLeft, hot.WinTop, capWidth, capHeight);
+
+                bool needDiskFile = annotate || !string.IsNullOrEmpty(customPath) || backend == "external" || backend == "hybrid";
+                if (needDiskFile)
+                {
+                    string outPath = string.IsNullOrEmpty(customPath)
+                        ? Path.Combine(Path.GetTempPath(), string.Format("quiet-win-perceive-{0}-{1}.png", effectivePid, hWnd.ToInt64()))
+                        : customPath;
+                    string saveErr = WindowCapturer.SaveBgraAsPng(bgraPixels, capWidth, capHeight, outPath);
+                    if (saveErr != null) return saveErr;
+                    savedPath = outPath;
+                }
             }
 
-            if (!cap.Ok) return cap.Error;
-
-            RegisteredCapture reg = CaptureRegistry.Register(scope, effectivePid, hWnd, captureRect, cap.SavedPath);
+            RegisteredCapture reg = CaptureRegistry.Register(scope, effectivePid, hWnd, captureRect, savedPath);
             List<VisualRegionEntry> rawCandidates = new List<VisualRegionEntry>();
 
             // 1. Optional external detector (OmniParser / custom local server)
-            if ((backend == "external" || backend == "hybrid") && !string.IsNullOrWhiteSpace(endpoint))
+            if ((backend == "external" || backend == "hybrid") && !string.IsNullOrWhiteSpace(endpoint) && !string.IsNullOrEmpty(savedPath))
             {
-                CollectExternalDetections(endpoint, cap.SavedPath, captureRect, effectivePid, hWnd, reg.CaptureId, rawCandidates);
+                CollectExternalDetections(endpoint, savedPath, captureRect, effectivePid, hWnd, reg.CaptureId, rawCandidates);
             }
 
             if (backend != "external" || rawCandidates.Count == 0)
@@ -134,10 +158,10 @@ namespace QuietComputerUse.DesktopMcp
                     CollectUiaInteractiveRegions(treeBuilder, registry, effectivePid, hWnd, captureRect, reg.CaptureId, rawCandidates);
                 }
 
-                // 3. WinRT offline OCR text boxes
+                // 3. WinRT offline OCR text boxes (in-memory)
                 string ocrErr;
                 List<OcrBox> ocrBoxes = LocalOcrRecognizer.RecognizeBoxesBgra(
-                    cap.BgraPixels, cap.Width, cap.Height, captureRect.Left, captureRect.Top, out ocrErr);
+                    bgraPixels, capWidth, capHeight, captureRect.Left, captureRect.Top, fastMode, out ocrErr);
                 if (ocrBoxes != null)
                 {
                     for (int i = 0; i < ocrBoxes.Count; i++)
@@ -160,7 +184,7 @@ namespace QuietComputerUse.DesktopMcp
                 // 4. Zero-dependency luminance gradient connected-component icon & button detector
                 if (includeIcons)
                 {
-                    DetectIconRegions(cap.BgraPixels, cap.Width, cap.Height, captureRect, effectivePid, hWnd, reg.CaptureId, rawCandidates);
+                    DetectIconRegions(bgraPixels, capWidth, capHeight, captureRect, effectivePid, hWnd, reg.CaptureId, rawCandidates);
                 }
             }
 
@@ -178,11 +202,11 @@ namespace QuietComputerUse.DesktopMcp
                 }
             }
 
-            string annotatedPath = cap.SavedPath;
-            if (annotate && fused.Count > 0)
+            string annotatedPath = savedPath;
+            if (annotate && fused.Count > 0 && !string.IsNullOrEmpty(savedPath))
             {
-                string somPath = Path.ChangeExtension(cap.SavedPath, null) + "_som.png";
-                if (SaveAnnotatedSomPng(cap.SavedPath, fused, somPath))
+                string somPath = Path.ChangeExtension(savedPath, null) + "_som.png";
+                if (SaveAnnotatedSomPng(savedPath, fused, somPath))
                 {
                     annotatedPath = somPath;
                 }
@@ -194,9 +218,12 @@ namespace QuietComputerUse.DesktopMcp
             }
 
             StringBuilder sb = new StringBuilder();
-            sb.AppendFormat("perceive: scope={0} pid={1} wid={2} size={3}x{4} regions={5} capture_id={6}\n",
-                scope, effectivePid, hWnd.ToInt64(), cap.Width, cap.Height, fused.Count, reg.CaptureId);
-            sb.AppendLine("image: " + annotatedPath);
+            sb.AppendFormat("perceive: scope={0} pid={1} wid={2} size={3}x{4} regions={5} fast={6}{7} capture_id={8}\n",
+                scope, effectivePid, hWnd.ToInt64(), capWidth, capHeight, fused.Count, fastMode, diffTag, reg.CaptureId);
+            if (!string.IsNullOrEmpty(annotatedPath))
+            {
+                sb.AppendLine("image: " + annotatedPath);
+            }
             for (int i = 0; i < fused.Count; i++)
             {
                 VisualRegionEntry r = fused[i];

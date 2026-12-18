@@ -164,7 +164,7 @@ function isPidAliveFast(pid) {
 
 function listHostOsWindowIds(pid) {
   const out = new Set();
-  if (IS_WIN || !pid || !existsSync(QWIN_BIN)) return out;
+  if (!pid || !existsSync(QWIN_BIN)) return out;
   try {
     const raw = execFileSync(QWIN_BIN, ["windows", String(pid)], {
       timeout: 2500,
@@ -172,13 +172,14 @@ function listHostOsWindowIds(pid) {
       windowsHide: true,
     });
     for (const line of String(raw || "").split(/\r?\n/)) {
-      const m = line.match(/wid=(\d+)\s+layer=(\d+).*size=(\d+)x(\d+)/);
+      const m = line.match(/wid=(\d+)\s+layer=(\d+)(?:\s+onscreen=(\w+))?(?:\s+cloaked=(\w+))?.*size=(\d+)x(\d+)/);
       if (!m) continue;
       const wid = Number(m[1]);
       const layer = Number(m[2]);
-      const w = Number(m[3]);
-      const h = Number(m[4]);
-      if (wid > 0 && layer === 0 && w >= 120 && h >= 80) out.add(wid);
+      const cloaked = m[4] === "yes";
+      const w = Number(m[5]);
+      const h = Number(m[6]);
+      if (wid > 0 && layer === 0 && !cloaked && w >= 120 && h >= 80) out.add(wid);
     }
   } catch {}
   return out;
@@ -186,7 +187,7 @@ function listHostOsWindowIds(pid) {
 
 function listHostOsWindowsDetailed(pid) {
   const res = [];
-  if (IS_WIN || !pid || !existsSync(QWIN_BIN)) return res;
+  if (!pid || !existsSync(QWIN_BIN)) return res;
   try {
     const raw = execFileSync(QWIN_BIN, ["windows", String(pid)], {
       timeout: 2500,
@@ -194,16 +195,19 @@ function listHostOsWindowsDetailed(pid) {
       windowsHide: true,
     });
     for (const line of String(raw || "").split(/\r?\n/)) {
-      const m = line.match(/wid=(\d+)\s+layer=(\d+)\s+onscreen=(\w+)\s+pos=(-?\d+),(-?\d+)\s+size=(\d+)x(\d+)/);
+      const m = line.match(
+        /wid=(\d+)\s+layer=(\d+)\s+onscreen=(\w+)(?:\s+cloaked=(\w+))?\s+pos=(-?\d+),(-?\d+)\s+size=(\d+)x(\d+)/
+      );
       if (!m) continue;
+      if (m[4] === "yes") continue;
       res.push({
         wid: Number(m[1]),
         layer: Number(m[2]),
         onscreen: m[3] === "yes",
-        x: Number(m[4]),
-        y: Number(m[5]),
-        w: Number(m[6]),
-        h: Number(m[7]),
+        x: Number(m[5]),
+        y: Number(m[6]),
+        w: Number(m[7]),
+        h: Number(m[8]),
       });
     }
   } catch {}
@@ -214,18 +218,35 @@ async function resolveHostProcessMeta(bid, spec, cdpPort = state.port) {
   const bundleId = spec?.bundleId || "com.google.Chrome";
   state.hostBrowserBundleId = bundleId;
   // First: exact PID owning the attached CDP TCP listen port (handles multi-profile Chrome cleanly)
-  if (!IS_WIN && Number(cdpPort) > 0) {
-    try {
-      const raw = execFileSync("/usr/sbin/lsof", ["-nP", `-iTCP:${Number(cdpPort)}`, "-sTCP:LISTEN", "-t"], {
-        timeout: 2000,
-        encoding: "utf8",
-      }).trim();
-      const firstPid = Number((raw.split(/\r?\n/).find((l) => /^\d+$/.test(l.trim())) || "").trim());
-      if (firstPid > 0) {
-        state.hostBrowserPid = firstPid;
-        return getHostBrowserMeta();
+  if (Number(cdpPort) > 0) {
+    if (IS_WIN) {
+      if (existsSync(QWIN_BIN)) {
+        try {
+          const raw = execFileSync(QWIN_BIN, ["pid-by-port", String(Number(cdpPort))], {
+            timeout: 2000,
+            encoding: "utf8",
+            windowsHide: true,
+          }).trim();
+          const firstPid = Number((raw.split(/\r?\n/).find((l) => /^\d+$/.test(l.trim())) || "").trim());
+          if (firstPid > 0) {
+            state.hostBrowserPid = firstPid;
+            return getHostBrowserMeta();
+          }
+        } catch {}
       }
-    } catch {}
+    } else {
+      try {
+        const raw = execFileSync("/usr/sbin/lsof", ["-nP", `-iTCP:${Number(cdpPort)}`, "-sTCP:LISTEN", "-t"], {
+          timeout: 2000,
+          encoding: "utf8",
+        }).trim();
+        const firstPid = Number((raw.split(/\r?\n/).find((l) => /^\d+$/.test(l.trim())) || "").trim());
+        if (firstPid > 0) {
+          state.hostBrowserPid = firstPid;
+          return getHostBrowserMeta();
+        }
+      } catch {}
+    }
   }
   try {
     const running = await detectRunningHostBrowsers();
@@ -355,7 +376,7 @@ function syncHostGuard(extraWids = []) {
     agentWids: [...state.hostAgentWids],
     mergeWids: true,
   });
-  if (IS_WIN || !existsSync(QWIN_BIN)) return false;
+  if (!existsSync(QWIN_BIN)) return false;
 
   const pidPath = hostGuardPidPath(guardKey);
   try {
@@ -403,7 +424,7 @@ function syncHostGuard(extraWids = []) {
 
 async function ensureHostGuardReady(extraWids = [], timeoutMs = 450) {
   if (syncHostGuard(extraWids)) return true;
-  if (IS_WIN || !existsSync(QWIN_BIN)) return false;
+  if (!existsSync(QWIN_BIN)) return false;
   const meta = getHostBrowserMeta();
   const bundleId = meta.bundleId || "com.google.Chrome";
   const guardKey = meta.pid > 0 ? `${bundleId}.${meta.pid}` : bundleId;
@@ -794,28 +815,32 @@ async function confineHostTargetWindow(cdp, targetId, beforeOsWids = null, { all
       });
     } catch {}
     let newWid = 0;
-    if (!IS_WIN && state.hostBrowserPid > 0) {
-      const detailed = listHostOsWindowsDetailed(state.hostBrowserPid);
-      if (beforeOsWids) {
-        for (const item of detailed) {
-          if (item.layer === 0 && item.w >= 120 && item.h >= 80 && !beforeOsWids.has(item.wid)) {
-            newWid = item.wid;
-            break;
+    if (state.hostBrowserPid > 0 && existsSync(QWIN_BIN)) {
+      const attempts = IS_WIN ? 3 : 1;
+      for (let a = 0; a < attempts && !newWid; a++) {
+        if (a > 0) await sleep(80);
+        const detailed = listHostOsWindowsDetailed(state.hostBrowserPid);
+        if (beforeOsWids) {
+          for (const item of detailed) {
+            if (item.layer === 0 && item.w >= 120 && item.h >= 80 && !beforeOsWids.has(item.wid)) {
+              newWid = item.wid;
+              break;
+            }
           }
         }
-      }
-      if (!newWid) {
-        const hit = detailed.find(
-          (item) =>
-            item.layer === 0 &&
-            item.w >= 120 &&
-            item.h >= 80 &&
-            item.x >= area.x - 40 &&
-            item.x <= area.x + area.w &&
-            item.y >= area.y - 40 &&
-            item.y <= area.y + area.h
-        );
-        if (hit) newWid = hit.wid;
+        if (!newWid) {
+          const hit = detailed.find(
+            (item) =>
+              item.layer === 0 &&
+              item.w >= 120 &&
+              item.h >= 80 &&
+              item.x >= area.x - 40 &&
+              item.x <= area.x + area.w &&
+              item.y >= area.y - 40 &&
+              item.y <= area.y + area.h
+          );
+          if (hit) newWid = hit.wid;
+        }
       }
       if (newWid > 0) {
         state.hostAgentWids.add(newWid);
@@ -843,7 +868,7 @@ async function createHostAgentTab(cdp, url = "about:blank") {
   await ensureHostGuardReady();
   armActionShield("create_agent_window", 3500);
   markExpectNewTab(4000);
-  const beforeOsWids = !IS_WIN && state.hostBrowserPid > 0 ? listHostOsWindowIds(state.hostBrowserPid) : null;
+  const beforeOsWids = state.hostBrowserPid > 0 ? listHostOsWindowIds(state.hostBrowserPid) : null;
   const createParams =
     HOST_AGENT_WINDOW && area
       ? {
@@ -1694,7 +1719,14 @@ function pageFindElementRef(textNeedle, selector, roleFilter, inputOnly) {
             ""
         ).replace(/\s+/g, " ").trim().toLowerCase();
         if (!txt || !txt.includes(needle)) continue;
-        const score = txt === needle ? 100 : Math.max(1, 60 - Math.min(50, txt.length - needle.length));
+        let score = txt === needle ? 100 : Math.max(1, 60 - Math.min(50, txt.length - needle.length));
+        if (!inputOnly) {
+          const inpType = tag === "input" ? String(el.getAttribute("type") || "text").toLowerCase() : "";
+          const isTextInput = tag === "textarea" || (tag === "input" && !["submit", "button", "reset", "checkbox", "radio"].includes(inpType));
+          const isClickAction = tag === "button" || tag === "a" || r === "button" || r === "link" || r === "tab" || r === "menuitem" || (tag === "input" && ["submit", "button"].includes(inpType));
+          if (isClickAction) score += 25;
+          else if (isTextInput) score -= 25;
+        }
         if (score > bestScore) {
           bestScore = score;
           chosen = el;
@@ -3389,7 +3421,7 @@ async function executeBatch(args) {
         } else if (op === "find_click") {
           const found = await run(
             pageFindElementRef,
-            resolvedArgs.text || "",
+            resolvedArgs.query || resolvedArgs.text || "",
             resolvedArgs.selector || "",
             resolvedArgs.role || "",
             false
@@ -3405,15 +3437,24 @@ async function executeBatch(args) {
           });
           summary = `clicked ${found.tag} "${found.label}" -> ${((clickRes?.content?.[0]?.text) || "ok").replace(/\s+/g, " ").slice(0, 100)}`;
         } else if (op === "find_type") {
+          const hasQuery = resolvedArgs.query !== undefined && String(resolvedArgs.query).length > 0;
+          const needle = hasQuery ? resolvedArgs.query : (resolvedArgs.text || "");
           const found = await run(
             pageFindElementRef,
-            resolvedArgs.text || "",
+            needle,
             resolvedArgs.selector || "",
             resolvedArgs.role || "",
             true
           );
           if (!found || !found.ok) throw new Error((found && found.error) || "find_type input not found");
-          const val = resolvedArgs.value !== undefined ? resolvedArgs.value : (resolvedArgs.input || "");
+          const val =
+            resolvedArgs.value !== undefined
+              ? resolvedArgs.value
+              : resolvedArgs.input !== undefined
+                ? resolvedArgs.input
+                : hasQuery && resolvedArgs.text !== undefined
+                  ? resolvedArgs.text
+                  : "";
           const typeRes = await callTool("type", {
             ref: found.ref,
             text: String(val),
@@ -3423,7 +3464,7 @@ async function executeBatch(args) {
           });
           summary = `typed into ${found.tag} "${found.label}" -> ${((typeRes?.content?.[0]?.text) || "ok").replace(/\s+/g, " ").slice(0, 100)}`;
         } else if (op === "if_exists") {
-          const chk = await run(pageCheckCondition, resolvedArgs.selector || "", resolvedArgs.text || "");
+          const chk = await run(pageCheckCondition, resolvedArgs.selector || "", resolvedArgs.text || resolvedArgs.query || "");
           const matched = Boolean(chk && chk.matched);
           const branch = matched ? (Array.isArray(step.then) ? step.then : []) : (Array.isArray(step.else) ? step.else : []);
           okCount++;

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Threading;
 using QuietComputerUse.Common;
@@ -9,11 +10,33 @@ using QuietComputerUse.Common;
 namespace QuietComputerUse.DesktopMcp
 {
     /// <summary>
-    /// Executes up to 50 sequential UIA/silent-input steps in one MCP round-trip with $var binding and abort checks.
+    /// Executes up to 50 sequential UIA/silent-input macro steps in one MCP round-trip with $var binding,
+    /// conditional branching (`if_found`), visual/text waiters (`wait_change`, `wait_text`), final dual-channel
+    /// delta, and emergency-stop checks.
     /// </summary>
     internal static class BatchExecutor
     {
         private const int MaxBatchSteps = 50;
+        private const int MaxExecutedSteps = 80;
+        private const int MaxBranchDepth = 3;
+
+        private sealed class BatchContext
+        {
+            public bool StopOnError;
+            public int StepDelayMs;
+            public int DefaultPid;
+            public long DefaultWindow;
+            public int LastActivePid;
+            public long LastActiveWindow;
+            public int OkCount;
+            public int FailCount;
+            public int ExecutedSteps;
+            public Dictionary<string, string> Vars;
+            public List<string> Lines;
+            public UiaTreeBuilder TreeBuilder;
+            public UiaActionExecutor ActionExecutor;
+            public ElementRegistry Registry;
+        }
 
         public static string ExecuteBatch(
             Dictionary<string, object> args,
@@ -24,7 +47,7 @@ namespace QuietComputerUse.DesktopMcp
         {
             hasFailure = false;
 
-            List<Dictionary<string, object>> steps = ExtractSteps(args);
+            List<Dictionary<string, object>> steps = ExtractStepsFromObj(args, "steps");
             if (steps.Count == 0)
             {
                 hasFailure = true;
@@ -37,90 +60,193 @@ namespace QuietComputerUse.DesktopMcp
             }
 
             bool stopOnError = McpStdioServer.GetBool(args, "stop_on_error", true);
-            int stepDelayMs = Math.Max(0, Math.Min(McpStdioServer.GetInt(args, "step_delay_ms", 60), 2000));
+            int stepDelayMs = Math.Max(0, Math.Min(McpStdioServer.GetInt(args, "step_delay_ms", 25), 2000));
             int defaultPid = McpStdioServer.GetInt(args, "pid", 0);
             long defaultWindow = McpStdioServer.GetLong(args, "window", 0);
+            bool finalDelta = McpStdioServer.GetBool(args, "final_delta", true);
 
             Stopwatch sw = Stopwatch.StartNew();
-            Dictionary<string, string> batchVars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            List<string> lines = new List<string>();
-            int okCount = 0;
-            int failCount = 0;
+            BatchContext ctx = new BatchContext();
+            ctx.StopOnError = stopOnError;
+            ctx.StepDelayMs = stepDelayMs;
+            ctx.DefaultPid = defaultPid;
+            ctx.DefaultWindow = defaultWindow;
+            ctx.LastActivePid = defaultPid;
+            ctx.LastActiveWindow = defaultWindow;
+            ctx.Vars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            ctx.Lines = new List<string>();
+            ctx.TreeBuilder = treeBuilder;
+            ctx.ActionExecutor = actionExecutor;
+            ctx.Registry = registry;
 
             try
             {
-                for (int i = 0; i < steps.Count; i++)
-                {
-                    string abortReason;
-                    string abortSource;
-                    if (IpcPaths.IsAbortActive(out abortReason, out abortSource))
-                    {
-                        batchVars.Clear();
-                        lines.Add(string.Format(
-                            "[{0}/{1}] ABORTED: EMERGENCY_STOP active ({2}). Call control(action:'resume') to clear.",
-                            i + 1,
-                            steps.Count,
-                            abortReason));
-                        failCount++;
-                        break;
-                    }
-
-                    Dictionary<string, object> step = steps[i];
-                    string op = McpStdioServer.GetString(step, "op", string.Empty).Trim().ToLowerInvariant();
-                    int curPid = ResolveStepPid(step, defaultPid);
-                    SendBatchStatus(i + 1, steps.Count, op, curPid);
-
-                    string stepResult = ExecuteSingleStep(
-                        op,
-                        step,
-                        defaultPid,
-                        defaultWindow,
-                        batchVars,
-                        treeBuilder,
-                        actionExecutor,
-                        registry);
-
-                    bool isErr = stepResult.StartsWith("ERROR:", StringComparison.Ordinal);
-                    if (isErr)
-                    {
-                        failCount++;
-                    }
-                    else
-                    {
-                        okCount++;
-                    }
-
-                    lines.Add(string.Format("[{0}/{1}] {2}: {3}", i + 1, steps.Count, op, stepResult));
-                    if (isErr && stopOnError)
-                    {
-                        break;
-                    }
-
-                    if (stepDelayMs > 0 && i + 1 < steps.Count)
-                    {
-                        string delayAbort;
-                        if (!SleepWithAbortCheck(stepDelayMs, out delayAbort))
-                        {
-                            batchVars.Clear();
-                            lines.Add(string.Format("[{0}/{1}] ABORTED: {2}", i + 1, steps.Count, delayAbort));
-                            failCount++;
-                            break;
-                        }
-                    }
-                }
+                RunStepList(ctx, steps, string.Empty, 0);
             }
             finally
             {
-                batchVars.Clear();
+                ctx.Vars.Clear();
             }
 
-            hasFailure = failCount > 0;
-            lines.Add(string.Format(
+            sw.Stop();
+            hasFailure = ctx.FailCount > 0;
+            ctx.Lines.Add(string.Format(
+                CultureInfo.InvariantCulture,
                 "batch summary: ok={0} failed={1} elapsed={2}ms",
-                okCount,
-                failCount,
+                ctx.OkCount,
+                ctx.FailCount,
                 sw.ElapsedMilliseconds));
-            return string.Join("\n", lines.ToArray());
+
+            string resultText = string.Join("\n", ctx.Lines.ToArray());
+            if (finalDelta && (!hasFailure || !stopOnError) && (ctx.LastActivePid > 0 || ctx.LastActiveWindow >= 65536L))
+            {
+                string deltaStr = DualChannelDeltaEngine.FormatDelta(treeBuilder, ctx.LastActivePid, ctx.LastActiveWindow);
+                if (!string.IsNullOrEmpty(deltaStr))
+                {
+                    resultText = resultText + "\n\n" + deltaStr;
+                }
+            }
+            return resultText;
+        }
+
+        private static bool RunStepList(BatchContext ctx, List<Dictionary<string, object>> list, string prefix, int depth)
+        {
+            if (depth > MaxBranchDepth)
+            {
+                ctx.Lines.Add("[" + prefix + "] ERROR: if_found nesting exceeded max depth 3");
+                ctx.FailCount++;
+                return false;
+            }
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                ctx.ExecutedSteps++;
+                string tag = string.IsNullOrEmpty(prefix)
+                    ? string.Format(CultureInfo.InvariantCulture, "{0}/{1}", i + 1, list.Count)
+                    : string.Format(CultureInfo.InvariantCulture, "{0}.{1}", prefix, i + 1);
+
+                if (ctx.ExecutedSteps > MaxExecutedSteps)
+                {
+                    ctx.Lines.Add("[" + tag + "] ERROR: batch exceeded max 80 executed steps");
+                    ctx.FailCount++;
+                    return false;
+                }
+
+                string abortReason;
+                string abortSource;
+                if (IpcPaths.IsAbortActive(out abortReason, out abortSource))
+                {
+                    ctx.Lines.Add(string.Format(
+                        "[{0}] ABORTED: EMERGENCY_STOP active ({1}). Call control(action:'resume') to clear.",
+                        tag,
+                        abortReason));
+                    ctx.FailCount++;
+                    return false;
+                }
+
+                Dictionary<string, object> step = list[i];
+                string op = McpStdioServer.GetString(step, "op", string.Empty).Trim().ToLowerInvariant();
+                int curPid = ResolveStepPid(step, ctx.DefaultPid);
+                long curWin = ResolveStepWindow(step, ctx.DefaultWindow);
+                if (curPid > 0 || curWin >= 65536L)
+                {
+                    ctx.LastActivePid = curPid;
+                    ctx.LastActiveWindow = curWin;
+                }
+                SendBatchStatus(i + 1, list.Count, op, curPid);
+
+                if (op == "if_found")
+                {
+                    bool branchOk = RunIfFoundStep(ctx, step, tag, depth);
+                    if (!branchOk && ctx.StopOnError) return false;
+                    continue;
+                }
+
+                string stepResult = ExecuteSingleStep(
+                    op,
+                    step,
+                    ctx.DefaultPid,
+                    ctx.DefaultWindow,
+                    ctx.Vars,
+                    ctx.TreeBuilder,
+                    ctx.ActionExecutor,
+                    ctx.Registry);
+
+                bool isErr = stepResult.StartsWith("ERROR:", StringComparison.Ordinal);
+                if (isErr) ctx.FailCount++;
+                else ctx.OkCount++;
+
+                ctx.Lines.Add(string.Format("[{0}] {1}: {2}", tag, op, stepResult));
+                if (isErr && ctx.StopOnError)
+                {
+                    return false;
+                }
+
+                if (ctx.StepDelayMs > 0 && i + 1 < list.Count && op != "wait" && op != "wait_change" && op != "wait_text")
+                {
+                    string delayAbort;
+                    if (!SleepWithAbortCheck(ctx.StepDelayMs, out delayAbort))
+                    {
+                        ctx.Lines.Add(string.Format("[{0}] ABORTED: {1}", tag, delayAbort));
+                        ctx.FailCount++;
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private static bool RunIfFoundStep(BatchContext ctx, Dictionary<string, object> step, string tag, int depth)
+        {
+            int pid = ResolveStepPid(step, ctx.DefaultPid);
+            long win = ResolveStepWindow(step, ctx.DefaultWindow);
+            string query = McpStdioServer.GetString(step, "query", string.Empty);
+            if (string.IsNullOrEmpty(query))
+            {
+                query = McpStdioServer.GetString(step, "text", string.Empty);
+            }
+            string role = McpStdioServer.GetString(step, "role", string.Empty);
+            bool useOcr = McpStdioServer.GetBool(step, "ocr", false);
+
+            bool matched = false;
+            if (pid > 0 || win >= 65536L)
+            {
+                if (!useOcr)
+                {
+                    FindResultData found = ctx.TreeBuilder.FindElementsStructured(
+                        pid,
+                        win,
+                        new FindElementsQuery(query, role, 1, false, false),
+                        false);
+                    if (found != null && found.Items != null && found.Items.Count > 0)
+                    {
+                        matched = true;
+                    }
+                }
+                if (!matched && useOcr && !string.IsNullOrWhiteSpace(query))
+                {
+                    OcrFindOutcome ocr = LocalOcrRecognizer.ExecuteOcrFind(
+                        ctx.Registry, pid, win, query, 0, false, false, 1, true);
+                    matched = string.IsNullOrEmpty(ocr.Error);
+                }
+            }
+
+            List<Dictionary<string, object>> branch = ExtractStepsFromObj(step, matched ? "then" : "else");
+            ctx.OkCount++;
+            ctx.Lines.Add(string.Format(
+                CultureInfo.InvariantCulture,
+                "[{0}] if_found({1}): {2} ({3} substeps)",
+                tag,
+                query,
+                matched ? "THEN" : "ELSE",
+                branch.Count));
+
+            if (branch.Count > 0)
+            {
+                return RunStepList(ctx, branch, tag, depth + 1);
+            }
+            return true;
         }
 
         private static string ExecuteSingleStep(
@@ -147,6 +273,10 @@ namespace QuietComputerUse.DesktopMcp
                     return RunMenuStep(step, defaultPid, defaultWindow, actionExecutor);
                 case "wait":
                     return RunWaitStep(step);
+                case "wait_change":
+                    return RunWaitChangeStep(step, defaultPid, defaultWindow);
+                case "wait_text":
+                    return RunWaitTextStep(step, defaultPid, defaultWindow, treeBuilder, registry);
                 case "find":
                     return RunFindStep(step, defaultPid, defaultWindow, batchVars, treeBuilder);
                 case "find_and_press":
@@ -309,6 +439,137 @@ namespace QuietComputerUse.DesktopMcp
             return string.Format("ok: waited {0}ms", ms);
         }
 
+        private static string RunWaitChangeStep(Dictionary<string, object> step, int defaultPid, long defaultWindow)
+        {
+            int pid = ResolveStepPid(step, defaultPid);
+            long windowArg = ResolveStepWindow(step, defaultWindow);
+            if (pid <= 0 && windowArg < 65536L)
+            {
+                return "ERROR: pid is required for wait_change";
+            }
+
+            int resolvedIdx;
+            string resolveErr;
+            IntPtr hWnd = UiaTreeBuilder.ResolveWindowHandle(pid, windowArg, out resolvedIdx, out resolveErr);
+            if (hWnd == IntPtr.Zero) return resolveErr;
+            int effectivePid = pid > 0 ? pid : ResolvePid(hWnd);
+
+            int timeoutMs = McpStdioServer.GetInt(step, "timeout_ms", 2500);
+            double? ratioArg = McpStdioServer.GetNullableDouble(step, "min_change_ratio");
+            double minRatio = ratioArg.HasValue ? ratioArg.Value : 0.015;
+            int settleMs = McpStdioServer.GetInt(step, "settle_quiet_ms", 120);
+
+            VisualChangeWaitResult w = FastFrameCache.WaitForVisualChange(hWnd, effectivePid, timeoutMs, minRatio, settleMs);
+            if (!string.IsNullOrEmpty(w.Error))
+            {
+                return w.Error;
+            }
+            if (w.Changed)
+            {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "ok: visual changed {0:F1}% and settled in {1}ms",
+                    w.ChangedRatio * 100.0,
+                    w.ElapsedMs);
+            }
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "ok: no visual change above {0:F1}% within {1}ms",
+                minRatio * 100.0,
+                w.ElapsedMs);
+        }
+
+        private static string RunWaitTextStep(
+            Dictionary<string, object> step,
+            int defaultPid,
+            long defaultWindow,
+            UiaTreeBuilder treeBuilder,
+            ElementRegistry registry)
+        {
+            int pid = ResolveStepPid(step, defaultPid);
+            long windowArg = ResolveStepWindow(step, defaultWindow);
+            if (pid <= 0 && windowArg < 65536L)
+            {
+                return "ERROR: pid is required for wait_text";
+            }
+
+            string needle = McpStdioServer.GetString(step, "text", string.Empty).Trim();
+            if (string.IsNullOrEmpty(needle))
+            {
+                needle = McpStdioServer.GetString(step, "query", string.Empty).Trim();
+            }
+            if (string.IsNullOrEmpty(needle))
+            {
+                return "ERROR: text/query is required for wait_text";
+            }
+
+            bool absent = McpStdioServer.GetBool(step, "absent", false);
+            int timeoutMs = Math.Max(200, Math.Min(McpStdioServer.GetInt(step, "timeout_ms", 5000), 30000));
+            bool fastOcr = McpStdioServer.GetBool(step, "fast", true);
+
+            Stopwatch sw = Stopwatch.StartNew();
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            bool matched = false;
+            string channel = "semantic_uia";
+
+            while (DateTime.UtcNow < deadline)
+            {
+                string abortErr;
+                if (!SafetyGuard.CheckAbortOrError("wait_text", out abortErr))
+                {
+                    return abortErr;
+                }
+
+                bool foundNow = false;
+                FindResultData found = treeBuilder.FindElementsStructured(
+                    pid,
+                    windowArg,
+                    new FindElementsQuery(needle, string.Empty, 1, false, false),
+                    false);
+                if (found != null && found.Items != null && found.Items.Count > 0)
+                {
+                    foundNow = true;
+                    channel = "semantic_uia";
+                }
+                if (!foundNow)
+                {
+                    OcrFindOutcome ocr = LocalOcrRecognizer.ExecuteOcrFind(
+                        registry, pid, windowArg, needle, 0, false, false, 1, fastOcr);
+                    if (string.IsNullOrEmpty(ocr.Error))
+                    {
+                        foundNow = true;
+                        channel = "visual_ocr";
+                    }
+                }
+
+                if (absent ? !foundNow : foundNow)
+                {
+                    matched = true;
+                    break;
+                }
+
+                Thread.Sleep(90);
+            }
+
+            sw.Stop();
+            if (matched)
+            {
+                return string.Format(
+                    CultureInfo.InvariantCulture,
+                    "ok: wait_text '{0}' {1} via {2} in {3}ms",
+                    needle,
+                    absent ? "disappeared" : "appeared",
+                    channel,
+                    sw.ElapsedMilliseconds);
+            }
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "ERROR: wait_text timeout ({0}ms) waiting for {1}'{2}'",
+                timeoutMs,
+                absent ? "absence of " : string.Empty,
+                needle);
+        }
+
         private static string RunFindStep(
             Dictionary<string, object> step,
             int defaultPid,
@@ -459,6 +720,8 @@ namespace QuietComputerUse.DesktopMcp
             bool highlight = McpStdioServer.GetBool(step, "highlight", true);
             int limit = McpStdioServer.GetInt(step, "limit", 5);
 
+            bool fast = McpStdioServer.GetBool(step, "fast", true);
+
             OcrFindOutcome outcome = LocalOcrRecognizer.ExecuteOcrFind(
                 registry,
                 pid,
@@ -467,7 +730,8 @@ namespace QuietComputerUse.DesktopMcp
                 matchIndex,
                 resolveAx,
                 highlight,
-                limit);
+                limit,
+                fast);
 
             if (!string.IsNullOrEmpty(outcome.Error))
             {
@@ -629,11 +893,11 @@ namespace QuietComputerUse.DesktopMcp
             return summary + "\n--- OCR ---\n" + LocalOcrRecognizer.RecognizeBgra(capture.BgraPixels, capture.Width, capture.Height);
         }
 
-        private static List<Dictionary<string, object>> ExtractSteps(Dictionary<string, object> args)
+        private static List<Dictionary<string, object>> ExtractStepsFromObj(Dictionary<string, object> container, string key)
         {
             List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
             object rawSteps;
-            if (args == null || !args.TryGetValue("steps", out rawSteps) || rawSteps == null)
+            if (container == null || !container.TryGetValue(key, out rawSteps) || rawSteps == null)
             {
                 return result;
             }

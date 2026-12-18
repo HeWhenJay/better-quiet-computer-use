@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Globalization;
@@ -741,6 +742,7 @@ namespace QuietComputerUse.DesktopMcp
             string customPath = McpStdioServer.GetString(args, "path", string.Empty).Trim();
             bool runOcrBoxes = McpStdioServer.GetBool(args, "ocr_boxes", false);
             bool runOcr = McpStdioServer.GetBool(args, "ocr", false) || runOcrBoxes;
+            bool fastOcr = McpStdioServer.GetBool(args, "fast_ocr", true);
 
             Rectangle bounds = Screen.PrimaryScreen != null
                 ? Screen.PrimaryScreen.Bounds
@@ -764,11 +766,11 @@ namespace QuietComputerUse.DesktopMcp
             {
                 string ocrErr;
                 List<OcrBox> boxes = LocalOcrRecognizer.RecognizeBoxesBgra(
-                    cap.BgraPixels, cap.Width, cap.Height, bounds.Left, bounds.Top, out ocrErr);
+                    cap.BgraPixels, cap.Width, cap.Height, bounds.Left, bounds.Top, fastOcr, out ocrErr);
                 return summary + "\n--- OCR BOXES ---\n" + (string.IsNullOrEmpty(ocrErr) ? LocalOcrRecognizer.FormatBoxes(boxes) : ocrErr);
             }
 
-            string text = LocalOcrRecognizer.RecognizeBgra(cap.BgraPixels, cap.Width, cap.Height);
+            string text = LocalOcrRecognizer.RecognizeBgra(cap.BgraPixels, cap.Width, cap.Height, fastOcr);
             return summary + "\n--- OCR ---\n" + text;
         }
 
@@ -825,6 +827,9 @@ namespace QuietComputerUse.DesktopMcp
 
         public static string ExecuteObserve(UiaTreeBuilder treeBuilder, Dictionary<string, object> args)
         {
+            string abortErr;
+            if (!SafetyGuard.CheckAbortOrError("observe", out abortErr)) return abortErr;
+
             int pid = McpStdioServer.GetInt(args, "pid", 0);
             long windowArg = McpStdioServer.GetLong(args, "window", 0);
             if (pid <= 0 && windowArg < 65536L)
@@ -832,10 +837,13 @@ namespace QuietComputerUse.DesktopMcp
                 return "ERROR: pid is required for `observe` (see `apps`)";
             }
 
+            Stopwatch sw = Stopwatch.StartNew();
             int limit = Math.Max(20, Math.Min(400, McpStdioServer.GetInt(args, "limit", 160)));
             int depth = Math.Max(2, Math.Min(24, McpStdioServer.GetInt(args, "depth", 10)));
-            bool includeShot = McpStdioServer.GetBool(args, "include_screenshot", true);
-            bool includeOcr = McpStdioServer.GetBool(args, "include_ocr", false);
+            string mode = McpStdioServer.GetString(args, "mode", "auto").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(mode)) mode = "auto";
+            bool includeShotArg = McpStdioServer.GetBool(args, "include_screenshot", true);
+            bool includeOcrArg = McpStdioServer.GetBool(args, "include_ocr", false);
             string customPath = McpStdioServer.GetString(args, "path", string.Empty).Trim();
 
             int resolvedIdx;
@@ -844,47 +852,159 @@ namespace QuietComputerUse.DesktopMcp
             if (hWnd == IntPtr.Zero) return resolveErr;
             int effectivePid = pid > 0 ? pid : ResolvePid(hWnd);
 
+            string guardErr;
+            if (!SafetyGuard.CheckAllowedOrError(effectivePid, hWnd, "observe", out guardErr)) return guardErr;
+
             Win32Native.RECT wr;
             Win32Native.GetWindowRect(hWnd, out wr);
             string title = UiaTreeBuilder.OneLine(Win32Native.GetWindowTitle(hWnd));
             bool isFg = (Win32Native.GetForegroundWindow() == hWnd);
 
+            // Dual-channel auto routing: probe UIA tree first (~12-30ms)
+            string treeText = treeBuilder.BuildTree(effectivePid, hWnd.ToInt64(), limit, depth, false);
+            int axNodes = CountActionableTreeLines(treeText);
+            bool sparseAx = axNodes < 6;
+            string channel = (mode == "visual" || (mode == "auto" && sparseAx)) ? "visual_stream" : "semantic_uia";
+
+            bool wantShot;
+            if (mode == "semantic") wantShot = false;
+            else if (mode == "visual" || mode == "full") wantShot = true;
+            else wantShot = includeShotArg;
+
+            bool wantOcr = includeOcrArg || mode == "visual" || (mode == "auto" && sparseAx);
+
+            List<string> sections = new List<string>();
+            string captureId = string.Empty;
+            string shotPath = string.Empty;
+            string dirtySummary = string.Empty;
+            string capMethod = string.Empty;
+
+            if (wantShot || wantOcr)
+            {
+                HotFrameResult hot = FastFrameCache.CaptureHotFrame(hWnd, effectivePid, 80);
+                if (hot.Ok && hot.BgraPixels != null)
+                {
+                    capMethod = hot.Method ?? "printwindow_ram";
+                    HotFrameDiff diff = FastFrameCache.DiffAgainstBaseline(hot.Wid, hot.LumaGrid, true);
+                    if (diff.HasBaseline)
+                    {
+                        dirtySummary = string.Format(CultureInfo.InvariantCulture, " changed={0:F1}%", diff.ChangedRatio * 100.0);
+                    }
+                    CursorReporter.ReportWindowAction("observe", effectivePid, hWnd, "静默观测");
+
+                    if (wantShot)
+                    {
+                        string outPath = string.IsNullOrEmpty(customPath)
+                            ? Path.Combine(Path.GetTempPath(), string.Format("quiet-win-observe-{0}-{1}.png", effectivePid, hWnd.ToInt64()))
+                            : customPath;
+                        string saveErr = WindowCapturer.SaveBgraAsPng(hot.BgraPixels, hot.Width, hot.Height, outPath);
+                        if (saveErr == null)
+                        {
+                            shotPath = outPath;
+                            Rectangle r = new Rectangle(wr.Left, wr.Top, hot.Width, hot.Height);
+                            RegisteredCapture reg = CaptureRegistry.Register("window", effectivePid, hWnd, r, outPath);
+                            captureId = reg.CaptureId;
+                            sections.Add(string.Format("screenshot: {0} ({1}x{2}, capture_id={3})", outPath, hot.Width, hot.Height, captureId));
+                        }
+                        else
+                        {
+                            sections.Add("screenshot: " + saveErr);
+                        }
+                    }
+
+                    if (wantOcr)
+                    {
+                        string ocrErr;
+                        List<OcrBox> boxes = LocalOcrRecognizer.RecognizeBoxesBgra(
+                            hot.BgraPixels, hot.Width, hot.Height, wr.Left, wr.Top, true, out ocrErr);
+                        if (!string.IsNullOrEmpty(ocrErr))
+                        {
+                            sections.Add("--- OCR ---\n" + ocrErr);
+                        }
+                        else if (channel == "visual_stream")
+                        {
+                            StringBuilder ocrSb = new StringBuilder();
+                            ocrSb.AppendFormat("--- FAST VISUAL OCR ({0} boxes, window-local centers) ---", boxes.Count);
+                            if (boxes.Count == 0)
+                            {
+                                ocrSb.Append("\n(no text)");
+                            }
+                            else
+                            {
+                                int show = Math.Min(40, boxes.Count);
+                                for (int i = 0; i < show; i++)
+                                {
+                                    OcrBox b = boxes[i];
+                                    int mx = b.WinX + (b.Width / 2);
+                                    int my = b.WinY + (b.Height / 2);
+                                    ocrSb.AppendFormat(
+                                        CultureInfo.InvariantCulture,
+                                        "\n\"{0}\" @{1},{2}",
+                                        UiaTreeBuilder.OneLine(UiaTreeBuilder.Clamp(b.Text, 56)),
+                                        mx,
+                                        my);
+                                }
+                            }
+                            sections.Add(ocrSb.ToString());
+                        }
+                        else
+                        {
+                            StringBuilder ocrSb = new StringBuilder();
+                            for (int i = 0; i < boxes.Count; i++)
+                            {
+                                if (i > 0) ocrSb.Append('\n');
+                                ocrSb.Append(boxes[i].Text);
+                            }
+                            string txt = ocrSb.Length > 0 ? ocrSb.ToString() : "(no text recognized)";
+                            sections.Add("--- OCR ---\n" + UiaTreeBuilder.Clamp(txt, 4000));
+                        }
+                    }
+                }
+                else if (!string.IsNullOrEmpty(hot.Error))
+                {
+                    sections.Add("screenshot: " + hot.Error);
+                }
+            }
+
+            sw.Stop();
             StringBuilder sb = new StringBuilder();
-            sb.AppendFormat("observe: {0} (pid={1}) wid={2} (0x{3:X}) title=\"{4}\" bounds=@{5},{6} {7}x{8} foreground={9}\n",
+            sb.AppendFormat(
+                CultureInfo.InvariantCulture,
+                "observe: {0} (pid={1}) wid={2} (0x{3:X}) channel={4} ax_nodes={5}{6}{7} elapsed={8}ms title=\"{9}\" bounds=@{10},{11} {12}x{13} foreground={14}{15}\n",
                 UiaTreeBuilder.GetProcessNameSafe(effectivePid),
                 effectivePid,
                 hWnd.ToInt64(),
                 hWnd.ToInt64(),
+                channel,
+                axNodes,
+                string.IsNullOrEmpty(capMethod) ? string.Empty : (" method=" + capMethod),
+                dirtySummary,
+                sw.ElapsedMilliseconds,
                 UiaTreeBuilder.Clamp(title, 80),
                 wr.Left, wr.Top, wr.Width, wr.Height,
-                isFg);
+                isFg,
+                string.IsNullOrEmpty(captureId) ? string.Empty : (" capture_id=" + captureId));
 
-            if (includeShot || includeOcr)
+            for (int i = 0; i < sections.Count; i++)
             {
-                CaptureResult cap = WindowCapturer.CaptureWindow(hWnd, effectivePid, customPath);
-                if (cap.Ok)
-                {
-                    Rectangle r = new Rectangle(wr.Left, wr.Top, cap.Width, cap.Height);
-                    RegisteredCapture reg = CaptureRegistry.Register("window", effectivePid, hWnd, r, cap.SavedPath);
-                    sb.AppendFormat("screenshot: {0} ({1}x{2}, capture_id={3})\n", cap.SavedPath, cap.Width, cap.Height, reg.CaptureId);
-                    CursorReporter.ReportWindowAction("observe", effectivePid, hWnd, "静默观测");
-                    if (includeOcr)
-                    {
-                        string ocrText = LocalOcrRecognizer.RecognizeBgra(cap.BgraPixels, cap.Width, cap.Height);
-                        sb.AppendLine("--- OCR ---");
-                        sb.AppendLine(ocrText);
-                    }
-                }
-                else
-                {
-                    sb.AppendLine("screenshot: " + cap.Error);
-                }
+                sb.AppendLine(sections[i]);
             }
-
             sb.AppendLine("--- UIA TREE ---");
-            string treeText = treeBuilder.BuildTree(effectivePid, hWnd.ToInt64(), limit, depth, false);
             sb.Append(treeText);
             return sb.ToString();
+        }
+
+        private static int CountActionableTreeLines(string treeText)
+        {
+            if (string.IsNullOrEmpty(treeText)) return 0;
+            int count = 0;
+            int idx = 0;
+            while ((idx = treeText.IndexOf("@a", idx, StringComparison.Ordinal)) >= 0)
+            {
+                count++;
+                idx += 2;
+            }
+            return count;
         }
 
         private static int ResolvePid(IntPtr hWnd)

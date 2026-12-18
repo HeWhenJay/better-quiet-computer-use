@@ -45,6 +45,14 @@ namespace QuietComputerUse.WindowSandbox
             {
                 return HandleMoveInto(args);
             }
+            if (cmd == "movewid")
+            {
+                return HandleMoveWid(args);
+            }
+            if (cmd == "guard-host")
+            {
+                return HandleGuardHost(args);
+            }
             if (cmd == "watchdisp")
             {
                 return HandleWatchDisp(args);
@@ -160,6 +168,140 @@ namespace QuietComputerUse.WindowSandbox
                 bounds.Width,
                 bounds.Height));
             return 0;
+        }
+
+        private static int HandleMoveWid(string[] args)
+        {
+            long wid;
+            int x;
+            int y;
+            int w;
+            int h;
+            if (args.Length < 7
+                || !long.TryParse(args[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out wid)
+                || wid <= 0
+                || !TryParseInt(args[3], out x)
+                || !TryParseInt(args[4], out y)
+                || !TryParseInt(args[5], out w)
+                || !TryParseInt(args[6], out h))
+            {
+                Utf8Stdio.WriteErrLine("usage: quietwin movewid <pid|name> <wid> <x> <y> <w> <h>");
+                return 2;
+            }
+
+            IntPtr hWnd = new IntPtr(wid);
+            if (!Win32Native.IsWindow(hWnd))
+            {
+                Utf8Stdio.WriteErrLine("ERROR: invalid window handle wid=" + wid.ToString(CultureInfo.InvariantCulture));
+                return 1;
+            }
+
+            int expectedPid;
+            if (TryParseInt(args[1], out expectedPid) && expectedPid > 0)
+            {
+                int ownerPid = WindowInspector.GetPidForHwnd(hWnd);
+                if (ownerPid > 0 && ownerPid != expectedPid)
+                {
+                    Utf8Stdio.WriteErrLine("ERROR: wid does not belong to pid " + expectedPid.ToString(CultureInfo.InvariantCulture));
+                    return 1;
+                }
+            }
+
+            SandboxBounds bounds = new SandboxBounds(x, y, w, h);
+            int lastError;
+            bool moved = WindowConfiner.MoveWindowInto(hWnd, bounds, out lastError);
+            if (lastError == Win32Native.ERROR_ACCESS_DENIED)
+            {
+                Utf8Stdio.WriteErrLine(AccessDeniedMsg);
+                return 1;
+            }
+
+            Utf8Stdio.WriteOutLine(string.Format(
+                CultureInfo.InvariantCulture,
+                "pid {0}: confined {1} window(s) (wid={2}) into {3},{4} {5}x{6}",
+                WindowInspector.GetPidForHwnd(hWnd),
+                moved ? 1 : 0,
+                wid,
+                x,
+                y,
+                w,
+                h));
+            return 0;
+        }
+
+        private static int HandleGuardHost(string[] args)
+        {
+            string bundleId = string.Empty;
+            int pid = 0;
+            bool pinnedPid = false;
+            string vdispStr = string.Empty;
+            string configPath = string.Empty;
+            string pidFilePath = string.Empty;
+            double idleSec = 900.0;
+
+            int i = 1;
+            while (i < args.Length)
+            {
+                string a = args[i];
+                string next = (i + 1 < args.Length) ? args[i + 1] : null;
+                if (a == "--bundle" && next != null) { bundleId = next; i += 2; }
+                else if (a == "--pid" && next != null)
+                {
+                    int parsedPid;
+                    if (TryParseInt(next, out parsedPid) && parsedPid > 0)
+                    {
+                        pid = parsedPid;
+                        pinnedPid = true;
+                    }
+                    i += 2;
+                }
+                else if (a == "--vdisplay" && next != null) { vdispStr = next; i += 2; }
+                else if (a == "--config" && next != null) { configPath = next; i += 2; }
+                else if (a == "--pid-file" && next != null) { pidFilePath = next; i += 2; }
+                else if (a == "--idle-sec" && next != null)
+                {
+                    double parsedIdle;
+                    if (double.TryParse(next, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedIdle) && parsedIdle > 0)
+                    {
+                        idleSec = parsedIdle;
+                    }
+                    i += 2;
+                }
+                else
+                {
+                    i += 1;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(bundleId) && pid <= 0)
+            {
+                Utf8Stdio.WriteErrLine("usage: quietwin guard-host --bundle <bundleId> [--pid <pid>] [--vdisplay x,y,w,h] [--config <path>] [--pid-file <path>] [--idle-sec 900]");
+                return 2;
+            }
+
+            SandboxBounds vBounds = ParseBoundsCsv(vdispStr);
+            return HostFocusGuard.Run(bundleId, pid, pinnedPid, vBounds, configPath, pidFilePath, idleSec);
+        }
+
+        private static SandboxBounds ParseBoundsCsv(string csv)
+        {
+            if (string.IsNullOrWhiteSpace(csv)) return null;
+            string[] parts = csv.Split(',');
+            if (parts.Length != 4) return null;
+            int x;
+            int y;
+            int w;
+            int h;
+            if (!TryParseInt(parts[0].Trim(), out x)
+                || !TryParseInt(parts[1].Trim(), out y)
+                || !TryParseInt(parts[2].Trim(), out w)
+                || !TryParseInt(parts[3].Trim(), out h)
+                || w < 200
+                || h < 150)
+            {
+                return null;
+            }
+            return new SandboxBounds(x, y, w, h);
         }
 
         private static int HandleWatchDisp(string[] args)
@@ -662,7 +804,7 @@ namespace QuietComputerUse.WindowSandbox
         private static void PrintUsage()
         {
             Utf8Stdio.WriteErrLine("Usage: quietwin <command> [args...]");
-            Utf8Stdio.WriteErrLine("Commands: screens, frontmost, list, windows, moveinto, watchdisp, launch, pid-by-port, show, hide, recall, park");
+            Utf8Stdio.WriteErrLine("Commands: screens, frontmost, list, windows, moveinto, movewid, guard-host, watchdisp, launch, pid-by-port, show, hide, recall, park");
         }
     }
 }

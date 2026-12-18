@@ -52,7 +52,7 @@ namespace QuietComputerUse.DesktopMcp
                 string.Format("quiet-win-{0}-{1}.png", pid, hWnd.ToInt64()));
         }
 
-        public static CaptureResult CaptureWindow(IntPtr hWnd, int pid, string savePath)
+        public static CaptureResult CaptureWindowPixelsOnly(IntPtr hWnd, int pid)
         {
             if (!Win32Native.IsWindow(hWnd))
             {
@@ -93,17 +93,37 @@ namespace QuietComputerUse.DesktopMcp
             }
 
             ForceOpaqueAlpha(pixels);
+            return CaptureResult.Success(pixels, width, height, null);
+        }
+
+        public static CaptureResult CaptureWindow(IntPtr hWnd, int pid, string savePath)
+        {
+            CaptureResult mem = CaptureWindowPixelsOnly(hWnd, pid);
+            if (!mem.Ok)
+            {
+                return mem;
+            }
+
+            Win32Native.RECT rect;
+            int winLeft = 0;
+            int winTop = 0;
+            if (Win32Native.GetWindowRect(hWnd, out rect))
+            {
+                winLeft = rect.Left;
+                winTop = rect.Top;
+            }
+            FastFrameCache.StoreCapturedFrame(hWnd.ToInt64(), winLeft, winTop, mem.Width, mem.Height, mem.BgraPixels, null);
 
             string resolvedPath = string.IsNullOrWhiteSpace(savePath)
                 ? GetDefaultShotPath(pid, hWnd)
                 : savePath.Trim();
 
-            string saveError = SaveBgraAsPng(pixels, width, height, resolvedPath);
+            string saveError = SaveBgraAsPng(mem.BgraPixels, mem.Width, mem.Height, resolvedPath);
             if (saveError != null)
             {
                 return CaptureResult.Fail(saveError);
             }
-            return CaptureResult.Success(pixels, width, height, resolvedPath);
+            return CaptureResult.Success(mem.BgraPixels, mem.Width, mem.Height, resolvedPath);
         }
 
         private static CaptureResult GrabPrintWindowPixels(IntPtr hWnd, int width, int height)
@@ -278,7 +298,7 @@ namespace QuietComputerUse.DesktopMcp
             }
         }
 
-        private static string SaveBgraAsPng(byte[] bgra, int width, int height, string savePath)
+        public static string SaveBgraAsPng(byte[] bgra, int width, int height, string savePath)
         {
             try
             {
@@ -287,6 +307,11 @@ namespace QuietComputerUse.DesktopMcp
                 {
                     Directory.CreateDirectory(dir);
                 }
+
+                string lower = (savePath ?? string.Empty).ToLowerInvariant();
+                ImageFormat fmt = (lower.EndsWith(".jpg", StringComparison.Ordinal) || lower.EndsWith(".jpeg", StringComparison.Ordinal))
+                    ? ImageFormat.Jpeg
+                    : ImageFormat.Png;
 
                 using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
                 {
@@ -312,13 +337,13 @@ namespace QuietComputerUse.DesktopMcp
                     {
                         bmp.UnlockBits(bmpData);
                     }
-                    bmp.Save(savePath, ImageFormat.Png);
+                    bmp.Save(savePath, fmt);
                 }
                 return null;
             }
             catch (Exception ex)
             {
-                return "ERROR: failed to save PNG to '" + savePath + "': " + ex.Message;
+                return "ERROR: failed to save image to '" + savePath + "': " + ex.Message;
             }
         }
     }

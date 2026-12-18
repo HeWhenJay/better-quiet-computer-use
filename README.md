@@ -49,7 +49,7 @@ Verified single-take desktop captures on real hardware with **zero foreground in
 | :--- | :--- | :--- | :---: |
 | **Core Desktop Control & Visual Perception** | `quiet-mac` (**23 tools**, incl. `key`, `clipboard`, `hover`, `observe`, `perceive` SoM, `record`/`replay`, risk gate) | `quiet-win` (**23 tools**, incl. `key`, `clipboard`, `hover`, `observe`, `perceive` SoM, `record`/`replay`, risk gate) | Full |
 | **Off-Screen Sandbox & Zero-Focus Lifecycle** | `quiet-display` (**8 tools**, incl. `quiet_restart_app` & Chrome/Edge switching) | `quiet-display` (**8 tools**, incl. `quiet_restart_app` & Chrome/Edge switching) | Full |
-| **Headed Browser & Host Attach** | `quiet-browser` (**17 tools**, sandbox CDP + extension-free host Chrome/Safari/Edge/Brave attach) | `quiet-browser` (**17 tools**, sandbox CDP + extension-free host Chrome/Edge/Brave attach) | Full |
+| **Headed Browser & Host Attach** | `quiet-browser` (**19 tools**, off-screen host Chrome/Edge/Brave/Safari attach + focus-restore guard + dual-channel delta + optional `fast_run`) | `quiet-browser` (**19 tools**, off-screen host Chrome/Edge/Brave attach + focus-restore guard + dual-channel delta + optional `fast_run`) | Full |
 | **On-Demand Strong Isolation** | `quiet-vm` (**8 tools**, Apple `Virtualization.framework` / Lume, default-OFF) | `quiet-vm` (**8 tools**, WSL2 / Windows Sandbox `.wsb` / Hyper-V, default-OFF) | Full |
 | **Web-First Gemini Automation** | `gemini-web` (**10 tools**, `host-first` attach + `quiet-display` fallback) | `gemini-web` (**10 tools**, `host-first` attach + `quiet-display` fallback) | Full |
 | **Visual Overlay, CLI & SDKs** | Click-through AI cursor · Draggable capsule · Live PiP · Double-`ESC` abort · CLI + Python/TS SDK | Click-through AI cursor · Draggable capsule · Live PiP · Double-`ESC` abort · CLI + Python/TS SDK | Built-in |
@@ -71,8 +71,9 @@ Traditional desktop automation steals your active window focus, hijacks your phy
   - **Windows**: Zero drivers and zero admin privileges—places confined windows in an off-screen sandbox beyond the virtual desktop bounding box (`quietwin.exe`), with dual-edge foreground/taskbar-minimize auto-recall whenever you click its taskbar icon or `Alt+Tab` to it.
 - **Non-activating AI Cursor, Status Capsule & Codex-Style Multi-Window Live PiP (`quiet-cursor`)**:
   - Both macOS (`NSPanel` + `ScreenCaptureKit`) and Windows (`UpdateLayeredWindow` + Named Pipe) provide a 100% click-through AI cursor trajectory, non-activating status capsule (jump-to-window, hide/move, passive double-`ESC` emergency stop), and `mode: "auto"` live multi-window PiP (`focus` + 2-column `grid`, `bring_to_main` / `send_to_virtual`).
-- **Full 60fps headful Chrome / Edge switching & trusted CDP control**:
-  - Switch cleanly between Chrome and Edge via `quiet_start(browser: "auto" | "chrome" | "edge")` with isolated profiles, automatic dismissal of Edge sign-in/sync modal dialogs, trusted CDP `click` (5-point occlusion check), container-aware `scroll`, smoothstep `drag`, native `screenshot` (`full_page`), and 50-step `$var` `batch`.
+- **Dual-channel high-speed perception, conditional macros & optional model-agnostic Fast-Brain**:
+  - Everyday `host-cdp` automation opens a dedicated off-screen Agent window inside your existing browser (reusing cookies without duplicating Chrome) backed by `quietwin guard-host` focus-restore and Z-order pop-over protection.
+  - Both browser (`MutationObserver` settle + Action-with-Delta + conditional `batch` v2) and desktop (`ScreenCaptureKit` / `PrintWindow` zero-disk RAM hot-frame cache + 32×18 pixel dirty-diff + `observe(mode: "auto")`) accelerate any host LLM with zero config; optional `fast_brain_config` / `fast_run` adds pluggable fast vision models (OpenAI-compatible, Gemini / Gemini 4 Live, Anthropic, local Ollama/LM Studio/MLX) with hard-coded L1/L2/L3 safety gates.
 - **Silent single-window capture & on-device offline OCR (`shot` + `ocr_find`)**:
   - Background window capture (`screencapture -x -o -l <wid>` on macOS; 1.5s hard-timeout `PrintWindow` on Windows) paired with local Apple Vision (macOS) or WinRT `Windows.Media.Ocr` (Windows) for plain text, coordinate boxes (`ocr_boxes: true`), and `@aN` element lookup (`ocr_find`).
 - **Optional native macOS Gemini Desktop MCP (`gemini-desktop`, macOS only)**:
@@ -89,7 +90,7 @@ Traditional desktop automation steals your active window focus, hijacks your phy
 | **`quiet-mac` / `quiet-win`** | `src/mac/QuietMac*.swift` → `bin/quiet-mac` (23 tools) | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe` (23 tools) | Symmetric native desktop Accessibility / UIA MCP (`key`, `clipboard`, `hover`, `observe`, `perceive`, `record`/`replay`, risk gate). |
 | **`quiet-cursor`** | `src/mac/QuietCursor.swift` + `src/mac/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | Click-through AI cursor overlay, draggable status capsule (locate/hide/reset), double-`ESC` abort, and multi-window live PiP. |
 | **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/mac/vdisplay.m` + `src/mac/quietwin.swift` (8 tools) | `mcp/quiet-display-mcp.mjs` + `src/win/WindowSandbox/*.cs` (`bin/quietwin.exe`, 8 tools) | Diagonal `CGVirtualDisplay` / off-screen sandbox, Chrome/Edge switching, zero-intrusion app launch/restart & confinement. |
-| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs` (17 tools) | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs` (17 tools) | Zero-dependency CDP MCP + extension-free everyday host browser attach (`host_tabs`, `attach_host_browser`, `host_eval`). |
+| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs` + `mcp/fast-brain.mjs` (19 tools) | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs` + `mcp/fast-brain.mjs` (19 tools) | Zero-dependency CDP MCP + off-screen everyday host attach (`host_tabs`, `attach_host_browser`, `host_eval`) + optional model-agnostic `fast_brain_config` / `fast_run`. |
 | **`quiet-vm`** | `mcp/quiet-vm-mcp.mjs` + `src/mac/QuietVM.swift` (8 tools) | `mcp/quiet-vm-mcp.mjs` (WSL2 / Windows Sandbox / Hyper-V, 8 tools) | Default-OFF lazy strong-isolation engine and `NEEDS_ISOLATION_CONFIRMATION` risk gate. |
 | **`gemini-web`** | `mcp/gemini-web-mcp.mjs` (10 tools, optional `gemini-desktop` fallback) | `mcp/gemini-web-mcp.mjs` (10 tools, web-only) | Cross-platform web-first Gemini controller (`host-first` browser attach + `quiet-display` fallback). |
 | **`gemini-desktop`** *(macOS optional)* | `src/mac/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp` (15 tools) | *Skipped automatically on Windows* | Native macOS `com.google.GeminiMacOS` silent controller with `NSMenu` virtual-display anti-top-intrusion shield. |
@@ -121,7 +122,8 @@ better-quiet-computer-use/
 │   ├── platform.mjs                   # Shared OS abstraction (browser, IPC, sentinels, WS)
 │   ├── host-browser-bridge.mjs        # Extension-free host Chrome/Edge/Brave/Safari CDP attach
 │   ├── quiet-display-mcp.mjs          # Sandbox / virtual-display & app lifecycle MCP (8 tools)
-│   ├── quiet-browser-mcp.mjs          # Trusted CDP & host-attach browser MCP (17 tools)
+│   ├── quiet-browser-mcp.mjs          # Trusted CDP, off-screen host-attach & fast_run MCP (19 tools)
+│   ├── fast-brain.mjs                 # Model-agnostic fast vision loop & tiered safety gate
 │   ├── quiet-vm-mcp.mjs               # On-demand VM / Windows Sandbox / WSL2 isolation MCP (8 tools)
 │   ├── gemini-web-mcp.mjs             # Cross-platform web-first Gemini MCP (10 tools)
 │   └── run-node.sh                    # [macOS] Resilient Node (>=18) launcher
@@ -214,9 +216,10 @@ If your agent host automatically discovers bundled plugins containing `plugin.js
 - `quiet_restart_app(target, confine?, args?, graceMs?)` — Atomically and silently restart any GUI app without popping it to the top of the screen.
 - `quiet_confine_app(target)` / `quiet_release_app(target)` — Confine an already-running app or restore its windows to the main screen.
 
-### `quiet-browser` (17 Tools)
-- Sandboxed trusted CDP: `navigate`, `snapshot`, `click`, `type`, `press`, `scroll` (`pages?` / `pixels?`), `drag`, `screenshot` (`full_page?`), `batch`, `wait`, `eval`, `back`, `tabs`, `quit`.
+### `quiet-browser` (19 Tools)
+- Sandboxed & off-screen host CDP: `navigate`, `snapshot`, `click`, `type`, `press`, `scroll` (`pages?` / `pixels?`), `drag`, `screenshot` (`full_page?`), `batch` (conditional `if_exists` / `wait_text` / `find_click`), `wait`, `eval`, `back`, `tabs`, `quit`.
 - Extension-free host browser attach (macOS Chrome/Safari/Edge/Brave & Windows Chrome/Edge/Brave): `host_tabs`, `attach_host_browser`, `host_eval`.
+- Optional model-agnostic Fast-Brain (OpenAI-compatible, Gemini / Gemini 4 Live, Anthropic, Ollama/LM Studio/MLX): `fast_brain_config`, `fast_run`.
 
 ### `quiet-vm` (8 Tools, Cross-Platform On-Demand Isolation)
 - `vm_status`, `vm_assess_risk`, `vm_list`, `vm_create`, `vm_start`, `vm_stop`, `vm_exec`, `vm_destroy` (macOS Apple Virtualization.framework / Lume; Windows WSL2 / Windows Sandbox `.wsb` / Hyper-V).

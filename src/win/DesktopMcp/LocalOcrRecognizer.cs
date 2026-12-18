@@ -76,6 +76,10 @@ namespace QuietComputerUse.DesktopMcp
         }
 
         private const int OcrTimeoutMs = 15000;
+        private const int FastOcrMaxDim = 1280;
+        private static readonly object EngineLock = new object();
+        private static OcrEngine _cachedEngine;
+        private static bool _engineInitialized;
 
         public static string GetActiveOcrLanguageInfo()
         {
@@ -90,8 +94,13 @@ namespace QuietComputerUse.DesktopMcp
 
         public static string RecognizeBgra(byte[] bgra, int width, int height)
         {
+            return RecognizeBgra(bgra, width, height, false);
+        }
+
+        public static string RecognizeBgra(byte[] bgra, int width, int height, bool fast)
+        {
             string error;
-            List<OcrBox> boxes = RecognizeBoxesBgra(bgra, width, height, 0, 0, out error);
+            List<OcrBox> boxes = RecognizeBoxesBgra(bgra, width, height, 0, 0, fast, out error);
             if (!string.IsNullOrEmpty(error))
             {
                 return error;
@@ -118,6 +127,18 @@ namespace QuietComputerUse.DesktopMcp
             int winTop,
             out string error)
         {
+            return RecognizeBoxesBgra(bgra, width, height, winLeft, winTop, false, out error);
+        }
+
+        public static List<OcrBox> RecognizeBoxesBgra(
+            byte[] bgra,
+            int width,
+            int height,
+            int winLeft,
+            int winTop,
+            bool fast,
+            out string error)
+        {
             error = null;
             if (bgra == null || width <= 0 || height <= 0)
             {
@@ -125,7 +146,7 @@ namespace QuietComputerUse.DesktopMcp
                 return new List<OcrBox>();
             }
 
-            OcrBoxesAttempt attempt = RunBoxesOnMtaThread(bgra, width, height, winLeft, winTop);
+            OcrBoxesAttempt attempt = RunBoxesOnMtaThread(bgra, width, height, winLeft, winTop, fast);
             error = attempt.Error;
             return attempt.Boxes ?? new List<OcrBox>();
         }
@@ -162,6 +183,20 @@ namespace QuietComputerUse.DesktopMcp
             bool highlight,
             int limit)
         {
+            return ExecuteOcrFind(registry, pid, windowArg, query, matchIndex, resolveAx, highlight, limit, true);
+        }
+
+        public static OcrFindOutcome ExecuteOcrFind(
+            ElementRegistry registry,
+            int pid,
+            long windowArg,
+            string query,
+            int matchIndex,
+            bool resolveAx,
+            bool highlight,
+            int limit,
+            bool fast)
+        {
             OcrFindOutcome outcome = new OcrFindOutcome();
 
             int resolvedIdx;
@@ -174,27 +209,21 @@ namespace QuietComputerUse.DesktopMcp
             }
 
             int effectivePid = pid > 0 ? pid : ResolvePidFromHwnd(hWnd);
-            Win32Native.RECT winRect;
-            if (!Win32Native.GetWindowRect(hWnd, out winRect))
+            HotFrameResult hot = FastFrameCache.CaptureHotFrame(hWnd, effectivePid, fast ? 120 : 0);
+            if (!hot.Ok)
             {
-                outcome.Error = "ERROR: GetWindowRect failed for ocr_find";
-                return outcome;
-            }
-
-            CaptureResult capture = WindowCapturer.CaptureWindow(hWnd, effectivePid, null);
-            if (!capture.Ok)
-            {
-                outcome.Error = capture.Error;
+                outcome.Error = hot.Error;
                 return outcome;
             }
 
             string ocrErr;
             List<OcrBox> boxes = RecognizeBoxesBgra(
-                capture.BgraPixels,
-                capture.Width,
-                capture.Height,
-                winRect.Left,
-                winRect.Top,
+                hot.BgraPixels,
+                hot.Width,
+                hot.Height,
+                hot.WinLeft,
+                hot.WinTop,
+                fast,
                 out ocrErr);
             if (!string.IsNullOrEmpty(ocrErr))
             {
@@ -589,7 +618,8 @@ namespace QuietComputerUse.DesktopMcp
             int width,
             int height,
             int winLeft,
-            int winTop)
+            int winTop,
+            bool fast)
         {
             OcrBoxesAttempt attempt = new OcrBoxesAttempt();
             Exception threadEx = null;
@@ -599,7 +629,7 @@ namespace QuietComputerUse.DesktopMcp
                 try
                 {
                     string err;
-                    attempt.Boxes = RecognizeBoxesOnMta(bgra, width, height, winLeft, winTop, out err);
+                    attempt.Boxes = RecognizeBoxesOnMta(bgra, width, height, winLeft, winTop, fast, out err);
                     attempt.Error = err;
                 }
                 catch (Exception ex)
@@ -682,10 +712,11 @@ namespace QuietComputerUse.DesktopMcp
             int height,
             int winLeft,
             int winTop,
+            bool fast,
             out string error)
         {
             error = null;
-            OcrEngine engine = CreatePreferredEngine();
+            OcrEngine engine = GetOrCreatePreferredEngine();
             if (engine == null)
             {
                 error = "(OCR unavailable: no Windows OCR language packs installed)";
@@ -696,6 +727,10 @@ namespace QuietComputerUse.DesktopMcp
             int targetH = height;
             byte[] pixels = bgra;
             int maxDim = (int)OcrEngine.MaxImageDimension;
+            if (fast && (maxDim <= 0 || FastOcrMaxDim < maxDim))
+            {
+                maxDim = FastOcrMaxDim;
+            }
             if (maxDim > 0 && (width > maxDim || height > maxDim))
             {
                 double scale = Math.Min((double)maxDim / width, (double)maxDim / height);
@@ -863,6 +898,20 @@ namespace QuietComputerUse.DesktopMcp
                 throw new OperationCanceledException("WinRT OCR canceled");
             }
             return op.GetResults();
+        }
+
+        private static OcrEngine GetOrCreatePreferredEngine()
+        {
+            lock (EngineLock)
+            {
+                if (_engineInitialized)
+                {
+                    return _cachedEngine;
+                }
+                _cachedEngine = CreatePreferredEngine();
+                _engineInitialized = true;
+                return _cachedEngine;
+            }
         }
 
         private static OcrEngine CreatePreferredEngine()

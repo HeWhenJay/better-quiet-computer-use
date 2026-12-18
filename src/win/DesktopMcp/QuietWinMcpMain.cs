@@ -125,7 +125,34 @@ namespace QuietComputerUse.DesktopMcp
                 case "key":
                 {
                     string res = InputObserveTools.ExecuteKey(Registry, args);
-                    return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+                    bool isErr = res.StartsWith("ERROR:", StringComparison.Ordinal);
+                    if (!isErr && McpStdioServer.GetBool(args, "delta", false))
+                    {
+                        int kPid = McpStdioServer.GetInt(args, "pid", 0);
+                        long kWin = McpStdioServer.GetLong(args, "window", 0);
+                        if (kPid <= 0 && kWin < 65536L)
+                        {
+                            string kRef = McpStdioServer.GetString(args, "ref", string.Empty);
+                            ElementEntry entry = Registry.Resolve(kRef);
+                            if (entry != null)
+                            {
+                                kPid = entry.Pid;
+                                if (entry.WindowHwnd != IntPtr.Zero) kWin = entry.WindowHwnd.ToInt64();
+                            }
+                            else
+                            {
+                                VisualRegionEntry vEntry = VisualPerception.ResolveVisualRef(kRef);
+                                if (vEntry != null)
+                                {
+                                    kPid = vEntry.Pid;
+                                    if (vEntry.Hwnd != IntPtr.Zero) kWin = vEntry.Hwnd.ToInt64();
+                                }
+                            }
+                        }
+                        string d = DualChannelDeltaEngine.FormatDelta(TreeBuilder, kPid, kWin);
+                        if (!string.IsNullOrEmpty(d)) res = res + "\n" + d;
+                    }
+                    return McpStdioServer.TextResult(res, isErr);
                 }
                 case "clipboard":
                 {
@@ -233,6 +260,7 @@ namespace QuietComputerUse.DesktopMcp
             bool resolveAx = McpStdioServer.GetBool(args, "resolve_ax", true);
             bool highlight = McpStdioServer.GetBool(args, "highlight", true);
             int limit = McpStdioServer.GetInt(args, "limit", 15);
+            bool fast = McpStdioServer.GetBool(args, "fast", true);
 
             OcrFindOutcome outcome = LocalOcrRecognizer.ExecuteOcrFind(
                 Registry,
@@ -242,7 +270,8 @@ namespace QuietComputerUse.DesktopMcp
                 matchIndex,
                 resolveAx,
                 highlight,
-                limit);
+                limit,
+                fast);
 
             if (!string.IsNullOrEmpty(outcome.Error))
             {
@@ -268,7 +297,33 @@ namespace QuietComputerUse.DesktopMcp
             req.ClickCount = McpStdioServer.GetInt(args, "click_count", 1);
 
             string res = ActionExecutor.Press(req);
-            return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+            bool isErr = res.StartsWith("ERROR:", StringComparison.Ordinal);
+            if (!isErr && McpStdioServer.GetBool(args, "delta", false))
+            {
+                int dPid = req.Pid;
+                long dWin = req.WindowArg;
+                if (dPid <= 0 && dWin < 65536L && !string.IsNullOrWhiteSpace(req.RefId))
+                {
+                    ElementEntry entry = Registry.Resolve(req.RefId);
+                    if (entry != null)
+                    {
+                        dPid = entry.Pid;
+                        if (entry.WindowHwnd != IntPtr.Zero) dWin = entry.WindowHwnd.ToInt64();
+                    }
+                    else
+                    {
+                        VisualRegionEntry vEntry = VisualPerception.ResolveVisualRef(req.RefId);
+                        if (vEntry != null)
+                        {
+                            dPid = vEntry.Pid;
+                            if (vEntry.Hwnd != IntPtr.Zero) dWin = vEntry.Hwnd.ToInt64();
+                        }
+                    }
+                }
+                string d = DualChannelDeltaEngine.FormatDelta(TreeBuilder, dPid, dWin);
+                if (!string.IsNullOrEmpty(d)) res = res + "\n" + d;
+            }
+            return McpStdioServer.TextResult(res, isErr);
         }
 
         private static Dictionary<string, object> HandleSet(Dictionary<string, object> args)
@@ -277,7 +332,18 @@ namespace QuietComputerUse.DesktopMcp
             string text = McpStdioServer.GetString(args, "text", string.Empty);
             string expect = McpStdioServer.GetString(args, "expect", string.Empty);
             string res = ActionExecutor.SetValue(refId, text, expect);
-            return McpStdioServer.TextResult(res, res.StartsWith("ERROR:", StringComparison.Ordinal));
+            bool isErr = res.StartsWith("ERROR:", StringComparison.Ordinal);
+            if (!isErr && McpStdioServer.GetBool(args, "delta", false))
+            {
+                ElementEntry entry = Registry.Resolve(refId);
+                if (entry != null)
+                {
+                    long dWin = entry.WindowHwnd != IntPtr.Zero ? entry.WindowHwnd.ToInt64() : 0;
+                    string d = DualChannelDeltaEngine.FormatDelta(TreeBuilder, entry.Pid, dWin);
+                    if (!string.IsNullOrEmpty(d)) res = res + "\n" + d;
+                }
+            }
+            return McpStdioServer.TextResult(res, isErr);
         }
 
         private static Dictionary<string, object> HandleMenu(Dictionary<string, object> args)
@@ -372,6 +438,7 @@ namespace QuietComputerUse.DesktopMcp
             string customPath = McpStdioServer.GetString(args, "path", string.Empty);
             bool runOcrBoxes = McpStdioServer.GetBool(args, "ocr_boxes", false);
             bool runOcr = McpStdioServer.GetBool(args, "ocr", false) || runOcrBoxes;
+            bool fastOcr = McpStdioServer.GetBool(args, "fast_ocr", true);
 
             CaptureResult capture = WindowCapturer.CaptureWindow(hWnd, effectivePid, customPath);
             if (!capture.Ok)
@@ -414,6 +481,7 @@ namespace QuietComputerUse.DesktopMcp
                     capture.Height,
                     winRect.Left,
                     winRect.Top,
+                    fastOcr,
                     out ocrErr);
                 string boxText = string.IsNullOrEmpty(ocrErr)
                     ? LocalOcrRecognizer.FormatBoxes(boxes)
@@ -421,7 +489,7 @@ namespace QuietComputerUse.DesktopMcp
                 return McpStdioServer.TextResult(summary + "\n--- OCR BOXES ---\n" + boxText, false);
             }
 
-            string extracted = LocalOcrRecognizer.RecognizeBgra(capture.BgraPixels, capture.Width, capture.Height);
+            string extracted = LocalOcrRecognizer.RecognizeBgra(capture.BgraPixels, capture.Width, capture.Height, fastOcr);
             return McpStdioServer.TextResult(summary + "\n--- OCR ---\n" + extracted, false);
         }
 
@@ -741,17 +809,18 @@ namespace QuietComputerUse.DesktopMcp
                 new string[] { "pid" }));
 
             list.Add(MakeTool("batch",
-                "Execute up to 50 sequential silent Windows actions in ONE MCP round-trip (`press`, `set`, `scroll`, `drag`, `menu`, `wait`, `find`, `find_and_press`, `find_and_set`, `ocr_find`, `assert`, `shot`). Supports top-level `pid`/`window`, `$var` binding via `save_as: \"$btn\"` (or `as`), and checks emergency stop before every step.",
+                "Execute up to 50 sequential silent Windows macro actions in ONE MCP round-trip (`press`, `set`, `scroll`, `drag`, `menu`, `wait`, `wait_change`, `wait_text`, `if_found`, `find`, `find_and_press`, `find_and_set`, `ocr_find`, `assert`, `shot`, `key`, `hover`, `clipboard`, `observe`, `perceive`). Supports `$var` binding, conditional `if_found` branching (max depth 3), final dual-channel delta, and emergency-stop checks.",
                 Props(
                     Prop("pid", "number", "Optional default process id inherited by steps that omit `pid`"),
                     PropWindow(),
                     PropSteps(),
                     Prop("stop_on_error", "boolean", "Abort remaining steps on first error (default true)"),
-                    Prop("step_delay_ms", "number", "Delay between steps in ms (default 60, max 2000)")),
+                    Prop("step_delay_ms", "number", "Delay between steps in ms (default 25, max 2000)"),
+                    Prop("final_delta", "boolean", "Append compact dual-channel UI delta at the end of batch when target is known (default true)")),
                 new string[] { "steps" }));
 
             list.Add(MakeTool("ocr_find",
-                "Silently capture a window and run local WinRT OCR bounding-box search (with whitespace/punctuation-tolerant matching), optionally resolving the matched center coordinate via UIA AutomationElement.FromPoint into an actionable @aN ref and highlighting it with quiet-cursor.",
+                "Silently capture a window in RAM (zero temp PNG disk IO) and run local WinRT OCR bounding-box search (with whitespace/punctuation-tolerant matching), optionally resolving the matched center coordinate via UIA AutomationElement.FromPoint into an actionable @aN ref.",
                 Props(
                     Prop("pid", "number", "Process id from `apps`"),
                     PropWindow(),
@@ -759,11 +828,12 @@ namespace QuietComputerUse.DesktopMcp
                     Prop("match_index", "number", "0-based match index to select when multiple matches exist (default 0)"),
                     Prop("resolve_ax", "boolean", "If true (default), calls AutomationElement.FromPoint at match center to register an @aN ref"),
                     Prop("highlight", "boolean", "If true (default), emits a highlight event to quiet-cursor"),
-                    Prop("limit", "number", "Max matches to return, default 15")),
+                    Prop("limit", "number", "Max matches to return, default 15"),
+                    Prop("fast", "boolean", "Use fast in-memory hot-frame + capped-resolution OCR (default true)")),
                 new string[] { "pid" }));
 
             list.Add(MakeTool("press",
-                "Silently invoke or click a control by @aN or @vN ref or background window coordinates `(pid, x, y)` without raising windows or moving the physical mouse. Supports optional `capture_id` freshness guard.",
+                "Silently invoke or click a control by @aN or @vN ref or background window coordinates `(pid, x, y)` without raising windows or moving the physical mouse. Supports optional `capture_id` freshness guard and `delta:true`.",
                 Props(
                     Prop("ref", "string", "Ref such as a12/@a12 (from `tree`/`find`) or @v5 (from `perceive`), optional when `pid`, `x`, `y` are given"),
                     Prop("capture_id", "string", "Optional freshness capture_id from `observe`/`perceive`/`shot` to reject stale visual clicks"),
@@ -776,7 +846,8 @@ namespace QuietComputerUse.DesktopMcp
                     Prop("button", "string", "left (default) | right | middle"),
                     Prop("click_count", "number", "1 (default single click) | 2 (double-click) | 3 (triple-click)"),
                     Prop("fallback_click", "boolean", "Fallback to silent PostMessageW click when UIA pattern fails (default true)"),
-                    Prop("expect", "string", "Optional case-insensitive substring expected in target element description; refuses action if mismatched")),
+                    Prop("expect", "string", "Optional case-insensitive substring expected in target element description; refuses action if mismatched"),
+                    Prop("delta", "boolean", "Append compact dual-channel UI delta after click (default false)")),
                 new string[0]));
 
             list.Add(MakeTool("set",
@@ -784,7 +855,8 @@ namespace QuietComputerUse.DesktopMcp
                 Props(
                     Prop("ref", "string", "Ref of a text field/control from `tree`, `find`, or `ocr_find`"),
                     Prop("text", "string", "Text to write (empty string clears it)"),
-                    Prop("expect", "string", "Optional case-insensitive substring expected in target element description; refuses write if mismatched")),
+                    Prop("expect", "string", "Optional case-insensitive substring expected in target element description; refuses write if mismatched"),
+                    Prop("delta", "boolean", "Append compact dual-channel UI delta after write (default false)")),
                 new string[] { "ref", "text" }));
 
             list.Add(MakeTool("menu",
@@ -841,7 +913,8 @@ namespace QuietComputerUse.DesktopMcp
                     PropWindow(),
                     Prop("path", "string", "Optional PNG output path, default %TEMP%\\quiet-win-<pid>-<wid>.png"),
                     Prop("ocr", "boolean", "If true, runs local Windows WinRT OCR on the captured window and returns extracted text."),
-                    Prop("ocr_boxes", "boolean", "If true, enables OCR and outputs each line with physical screen bounding box [screenX,screenY,w,h].")),
+                    Prop("ocr_boxes", "boolean", "If true, enables OCR and outputs each line with physical screen bounding box [screenX,screenY,w,h]."),
+                    Prop("fast_ocr", "boolean", "Use fast resolution-capped WinRT OCR when ocr/ocr_boxes is enabled (default true).")),
                 new string[0]));
 
             list.Add(MakeTool("cursor",
@@ -897,7 +970,8 @@ namespace QuietComputerUse.DesktopMcp
                     Prop("modifiers", "array", "Optional modifier list: ctrl, shift, alt, win"),
                     Prop("text", "string", "Optional background Unicode text to type silently via chunked WM_CHAR"),
                     Prop("count", "number", "Repeat count (1-20, default 1)"),
-                    Prop("hold_ms", "number", "Key hold duration in ms (default 20)")),
+                    Prop("hold_ms", "number", "Key hold duration in ms (default 20)"),
+                    Prop("delta", "boolean", "Append compact dual-channel UI delta after key press (default false)")),
                 new string[0]));
 
             list.Add(MakeTool("clipboard",
@@ -925,28 +999,30 @@ namespace QuietComputerUse.DesktopMcp
                 new string[0]));
 
             list.Add(MakeTool("observe",
-                "Single-call bimodal window observation: silently captures both the compact UI Automation tree (`@aN` refs) and a silent window screenshot registered under a fresh `capture_id`, with optional local WinRT OCR.",
+                "Dual-channel high-speed window observation: probes the compact UI Automation tree first (~15ms) and automatically routes between `semantic_uia` (rich UIA controls) and `visual_stream` (in-memory hot frame + 32x18 pixel diff + fast WinRT OCR for sparse-UIA / canvas / Electron / WPS windows).",
                 Props(
                     Prop("pid", "number", "Process id from `apps`"),
                     PropWindow(),
+                    Prop("mode", "string", "auto (default: auto-route semantic_uia vs visual_stream) | semantic (UIA-only ultra-fast, no screenshot) | visual (force hot frame + pixel diff + fast OCR) | full (always screenshot + UIA)"),
                     Prop("limit", "number", "Max UIA nodes (default 160)"),
                     Prop("depth", "number", "Max UIA tree depth (default 10)"),
                     Prop("bounds", "boolean", "Include element bounding boxes (default true)"),
-                    Prop("include_screenshot", "boolean", "Capture silent window PNG and mint capture_id (default true)"),
-                    Prop("include_ocr", "boolean", "Also run offline WinRT OCR on the captured window (default false)"),
+                    Prop("include_screenshot", "boolean", "Capture silent window PNG and mint capture_id (default true; ignored when mode='semantic')"),
+                    Prop("include_ocr", "boolean", "Also run offline WinRT OCR on the captured window (default false; auto-enabled when UIA is sparse)"),
                     Prop("path", "string", "Optional PNG path for the captured screenshot")),
                 new string[] { "pid" }));
 
             list.Add(MakeTool("perceive",
-                "Zero-dependency native visual & icon region detector for Windows. Fuses WinRT OCR, native luminance-gradient icon/button clusters, and actionable UIA controls into numbered `@v1..@vN` regions, mints a fresh `capture_id`, and saves a Set-of-Mark (SoM) annotated PNG so pure icon / custom-canvas buttons can be clicked directly via `press(ref: '@vN')`.",
+                "Zero-dependency native visual & icon region detector for Windows. Fuses WinRT OCR, native luminance-gradient icon/button clusters, and actionable UIA controls into numbered `@v1..@vN` regions, mints a fresh `capture_id`, and optionally saves a Set-of-Mark (SoM) annotated PNG. Pass `fast:true` for sub-150ms RAM-only perception.",
                 Props(
                     Prop("scope", "string", "window (default) | desktop"),
                     Prop("pid", "number", "Process id from `apps` (required when scope='window')"),
                     PropWindow(),
                     Prop("path", "string", "Optional output PNG path"),
-                    Prop("include_icons", "boolean", "Detect icon/button visual regions via native luminance gradient clusters (default true)"),
+                    Prop("fast", "boolean", "Fast in-memory mode: skips icon flood-fill & SoM PNG rendering unless explicitly enabled (default false)"),
+                    Prop("include_icons", "boolean", "Detect icon/button visual regions via native luminance gradient clusters (default true; false when fast=true)"),
                     Prop("include_ax", "boolean", "Fuse actionable UIA control bounds with visual detections (default true)"),
-                    Prop("annotate", "boolean", "Draw high-contrast Set-of-Mark numbered boxes onto output PNG (default true)"),
+                    Prop("annotate", "boolean", "Draw high-contrast Set-of-Mark numbered boxes onto output PNG (default true; false when fast=true)"),
                     Prop("max_regions", "number", "Max fused regions to return (10-150, default 60)"),
                     Prop("backend", "string", "native (default) | hybrid | external (uses QUIET_PERCEPTION_ENDPOINT)"),
                     Prop("endpoint", "string", "Optional external detector HTTP endpoint override")),
@@ -986,7 +1062,7 @@ namespace QuietComputerUse.DesktopMcp
 
             Dictionary<string, object> body = new Dictionary<string, object>();
             body["type"] = "array";
-            body["description"] = "Ordered array of step objects (max 50), each with `op` (`press`|`set`|`scroll`|`drag`|`menu`|`wait`|`find`|`find_and_press`|`find_and_set`|`ocr_find`|`assert`|`shot`).";
+            body["description"] = "Ordered array of step objects (max 50), each with `op` (`press`|`set`|`scroll`|`drag`|`menu`|`wait`|`wait_change`|`wait_text`|`if_found`|`find`|`find_and_press`|`find_and_set`|`ocr_find`|`assert`|`shot`|`key`|`hover`|`clipboard`|`observe`|`perceive`).";
             body["items"] = itemSchema;
             return new KeyValuePair<string, object>("steps", body);
         }

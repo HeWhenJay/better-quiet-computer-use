@@ -49,7 +49,7 @@
 | :--- | :--- | :--- | :---: |
 | **核心桌面操控与视觉感知** | `quiet-mac`（**23 工具**，含 `key`/`clipboard`/`hover`/`observe`/`perceive` SoM/`record`/`replay`/风险门禁） | `quiet-win`（**23 工具**，含 `key`/`clipboard`/`hover`/`observe`/`perceive` SoM/`record`/`replay`/风险门禁） | 完全对齐 |
 | **屏外沙盒与零置顶启停重启** | `quiet-display`（**8 工具**，含 `quiet_restart_app` 与 Chrome/Edge 切换） | `quiet-display`（**8 工具**，含 `quiet_restart_app` 与 Chrome/Edge 切换） | 完全对齐 |
-| **有头浏览器与日常浏览器附着** | `quiet-browser`（**17 工具**，沙盒 CDP + 免扩展宿主机 Chrome/Safari/Edge/Brave 附着） | `quiet-browser`（**17 工具**，沙盒 CDP + 免扩展宿主机 Chrome/Edge/Brave 附着） | 完全对齐 |
+| **有头浏览器与日常浏览器附着** | `quiet-browser`（**19 工具**，离屏宿主机 Chrome/Safari/Edge/Brave 附着 + 防抢焦护盾 + 双通道增量 + 可选 `fast_run`） | `quiet-browser`（**19 工具**，离屏宿主机 Chrome/Edge/Brave 附着 + 防抢焦护盾 + 双通道增量 + 可选 `fast_run`） | 完全对齐 |
 | **按需强隔离虚拟机 / 沙盒** | `quiet-vm`（**8 工具**，Apple `Virtualization.framework` / Lume，默认关闭） | `quiet-vm`（**8 工具**，WSL2 / Windows Sandbox `.wsb` / Hyper-V，默认关闭） | 完全对齐 |
 | **网页优先 Gemini 静默控制** | `gemini-web`（**10 工具**，`host-first` 附着 + `quiet-display` 回退） | `gemini-web`（**10 工具**，`host-first` 附着 + `quiet-display` 回退） | 完全对齐 |
 | **视觉反馈、统一 CLI 与 SDK** | 穿透 AI 光标 · 可拖拽胶囊 · 多窗 PiP · 双击 `ESC` 急停 · CLI + Python/TS SDK | 穿透 AI 光标 · 可拖拽胶囊 · 多窗 PiP · 双击 `ESC` 急停 · CLI + Python/TS SDK | 双端内置 |
@@ -67,8 +67,9 @@
   - **Windows**：免驱动、免管理员权限启用虚拟桌面包围盒外的屏外安全坐标沙盒（`quietwin.exe`）；`watchdisp` 通过前台激活与任务栏最小化双边沿检测，在用户点击任务栏或 `Alt+Tab` 时自动将窗口居中拉回主屏并暂停强拽。
 - **穿透 AI 光标、状态胶囊与 Codex 风格多窗口实况画中画（`quiet-cursor`）**：
   - 双平台独立守护进程均提供 100% 鼠标穿透的 AI 光标轨迹、无焦点状态胶囊（跳窗、移动/隐藏顶栏、被动双击 `ESC` 急停）以及默认 `mode: "auto"` 的多窗口实况画中画（`focus` 单窗与 2 列 `grid` 画廊切换，`bring_to_main` / `send_to_virtual` 一键往返）。
-- **Chrome / Edge 一键切换与可信 CDP 交互**：
-  - `quiet_start(browser: "auto" | "chrome" | "edge")` 支持 Chrome 与 Edge 平滑切换并自动隔离 Profile、抑制 Edge 隐式登录/同步模态框；`quiet-browser` 提供 5 点避遮挡可信 `click`、内层容器感知 `scroll`、缓动 `drag`、原生亮白 `screenshot`（含 `full_page`）与 50 步 `$var` `batch`。
+- **双通道高速感知、条件宏与可选通用快脑（不绑死模型）**：
+  - 日常浏览器 `host-cdp` 模式在现有进程内开辟独立离屏 Agent 窗口（复用登录态、绝不双开），配合 `quietwin guard-host` 防抢焦与 Z-order 弹层回弹护盾，彻底杜绝 Boss 直聘等网页新开标签页把 Chrome 顶到前景。
+  - 网页端（`MutationObserver` 稳定等待 + 动作增量 `delta` + 条件分支 `batch` v2）与桌面端（`ScreenCaptureKit` / `PrintWindow` 零磁盘内存热帧 + 32×18 像素脏区 diff + `observe(mode: "auto")` 双通道分流）零配置直接为当前宿主主模型提速；可选 `fast_brain_config` / `fast_run` 支持接入任意快速视觉模型（OpenAI 兼容 / Gemini 含 Live / Anthropic / 本机 Ollama·LM Studio·MLX）并内置硬编码 L1/L2/L3 分级安全门控。
 - **静音单窗截图 + 本地离线 OCR 与坐标反查（`shot` + `ocr_find`）**：
   - macOS 使用 `screencapture -x -o -l <wid>` + Apple Vision，Windows 使用 1.5s 硬超时 `PrintWindow` + WinRT `Windows.Media.Ocr`，支持纯文本、坐标框（`ocr_boxes: true`）与 `@aN` 控件反查（`ocr_find`）。
 - **可选原生 macOS Gemini 桌面端静默控制器（`gemini-desktop` · 仅 macOS）**：
@@ -85,7 +86,7 @@
 | **`quiet-mac` / `quiet-win`** | `src/mac/QuietMac*.swift` → `bin/quiet-mac`（23 工具） | `src/win/DesktopMcp/*.cs` → `bin/quiet-win.exe`（23 工具） | 双端对称原生桌面无障碍 / UIA MCP（含 `key`、`clipboard`、`hover`、`observe`、`perceive`、`record`/`replay` 与风险门禁）。 |
 | **`quiet-cursor`** | `src/mac/QuietCursor.swift` + `src/mac/QuietPiP.swift` → `bin/quiet-cursor` | `src/win/Overlay/*.cs` → `bin/quiet-cursor.exe` | 穿透 AI 光标覆层、状态胶囊（拖拽/定位/隐藏/复位）、被动双击 ESC 急停与多窗实况画中画。 |
 | **`quiet-display`** | `mcp/quiet-display-mcp.mjs` + `src/mac/vdisplay.m` + `src/mac/quietwin.swift`（8 工具） | `mcp/quiet-display-mcp.mjs` + `src/win/WindowSandbox/*.cs`（`bin/quietwin.exe`，8 工具） | 斜对角虚拟屏 / 离屏沙盒、Chrome/Edge 切换、零置顶启动/原子重启与自动召回。 |
-| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs`（17 工具） | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs`（17 工具） | 零依赖可信 CDP 浏览器 MCP + 免扩展宿主机日常 Chrome/Edge/Brave/Safari 附着（`host_tabs` / `attach_host_browser` / `host_eval`）。 |
+| **`quiet-browser`** | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs` + `mcp/fast-brain.mjs`（19 工具） | `mcp/quiet-browser-mcp.mjs` + `mcp/host-browser-bridge.mjs` + `mcp/fast-brain.mjs`（19 工具） | 零依赖可信 CDP 浏览器 MCP + 离屏宿主机日常浏览器附着（`host_tabs` / `attach_host_browser` / `host_eval`）+ 可选通用快脑（`fast_brain_config` / `fast_run`）。 |
 | **`quiet-vm`** | `mcp/quiet-vm-mcp.mjs` + `src/mac/QuietVM.swift`（8 工具） | `mcp/quiet-vm-mcp.mjs`（WSL2 / Windows Sandbox / Hyper-V，8 工具） | 默认关闭的按需强隔离引擎与高风险任务确认门禁（`NEEDS_ISOLATION_CONFIRMATION`）。 |
 | **`gemini-web`** | `mcp/gemini-web-mcp.mjs`（10 工具，支持降级 `gemini-desktop`） | `mcp/gemini-web-mcp.mjs`（10 工具，纯网页通道） | 跨平台网页优先 Gemini 静默操控（`host-first` 复用日常浏览器登录态 + `quiet-display` 回退）。 |
 | **`gemini-desktop`** *(macOS 可选)* | `src/mac/GeminiDesktopMCP.swift` → `bin/gemini-desktop-mcp`（15 工具） | *Windows 自动跳过，零报错零干扰* | 原生 macOS `Gemini.app` 全能力静默 MCP + `NSMenu` 虚拟屏自动防置顶护盾。 |
@@ -117,7 +118,8 @@ better-quiet-computer-use/
 │   ├── platform.mjs                   # 跨平台 Chrome/Edge 解析、IPC/哨兵路径与 WebSocket
 │   ├── host-browser-bridge.mjs        # 免扩展宿主机 Chrome/Edge/Brave/Safari 附着桥接
 │   ├── quiet-display-mcp.mjs          # 虚拟屏 / 离屏沙盒与应用启停重启 MCP（8 工具）
-│   ├── quiet-browser-mcp.mjs          # 可信 CDP 交互与宿主机浏览器附着 MCP（17 工具）
+│   ├── quiet-browser-mcp.mjs          # 可信 CDP、离屏宿主附着与 fast_run MCP（19 工具）
+│   ├── fast-brain.mjs                 # 通用可插拔快速视觉模型执行器与分级安全门控
 │   ├── quiet-vm-mcp.mjs               # 按需虚拟机 / Windows Sandbox / WSL2 强隔离 MCP（8 工具）
 │   ├── gemini-web-mcp.mjs             # 跨平台网页优先 Gemini 静默控制 MCP（10 工具）
 │   └── run-node.sh                    # [macOS] 高弹性 Node (>=18) 启动器
@@ -210,9 +212,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 - `quiet_restart_app(target, confine?, args?, graceMs?)`：原子静默重启任意桌面应用，彻底杜绝重启跳到最顶层抢焦点。
 - `quiet_confine_app(target)` / `quiet_release_app(target)`：将已运行应用关入隔离区或解除守护安全移回主屏。
 
-### `quiet-browser`（17 工具）
-- 沙盒可信 CDP：`navigate`、`snapshot`、`click`、`type`、`press`、`scroll`（支持 `pages?` / `pixels?`）、`drag`、`screenshot`（支持 `full_page?`）、`batch`、`wait`、`eval`、`back`、`tabs`、`quit`。
+### `quiet-browser`（19 工具）
+- 沙盒与离屏宿主 CDP：`navigate`、`snapshot`、`click`、`type`、`press`、`scroll`（支持 `pages?` / `pixels?`）、`drag`、`screenshot`（支持 `full_page?`）、`batch`（支持 `if_exists` / `wait_text` / `find_click`）、`wait`、`eval`、`back`、`tabs`、`quit`。
 - 免扩展宿主机日常浏览器附着（macOS Chrome/Safari/Edge/Brave & Windows Chrome/Edge/Brave）：`host_tabs`、`attach_host_browser`、`host_eval`。
+- 可选通用快脑（OpenAI 兼容 / Gemini 含 Live / Anthropic / Ollama·LM Studio·MLX）：`fast_brain_config`、`fast_run`。
 
 ### `quiet-vm`（8 工具，跨平台按需强隔离）
 - `vm_status`、`vm_assess_risk`、`vm_list`、`vm_create`、`vm_start`、`vm_stop`、`vm_exec`、`vm_destroy`（macOS 支持 `Virtualization.framework` / Lume；Windows 支持 WSL2 / Windows Sandbox `.wsb` / Hyper-V 探测与安全路由）。
