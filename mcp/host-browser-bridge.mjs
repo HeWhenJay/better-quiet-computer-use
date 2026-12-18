@@ -18,6 +18,7 @@ import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { writeActionShieldLease } from "./platform.mjs";
 
 const IS_MAC = process.platform === "darwin";
 const IS_WIN = process.platform === "win32";
@@ -673,6 +674,15 @@ export async function executeHostBrowserAction({
     const tIdx = tab_index !== null && tab_index !== undefined && Number(tab_index) >= 0 ? Number(tab_index) : 0;
     const target = tabs[Math.min(tIdx, tabs.length - 1)];
     const act = String(action || "read_text").trim().toLowerCase();
+    const hostPid = Array.isArray(runningSpec.pids) && runningSpec.pids.length ? Number(runningSpec.pids[0]) : 0;
+    if (bring_to_front !== true && (act === "navigate" || act === "eval" || act === "activate_tab")) {
+      writeActionShieldLease({
+        durationMs: 2400,
+        pid: hostPid,
+        bundleId: spec.bundleId || "",
+        reason: `host_bridge_${act}`,
+      });
+    }
 
     try {
       const out = await cdpWsSession(cdp.wsUrl, async (sendCmd) => {
@@ -740,6 +750,15 @@ export async function executeHostBrowserAction({
   const hasTabIdx = tab_index !== null && tab_index !== undefined && Number(tab_index) >= 0;
   const tIdx = hasTabIdx ? Number(tab_index) + 1 : null;
   const act = String(action || "read_text").trim().toLowerCase();
+  const hostPid = Array.isArray(runningSpec.pids) && runningSpec.pids.length ? Number(runningSpec.pids[0]) : 0;
+  if (bring_to_front !== true && (act === "navigate" || act === "eval" || act === "activate_tab")) {
+    writeActionShieldLease({
+      durationMs: 2400,
+      pid: hostPid,
+      bundleId: spec.bundleId || "",
+      reason: `host_bridge_${act}`,
+    });
+  }
 
   if (act === "activate_tab") {
     if (!tIdx) return { ok: false, error: "tab_index (0-based) is required for activate_tab" };

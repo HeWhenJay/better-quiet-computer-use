@@ -233,6 +233,79 @@ export function writeActionShieldLease({
   }
 }
 
+export function hostGuardConfigPath(bundleId = "com.google.Chrome") {
+  const safe = String(bundleId || "host").replace(/[^a-zA-Z0-9._-]/g, "_");
+  if (IS_WIN) {
+    return join(tmpdir(), `quiet-host-guard-${getNormalizedUserName()}-${safe}.json`);
+  }
+  return `/tmp/quiet-win-guard-${UID_NUM}/host-guard-${safe}.json`;
+}
+
+export function hostGuardPidPath(bundleId = "com.google.Chrome") {
+  const safe = String(bundleId || "host").replace(/[^a-zA-Z0-9._-]/g, "_");
+  if (IS_WIN) {
+    return join(tmpdir(), `quiet-host-guard-${getNormalizedUserName()}-${safe}.pid`);
+  }
+  return `/tmp/quiet-win-guard-${UID_NUM}/host-guard-${safe}.pid`;
+}
+
+export function readHostGuardConfig(bundleId = "com.google.Chrome") {
+  try {
+    const p = hostGuardConfigPath(bundleId);
+    if (!existsSync(p)) return null;
+    return JSON.parse(readFileSync(p, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export function writeHostGuardConfig({
+  bundleId = "com.google.Chrome",
+  pid = 0,
+  vdisplay = null,
+  agentWids = null,
+  mergeWids = true,
+} = {}) {
+  try {
+    const targetPath = hostGuardConfigPath(bundleId);
+    const dir = dirname(targetPath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true, mode: IS_WIN ? undefined : 0o700 });
+    }
+    const existing = mergeWids ? readHostGuardConfig(bundleId) || {} : {};
+    const prevWids = Array.isArray(existing.agentWids) ? existing.agentWids.map(Number).filter((n) => n > 0) : [];
+    const nextWids = Array.isArray(agentWids)
+      ? Array.from(new Set([...(mergeWids ? prevWids : []), ...agentWids.map(Number).filter((n) => n > 0)]))
+      : prevWids;
+    const payload = JSON.stringify({
+      pid: Number(pid) > 0 ? Number(pid) : Number(existing.pid || 0),
+      bundleId: String(bundleId || existing.bundleId || ""),
+      vdisplay: vdisplay || existing.vdisplay || null,
+      agentWids: nextWids,
+      updatedAtMs: Date.now(),
+    });
+    const now = Date.now();
+    const tmpPath = `${targetPath}.tmp.${process.pid}.${now}`;
+    writeFileSync(tmpPath, payload, { encoding: "utf8", mode: IS_WIN ? undefined : 0o600 });
+    try {
+      renameSync(tmpPath, targetPath);
+    } catch {
+      writeFileSync(targetPath, payload, "utf8");
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {}
+    }
+    if (!IS_WIN) {
+      try {
+        chmodSync(targetPath, 0o600);
+      } catch {}
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function cursorBinaryPath(rootDir = PLUGIN_ROOT) {
   return join(rootDir || PLUGIN_ROOT, "bin", IS_WIN ? "quiet-cursor.exe" : "quiet-cursor");
 }

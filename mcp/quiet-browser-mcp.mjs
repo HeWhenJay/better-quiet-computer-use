@@ -16,7 +16,7 @@
  */
 
 import { createInterface } from "node:readline";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { request as httpRequest } from "node:http";
 import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -33,6 +33,9 @@ import {
   isInternalModalDialogUrl,
   dismissBuiltinBrowserDialogs as dismissPortDialogs,
   writeActionShieldLease,
+  hostGuardConfigPath,
+  hostGuardPidPath,
+  writeHostGuardConfig,
 } from "./platform.mjs";
 import {
   HOST_BROWSERS,
@@ -79,6 +82,11 @@ const CURSOR_COLOR = process.env.PI_BROWSER_CURSOR_COLOR || "#339CFF";
 const PIP_ENABLED = !["0", "false", "off", "no"].includes(
   String(process.env.QUIET_PIP || "auto").trim().toLowerCase()
 );
+const HOST_AGENT_WINDOW = !["0", "false", "off", "no"].includes(
+  String(process.env.QUIET_HOST_AGENT_WINDOW || "1").trim().toLowerCase()
+);
+const QWIN_BIN = join(PLUGIN_ROOT, "bin", IS_WIN ? "quietwin.exe" : "quietwin");
+const VDISP_BIN = join(PLUGIN_ROOT, "bin", "vdisplay");
 
 const log = (...a) => console.error("[pi-browser]", ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -112,15 +120,311 @@ function getBrowserMeta() {
   return { pid, kind, app, bundleId, state: st };
 }
 
-function armActionShield(reason = "cdp_action", durationMs = 1800) {
-  if (state.attachedMode !== "sandbox") return;
-  const meta = getBrowserMeta();
-  writeActionShieldLease({
-    durationMs,
+function getHostBrowserMeta() {
+  const bid = state.hostTarget?.browser || "chrome";
+  const spec = HOST_BROWSERS[bid] || HOST_BROWSERS.chrome;
+  return {
+    pid: Number(state.hostBrowserPid || 0),
+    kind: bid,
+    app: spec?.appName || "Google Chrome",
+    bundleId: state.hostBrowserBundleId || spec?.bundleId || "com.google.Chrome",
+  };
+}
+
+function isPidAliveFast(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 1) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function listHostOsWindowIds(pid) {
+  const out = new Set();
+  if (IS_WIN || !pid || !existsSync(QWIN_BIN)) return out;
+  try {
+    const raw = execFileSync(QWIN_BIN, ["windows", String(pid)], {
+      timeout: 2500,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    for (const line of String(raw || "").split(/\r?\n/)) {
+      const m = line.match(/wid=(\d+)\s+layer=(\d+).*size=(\d+)x(\d+)/);
+      if (!m) continue;
+      const wid = Number(m[1]);
+      const layer = Number(m[2]);
+      const w = Number(m[3]);
+      const h = Number(m[4]);
+      if (wid > 0 && layer === 0 && w >= 120 && h >= 80) out.add(wid);
+    }
+  } catch {}
+  return out;
+}
+
+function listHostOsWindowsDetailed(pid) {
+  const res = [];
+  if (IS_WIN || !pid || !existsSync(QWIN_BIN)) return res;
+  try {
+    const raw = execFileSync(QWIN_BIN, ["windows", String(pid)], {
+      timeout: 2500,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    for (const line of String(raw || "").split(/\r?\n/)) {
+      const m = line.match(/wid=(\d+)\s+layer=(\d+)\s+onscreen=(\w+)\s+pos=(-?\d+),(-?\d+)\s+size=(\d+)x(\d+)/);
+      if (!m) continue;
+      res.push({
+        wid: Number(m[1]),
+        layer: Number(m[2]),
+        onscreen: m[3] === "yes",
+        x: Number(m[4]),
+        y: Number(m[5]),
+        w: Number(m[6]),
+        h: Number(m[7]),
+      });
+    }
+  } catch {}
+  return res;
+}
+
+async function resolveHostProcessMeta(bid, spec, cdpPort = state.port) {
+  const bundleId = spec?.bundleId || "com.google.Chrome";
+  state.hostBrowserBundleId = bundleId;
+  // First: exact PID owning the attached CDP TCP listen port (handles multi-profile Chrome cleanly)
+  if (!IS_WIN && Number(cdpPort) > 0) {
+    try {
+      const raw = execFileSync("/usr/sbin/lsof", ["-nP", `-iTCP:${Number(cdpPort)}`, "-sTCP:LISTEN", "-t"], {
+        timeout: 2000,
+        encoding: "utf8",
+      }).trim();
+      const firstPid = Number((raw.split(/\r?\n/).find((l) => /^\d+$/.test(l.trim())) || "").trim());
+      if (firstPid > 0) {
+        state.hostBrowserPid = firstPid;
+        return getHostBrowserMeta();
+      }
+    } catch {}
+  }
+  try {
+    const running = await detectRunningHostBrowsers();
+    const st = readQuietState();
+    const sandboxPid = Number(st?.chromePid || 0);
+    const hit = running.find((b) => b.id === bid);
+    const pids = Array.isArray(hit?.pids) ? hit.pids.map(Number).filter((p) => p > 0) : [];
+    const chosen = pids.find((p) => p !== sandboxPid) || pids[0] || 0;
+    if (chosen > 0) state.hostBrowserPid = chosen;
+  } catch {}
+  return getHostBrowserMeta();
+}
+
+async function ensureHostVirtualArea() {
+  if (state.hostVirtualArea) return state.hostVirtualArea;
+  let screens = [];
+  if (existsSync(QWIN_BIN)) {
+    try {
+      const raw = execFileSync(QWIN_BIN, ["screens"], {
+        timeout: 3000,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      screens = JSON.parse(raw || "[]");
+    } catch {}
+  }
+  const physical = screens.filter((s) => !s.isVirtual);
+  let maxRightX = 1470;
+  let maxBottomY = 956;
+  if (physical.length) {
+    maxRightX = 0;
+    maxBottomY = 0;
+    for (const s of physical) {
+      if (s.x + s.w > maxRightX) maxRightX = s.x + s.w;
+      if (s.y + s.h > maxBottomY) maxBottomY = s.y + s.h;
+    }
+  }
+  if (IS_WIN) {
+    const vScreen = screens.find((s) => s.isVirtual && s.x >= maxRightX && s.y >= maxBottomY);
+    state.hostVirtualArea = vScreen
+      ? { x: vScreen.x, y: vScreen.y, w: vScreen.w, h: vScreen.h }
+      : {
+          x: Math.min(maxRightX + 2000, 28000),
+          y: Math.min(maxBottomY + 2000, 28000),
+          w: 1920,
+          h: 1080,
+        };
+    return state.hostVirtualArea;
+  }
+
+  const safeX = maxRightX + 120;
+  const safeY = maxBottomY + 120;
+  let vScreen = screens.find((s) => s.isVirtual);
+  if (vScreen) {
+    if ((vScreen.x < maxRightX || vScreen.y < maxBottomY) && vScreen.displayID) {
+      try {
+        execFileSync(QWIN_BIN, ["reposition", String(vScreen.displayID), String(safeX), String(safeY)], {
+          timeout: 3000,
+          encoding: "utf8",
+          windowsHide: true,
+        });
+        const refreshed = JSON.parse(
+          execFileSync(QWIN_BIN, ["screens"], { timeout: 3000, encoding: "utf8", windowsHide: true }) || "[]"
+        );
+        vScreen = refreshed.find((s) => s.displayID === vScreen.displayID) || vScreen;
+      } catch {}
+    }
+    state.hostVirtualArea = { x: vScreen.x, y: vScreen.y, w: vScreen.w, h: vScreen.h };
+    return state.hostVirtualArea;
+  }
+
+  if (!existsSync(VDISP_BIN)) return null;
+  try {
+    const created = await new Promise((resolveDone) => {
+      const p = spawn(
+        VDISP_BIN,
+        ["--width", "1920", "--height", "1080", "--x", String(safeX), "--y", String(safeY)],
+        { stdio: ["ignore", "pipe", "pipe"], detached: true, windowsHide: true }
+      );
+      let buf = "";
+      let settled = false;
+      const finish = (v) => {
+        if (settled) return;
+        settled = true;
+        try { p.stdout.removeAllListeners(); p.stdout.destroy(); } catch {}
+        try { p.stderr.removeAllListeners(); p.stderr.destroy(); } catch {}
+        resolveDone(v);
+      };
+      const timer = setTimeout(() => finish(null), 8000);
+      timer.unref?.();
+      p.stdout.on("data", (d) => {
+        buf += d.toString();
+        const b = buf.match(/bounds=(-?\d+),(-?\d+) (\d+)x(\d+)/);
+        if (b) {
+          clearTimeout(timer);
+          finish({ x: Number(b[1]), y: Number(b[2]), w: Number(b[3]), h: Number(b[4]) });
+        }
+      });
+      p.on("exit", () => {
+        clearTimeout(timer);
+        finish(null);
+      });
+      p.unref();
+    });
+    if (created && created.w >= 200) {
+      state.hostVirtualArea = created;
+      log(`host-cdp: created diagonal-safe virtual display at ${created.x},${created.y} ${created.w}x${created.h}`);
+      return state.hostVirtualArea;
+    }
+  } catch {}
+  return null;
+}
+
+function syncHostGuard(extraWids = []) {
+  if (state.attachedMode !== "host-cdp" && state.attachedMode !== "host-applescript") return false;
+  const meta = getHostBrowserMeta();
+  if (!meta.bundleId && !meta.pid) return false;
+  for (const w of extraWids) {
+    if (Number(w) > 0) state.hostAgentWids.add(Number(w));
+  }
+  const bundleId = meta.bundleId || "com.google.Chrome";
+  const guardKey = meta.pid > 0 ? `${bundleId}.${meta.pid}` : bundleId;
+  writeHostGuardConfig({
+    bundleId: guardKey,
     pid: meta.pid || 0,
-    bundleId: meta.bundleId || "",
-    reason,
+    vdisplay: state.hostVirtualArea || null,
+    agentWids: [...state.hostAgentWids],
+    mergeWids: true,
   });
+  if (IS_WIN || !existsSync(QWIN_BIN)) return false;
+
+  const pidPath = hostGuardPidPath(guardKey);
+  try {
+    if (existsSync(pidPath)) {
+      const existingPid = Number(readFileSync(pidPath, "utf8").trim());
+      if (isPidAliveFast(existingPid)) return true;
+    }
+  } catch {}
+  if (Date.now() - state.lastHostGuardSpawnAtMs < 1500) {
+    return false;
+  }
+
+  const cfgPath = hostGuardConfigPath(guardKey);
+  const args = [
+    "guard-host",
+    "--bundle",
+    bundleId,
+    "--config",
+    cfgPath,
+    "--pid-file",
+    pidPath,
+    "--idle-sec",
+    "900",
+  ];
+  if (meta.pid > 0) args.push("--pid", String(meta.pid));
+  if (state.hostVirtualArea) {
+    const a = state.hostVirtualArea;
+    args.push("--vdisplay", `${Math.round(a.x)},${Math.round(a.y)},${Math.round(a.w)},${Math.round(a.h)}`);
+  }
+  try {
+    state.lastHostGuardSpawnAtMs = Date.now();
+    const child = spawn(QWIN_BIN, args, {
+      stdio: "ignore",
+      detached: true,
+      windowsHide: true,
+    });
+    child.unref();
+    log(`host-cdp: started quietwin guard-host (pid=${child.pid}) for ${bundleId}`);
+    return false; // Newly spawned; caller may await ensureHostGuardReady()
+  } catch (e) {
+    log(`host-cdp: failed to spawn guard-host: ${e.message}`);
+    return false;
+  }
+}
+
+async function ensureHostGuardReady(extraWids = [], timeoutMs = 450) {
+  if (syncHostGuard(extraWids)) return true;
+  if (IS_WIN || !existsSync(QWIN_BIN)) return false;
+  const meta = getHostBrowserMeta();
+  const bundleId = meta.bundleId || "com.google.Chrome";
+  const guardKey = meta.pid > 0 ? `${bundleId}.${meta.pid}` : bundleId;
+  const pidPath = hostGuardPidPath(guardKey);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (existsSync(pidPath)) {
+        const p = Number(readFileSync(pidPath, "utf8").trim());
+        if (isPidAliveFast(p)) {
+          await sleep(40); // Let NSWorkspace + AXObserver finish registering
+          return true;
+        }
+      }
+    } catch {}
+    await sleep(25);
+  }
+  return false;
+}
+
+function armActionShield(reason = "cdp_action", durationMs = 2200) {
+  if (state.attachedMode === "sandbox") {
+    const meta = getBrowserMeta();
+    writeActionShieldLease({
+      durationMs,
+      pid: meta.pid || 0,
+      bundleId: meta.bundleId || "",
+      reason,
+    });
+    return;
+  }
+  if (state.attachedMode === "host-cdp" || state.attachedMode === "host-applescript") {
+    const meta = getHostBrowserMeta();
+    writeActionShieldLease({
+      durationMs,
+      pid: meta.pid || 0,
+      bundleId: meta.bundleId || "com.google.Chrome",
+      reason: `host_${reason}`,
+    });
+    syncHostGuard();
+  }
 }
 
 async function emitPiPBrowserEvent(kind, label, opts = {}) {
@@ -290,6 +594,13 @@ const state = {
   explicitSandbox: false,
   agentTabs: new Set(),
   expectNewTabUntilMs: 0,
+  hostBrowserPid: 0,
+  hostBrowserBundleId: "",
+  hostVirtualArea: null,
+  hostUserWindowIds: new Set(),
+  hostAgentWindowIds: new Set(),
+  hostAgentWids: new Set(),
+  lastHostGuardSpawnAtMs: 0,
 };
 
 function markExpectNewTab(windowMs = 3500) {
@@ -401,6 +712,7 @@ async function tryAttachAutoHostBrowser() {
       cdpPort: cdp.port,
       cdpSource: cdp.source,
     };
+    await resolveHostProcessMeta(bid, spec);
     try {
       return await finishAttach(ws);
     } catch (err) {
@@ -438,12 +750,109 @@ async function findRunningEverydayChromium() {
   }
 }
 
+async function confineHostTargetWindow(cdp, targetId, beforeOsWids = null, { allowUserWindow = false } = {}) {
+  if (!HOST_AGENT_WINDOW || state.attachedMode !== "host-cdp" || !cdp || !targetId) return null;
+  try {
+    const winInfo = await cdp.send("Browser.getWindowForTarget", { targetId });
+    const windowId = Number(winInfo?.windowId || 0);
+    if (!windowId) return null;
+    if (!allowUserWindow && state.hostUserWindowIds.has(windowId)) {
+      return { windowId, skippedUserWindow: true };
+    }
+    state.hostAgentWindowIds.add(windowId);
+    const area = await ensureHostVirtualArea();
+    if (!area) return { windowId, confined: false };
+    const targetW = Math.min(VIEWPORT.width, Math.max(800, Math.round(area.w - 48)));
+    const targetH = Math.min(VIEWPORT.height, Math.max(600, Math.round(area.h - 48)));
+    const left = Math.round(area.x + 24);
+    const top = Math.round(area.y + 24);
+    try {
+      await cdp.send("Browser.setWindowBounds", {
+        windowId,
+        bounds: { left, top, width: targetW, height: targetH, windowState: "normal" },
+      });
+    } catch {}
+    let newWid = 0;
+    if (!IS_WIN && state.hostBrowserPid > 0) {
+      const detailed = listHostOsWindowsDetailed(state.hostBrowserPid);
+      if (beforeOsWids) {
+        for (const item of detailed) {
+          if (item.layer === 0 && item.w >= 120 && item.h >= 80 && !beforeOsWids.has(item.wid)) {
+            newWid = item.wid;
+            break;
+          }
+        }
+      }
+      if (!newWid) {
+        const hit = detailed.find(
+          (item) =>
+            item.layer === 0 &&
+            item.w >= 120 &&
+            item.h >= 80 &&
+            item.x >= area.x - 40 &&
+            item.x <= area.x + area.w &&
+            item.y >= area.y - 40 &&
+            item.y <= area.y + area.h
+        );
+        if (hit) newWid = hit.wid;
+      }
+      if (newWid > 0) {
+        state.hostAgentWids.add(newWid);
+        try {
+          execFileSync(
+            QWIN_BIN,
+            ["movewid", String(state.hostBrowserPid), String(newWid), String(Math.round(area.x)), String(Math.round(area.y)), String(Math.round(area.w)), String(Math.round(area.h))],
+            { timeout: 2500, encoding: "utf8", windowsHide: true }
+          );
+        } catch {}
+        syncHostGuard([newWid]);
+      }
+    }
+    return { windowId, osWid: newWid, confined: true };
+  } catch {
+    return null;
+  }
+}
+
+async function createHostAgentTab(cdp, url = "about:blank") {
+  let area = null;
+  if (HOST_AGENT_WINDOW) {
+    area = await ensureHostVirtualArea();
+  }
+  await ensureHostGuardReady();
+  armActionShield("create_agent_window", 3500);
+  markExpectNewTab(4000);
+  const beforeOsWids = !IS_WIN && state.hostBrowserPid > 0 ? listHostOsWindowIds(state.hostBrowserPid) : null;
+  const createParams =
+    HOST_AGENT_WINDOW && area
+      ? {
+          url,
+          left: Math.round(area.x + 24),
+          top: Math.round(area.y + 24),
+          width: Math.min(VIEWPORT.width, Math.max(800, Math.round(area.w - 48))),
+          height: Math.min(VIEWPORT.height, Math.max(600, Math.round(area.h - 48))),
+          newWindow: true,
+          background: true,
+        }
+      : { url, background: true };
+  const { targetId } = await cdp.send("Target.createTarget", createParams);
+  state.agentTabs.add(targetId);
+  if (HOST_AGENT_WINDOW) {
+    await confineHostTargetWindow(cdp, targetId, beforeOsWids);
+  }
+  armActionShield("create_agent_window_post", 1600);
+  return targetId;
+}
+
 /** 公共收尾：接好事件、发现 target。日常浏览器复用模式与沙盒模式都走这里。 */
 async function finishAttach(ws) {
   const cdp = new CDP(ws);
   state.cdp = cdp;
   state.sessions.clear();
   state.agentTabs.clear();
+  state.hostUserWindowIds.clear();
+  state.hostAgentWindowIds.clear();
+  state.hostAgentWids.clear();
   state.active = null;
 
     cdp.on(async (msg) => {
@@ -452,6 +861,11 @@ async function finishAttach(ws) {
         state.port = null;
         state.sessions.clear();
         state.agentTabs.clear();
+        state.hostUserWindowIds.clear();
+        state.hostAgentWindowIds.clear();
+        state.hostAgentWids.clear();
+        state.hostBrowserPid = 0;
+        state.hostBrowserBundleId = "";
         state.active = null;
         state.attachedMode = "sandbox";
         state.hostTarget = null;
@@ -476,7 +890,11 @@ async function finishAttach(ws) {
               (openedByAgent || (!hasForeignOpener && Date.now() <= state.expectNewTabUntilMs));
             if (shouldClaimNewTab) {
               state.agentTabs.add(t.targetId);
+              armActionShield("new_agent_tab", 2000);
               await attach(t.targetId, true);
+              if (HOST_AGENT_WINDOW) {
+                confineHostTargetWindow(cdp, t.targetId).catch(() => {});
+              }
             } else if (state.agentTabs.has(t.targetId)) {
               await attach(t.targetId, false);
             }
@@ -513,9 +931,21 @@ async function finishAttach(ws) {
     dismissBuiltinBrowserDialogs().catch(() => {});
     const pages = (targetInfos || []).filter(isUsablePageTarget);
     if (state.attachedMode === "host-cdp") {
-      // 复用日常浏览器时采用懒附着与专属后台标签页策略：绝不惊动或篡改用户已打开的个人标签页。
+      // 记录用户已有 Chrome 窗口 ID，确保离屏隔离只针对 Agent 专属窗口与弹窗，绝不移动用户自己的主屏窗口。
+      for (const t of pages) {
+        try {
+          const wInfo = await cdp.send("Browser.getWindowForTarget", { targetId: t.targetId });
+          if (wInfo && Number(wInfo.windowId) > 0) {
+            state.hostUserWindowIds.add(Number(wInfo.windowId));
+          }
+        } catch {}
+      }
+      await ensureHostGuardReady();
+      // 复用日常浏览器时采用懒附着与专属离屏窗口策略：绝不惊动或篡改用户已打开的个人标签页。
       // 用户可通过 tabs(list) 查看全部标签，并通过 tabs(switch) 或 attach_host_browser(url_match) 显式选中。
-      log(`attached to everyday host browser (${state.hostTarget?.appName || "Chromium"}, ${pages.length} existing tabs untouched)`);
+      log(
+        `attached to everyday host browser (${state.hostTarget?.appName || "Chromium"}, pid=${state.hostBrowserPid}, ${pages.length} existing tabs in ${state.hostUserWindowIds.size} user window(s) untouched)`
+      );
       return cdp;
     }
 
@@ -781,9 +1211,7 @@ async function activeSession() {
         const sid = await attach(t.targetId, true);
         if (sid) return sid;
       }
-      markExpectNewTab(3000);
-      const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank", background: true });
-      state.agentTabs.add(targetId);
+      const targetId = await createHostAgentTab(cdp, "about:blank");
       const s = await attach(targetId, true);
       if (!s) throw new Error("could not open a background tab in host browser");
       return s;
@@ -2463,6 +2891,11 @@ async function callTool(name, args = {}) {
         state.port = null;
         state.sessions.clear();
         state.agentTabs.clear();
+        state.hostUserWindowIds.clear();
+        state.hostAgentWindowIds.clear();
+        state.hostAgentWids.clear();
+        state.hostBrowserPid = 0;
+        state.hostBrowserBundleId = "";
         state.active = null;
       }
       state.explicitSandbox = true;
@@ -2519,6 +2952,7 @@ async function callTool(name, args = {}) {
           cdpPort: cdp.port,
           cdpSource: cdp.source,
         };
+        await resolveHostProcessMeta(bid, spec);
         try {
           await finishAttach(ws);
         } catch (err) {
@@ -2573,6 +3007,8 @@ async function callTool(name, args = {}) {
       window_index: Number(args.window_index || 0),
       tab_index: args.tab_index != null ? Number(args.tab_index) : null,
     };
+    await resolveHostProcessMeta(bid, spec);
+    syncHostGuard();
     return json({
       ok: true,
       mode: "host-applescript",
@@ -2585,6 +3021,23 @@ async function callTool(name, args = {}) {
 
   if (name === "host_eval") {
     const bound = state.hostTarget || {};
+    const targetBid = normalizeBrowserId(args.browser || bound.browser || "chrome");
+    const targetSpec = HOST_BROWSERS[targetBid] || HOST_BROWSERS.chrome;
+    if (!state.hostBrowserPid && targetSpec) {
+      await resolveHostProcessMeta(targetBid, targetSpec);
+    }
+    const prevMode = state.attachedMode;
+    if (state.attachedMode === "sandbox" && targetSpec) {
+      // Ensure host focus guard protects direct host_eval calls even before attach_host_browser
+      writeActionShieldLease({
+        durationMs: 2600,
+        pid: state.hostBrowserPid || 0,
+        bundleId: targetSpec.bundleId || "com.google.Chrome",
+        reason: "host_eval",
+      });
+    } else {
+      armActionShield("host_eval", 2600);
+    }
     const res = await executeHostBrowserAction({
       browser: args.browser || bound.browser || "chrome",
       window_index: args.window_index != null ? args.window_index : (bound.window_index || 0),
@@ -2595,6 +3048,7 @@ async function callTool(name, args = {}) {
       httpJsonFn: httpJson,
       cdp_port: args.cdp_port || bound.cdpPort || null,
     });
+    if (prevMode !== "sandbox") armActionShield("host_eval_post", 1200);
     if (!res.ok) throw new Error(res.error || "host_eval failed");
     return json(res);
   }
@@ -2606,13 +3060,15 @@ async function callTool(name, args = {}) {
       const url = String(args.url || "").trim();
       if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url))
         throw new Error("url must be absolute, e.g. https://example.com");
+      armActionShield("cdp_navigate", 2600);
       const sid = await activeSession();
-      armActionShield("cdp_navigate", 2000);
+      armActionShield("cdp_navigate_go", 2200);
       let hostLabel = url;
       try { hostLabel = new URL(url).hostname || url; } catch {}
       emitPiPBrowserEvent("inspect", `打开 ${hostLabel}`).catch(() => {});
       await state.cdp.send("Page.navigate", { url }, sid);
       const ok = await waitForLoad();
+      armActionShield("cdp_navigate_post", 1200);
       const info = await run(pageInfo);
       emitPiPBrowserEvent("inspect", `已加载 ${hostLabel}`, { title: info?.title || hostLabel }).catch(() => {});
       return text(
@@ -2631,6 +3087,7 @@ async function callTool(name, args = {}) {
     case "type": {
       const cleanRef = String(args.ref || "").replace(/^@/, "");
       const txt = String(args.text == null ? "" : args.text);
+      armActionShield(args.submit ? "cdp_type_submit" : "cdp_type", args.submit ? 2500 : 1500);
       let fx = null;
       if (CURSOR_ENABLED) {
         try {
@@ -2643,6 +3100,7 @@ async function callTool(name, args = {}) {
         chromeOffset: fx?.chromeOffset,
       }).catch(() => {});
       const r = await run(pageType, cleanRef, txt, Boolean(args.submit));
+      armActionShield("cdp_type_post", 1200);
       await sleep(r.submitted ? 900 : 200);
       return json(r);
     }
@@ -2709,9 +3167,11 @@ async function callTool(name, args = {}) {
       return text(typeof v === "string" ? v : JSON.stringify(v, null, 2));
     }
     case "back": {
+      armActionShield("cdp_back", 2000);
       await evaluate("history.back()");
       await sleep(400);
       const ok = await waitForLoad();
+      armActionShield("cdp_back_post", 1000);
       const info = await run(pageInfo);
       return text(`${ok ? "loaded" : "load timed out"}\n${JSON.stringify(info)}`);
     }
@@ -2740,16 +3200,21 @@ async function callTool(name, args = {}) {
       if (action === "new") {
         const url = String(args.url || "about:blank");
         markExpectNewTab(3500);
-        armActionShield("cdp_tab_new", 1800);
-        const { targetId } = await state.cdp.send("Target.createTarget", { url, background: true });
+        armActionShield("cdp_tab_new", 2600);
+        const targetId =
+          state.attachedMode === "host-cdp"
+            ? await createHostAgentTab(state.cdp, url)
+            : (await state.cdp.send("Target.createTarget", { url, background: true })).targetId;
         state.agentTabs.add(targetId);
         await attach(targetId, true);
         await waitForLoad();
+        armActionShield("cdp_tab_new_post", 1200);
         return text(`opened ${url}`);
       }
       if (action === "close") {
         const t = tabs[Number(args.index || 0)];
         if (!t) throw new Error(`no tab at index ${args.index}`);
+        armActionShield("cdp_tab_close", 1500);
         await state.cdp.send("Target.closeTarget", { targetId: t.targetId });
         state.sessions.delete(t.targetId);
         state.agentTabs.delete(t.targetId);
@@ -2772,6 +3237,11 @@ async function callTool(name, args = {}) {
         state.port = null;
         state.sessions.clear();
         state.agentTabs.clear();
+        state.hostUserWindowIds.clear();
+        state.hostAgentWindowIds.clear();
+        state.hostAgentWids.clear();
+        state.hostBrowserPid = 0;
+        state.hostBrowserBundleId = "";
         state.active = null;
         state.attachedMode = "sandbox";
         state.hostTarget = null;

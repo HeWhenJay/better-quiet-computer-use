@@ -962,6 +962,382 @@ func moveInto(_ pid: pid_t, area: CGRect, verbose: Bool = false) -> Int {
     return n
 }
 
+/// 仅将指定 CGWindowID 集合内的窗口限制在虚拟屏区域内，绝不触碰同一进程下用户自己的主屏窗口。
+@discardableResult
+func moveWindowsByIds(_ pid: pid_t, wids: Set<Int>, area: CGRect, verbose: Bool = false) -> Int {
+    guard !wids.isEmpty else { return 0 }
+    let pad: CGFloat = 24
+    let target = CGPoint(x: area.minX + pad, y: area.minY + pad)
+    var n = 0
+    for w in realWindows(pid) {
+        let wid = axWindowId(w)
+        guard wid > 0 && wids.contains(wid) else { continue }
+        var moved = false
+        if let sz = axSizeOf(w) {
+            let maxW = max(200, area.width - pad * 2)
+            let maxH = max(200, area.height - pad * 2)
+            if sz.width > maxW || sz.height > maxH {
+                setSize(w, CGSize(width: min(sz.width, maxW), height: min(sz.height, maxH)))
+            }
+        }
+        let here = axPoint(w, kAXPositionAttribute as String) ?? .zero
+        if !area.contains(CGPoint(x: here.x + 8, y: here.y + 8)) {
+            setPoint(w, kAXPositionAttribute as String, target)
+            moved = true
+        }
+        if moved {
+            n += 1
+            if verbose, let p = axPoint(w, kAXPositionAttribute as String) {
+                out("  moved wid=\(wid) -> \(Int(p.x)),\(Int(p.y))")
+            }
+        }
+    }
+    return n
+}
+
+struct HostGuardConfigPayload: Codable {
+    struct RectObj: Codable {
+        let x: Double
+        let y: Double
+        let w: Double
+        let h: Double
+    }
+    let pid: Int32?
+    let bundleId: String?
+    let vdisplay: RectObj?
+    let agentWids: [Int]?
+    let updatedAtMs: Int64?
+}
+
+/// 宿主机日常浏览器（host-cdp / host-applescript）专属零抢焦回弹护盾：
+/// - 仅在存在有效 ActionShieldLease 且用户当前未主动使用该浏览器时介入；
+/// - 同时监听 NSWorkspace 激活、AXObserver 事件与 CGWindowList Z-order 弹层（覆盖 ShowInactive）；
+/// - 仅将 agentWids 中的 Agent 离屏窗口锁回虚拟屏，绝不移动或影响用户自己的主屏浏览器窗口。
+final class HostFocusGuardDaemon {
+    let bundleId: String
+    var targetPid: pid_t
+    let pinnedPid: Bool
+    let configPath: String
+    let pidFilePath: String
+    let idleExitMs: Int64
+
+    var vdisplayRect: CGRect?
+    var agentWids: Set<Int> = []
+    private var lastConfigMtime: TimeInterval = 0
+
+    var lastUserFrontFocus: FocusSnapshot?
+    var userOwnsHostBrowser: Bool = false
+    var lastSwitcherAtMs: Int64 = 0
+    private var lastActivityAtMs: Int64 = QuietLaunchGuard.nowMs()
+    private var lastRestoreAtMs: Int64 = 0
+    private var axObserver: AXObserver?
+    private var axObservedPid: pid_t = 0
+    private var mainRect: CGRect = CGDisplayBounds(CGMainDisplayID())
+
+    init(bundleId: String, pid: pid_t, pinnedPid: Bool, vdisplay: CGRect?, configPath: String, pidFilePath: String, idleExitSec: Double) {
+        self.bundleId = bundleId
+        self.targetPid = pid
+        self.pinnedPid = pinnedPid
+        self.vdisplayRect = vdisplay
+        self.configPath = configPath
+        self.pidFilePath = pidFilePath
+        self.idleExitMs = Int64(max(60.0, idleExitSec) * 1000.0)
+    }
+
+    private static func isExistingGuardAlive(pidFilePath: String) -> Bool {
+        guard let raw = try? String(contentsOfFile: pidFilePath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              let oldPid = pid_t(raw),
+              oldPid > 1,
+              oldPid != getpid(),
+              kill(oldPid, 0) == 0 else { return false }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let len = proc_pidpath(oldPid, &buf, UInt32(buf.count))
+        if len > 0 {
+            let path = String(cString: buf)
+            return path.hasSuffix("/quietwin")
+        }
+        return true
+    }
+
+    private func reloadConfigIfChanged() {
+        guard !configPath.isEmpty,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: configPath),
+              let mod = attrs[.modificationDate] as? Date else { return }
+        let mtime = mod.timeIntervalSince1970
+        if mtime <= lastConfigMtime { return }
+        lastConfigMtime = mtime
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+              let cfg = try? JSONDecoder().decode(HostGuardConfigPayload.self, from: data) else { return }
+        if !pinnedPid, let p = cfg.pid, p > 0 {
+            targetPid = p
+        }
+        if let r = cfg.vdisplay, r.w >= 200, r.h >= 150 {
+            vdisplayRect = CGRect(x: r.x, y: r.y, width: r.w, height: r.h)
+        }
+        if let wids = cfg.agentWids {
+            agentWids = Set(wids.filter { $0 > 0 })
+        }
+        lastActivityAtMs = QuietLaunchGuard.nowMs()
+    }
+
+    private func resolveLiveTargetPid() -> pid_t {
+        if targetPid > 0 {
+            if NSRunningApplication(processIdentifier: targetPid) != nil || kill(targetPid, 0) == 0 {
+                return targetPid
+            }
+            if pinnedPid {
+                return 0
+            }
+        }
+        if !bundleId.isEmpty,
+           let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
+            targetPid = running.processIdentifier
+            return targetPid
+        }
+        return 0
+    }
+
+    private func hasActiveShield(for pid: pid_t) -> Bool {
+        if QuietLaunchGuard.readActiveActionShield(forPid: pid, bundleId: bundleId) != nil {
+            lastActivityAtMs = QuietLaunchGuard.nowMs()
+            return true
+        }
+        return false
+    }
+
+    private func isTargetAboveUserFocus(targetPid: pid_t, focusPid: pid_t) -> Bool {
+        guard targetPid > 0, focusPid > 0, targetPid != focusPid else { return false }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        var seenTargetOnMain = false
+        for info in list {
+            let layer = info[kCGWindowLayer as String] as? Int ?? -1
+            if layer != 0 { continue }
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1.0
+            if alpha <= 0.05 { continue }
+            let owner = info[kCGWindowOwnerPID as String] as? Int32 ?? 0
+            let b = info[kCGWindowBounds as String] as? [String: Double] ?? [:]
+            let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            if rect.width < 120 || rect.height < 80 { continue }
+            if owner == focusPid {
+                return seenTargetOnMain
+            }
+            if owner == targetPid {
+                let wid = info[kCGWindowNumber as String] as? Int ?? 0
+                if mainRect.intersects(rect) || agentWids.contains(wid) {
+                    seenTargetOnMain = true
+                }
+            }
+        }
+        return false
+    }
+
+    private func confineAgentWidsIfNeeded(_ pid: pid_t) {
+        guard let area = vdisplayRect, !agentWids.isEmpty, pid > 0 else { return }
+        _ = moveWindowsByIds(pid, wids: agentWids, area: area)
+    }
+
+    func suppressHostIntrusion(reason: String) {
+        let pid = resolveLiveTargetPid()
+        guard pid > 0 else { return }
+        reloadConfigIfChanged()
+        confineAgentWidsIfNeeded(pid)
+
+        guard !userOwnsHostBrowser else { return }
+        guard hasActiveShield(for: pid) else { return }
+
+        if QuietLaunchGuard.isGenuineUserSwitchGesture(targetPid: pid, recentSwitcherAtMs: lastSwitcherAtMs) {
+            userOwnsHostBrowser = true
+            return
+        }
+
+        let now = QuietLaunchGuard.nowMs()
+        if (now - lastRestoreAtMs) < 35 { return }
+        if let snap = lastUserFrontFocus, NSRunningApplication(processIdentifier: snap.pid) != nil {
+            lastRestoreAtMs = now
+            snap.restoreImmediately()
+            out("guard-host suppressed \(bundleId) (pid=\(pid)) via \(reason); restored pid=\(snap.pid)")
+        }
+    }
+
+    private func installAXObserver(for pid: pid_t) {
+        guard pid > 0, pid != axObservedPid else { return }
+        if let old = axObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .defaultMode)
+            axObserver = nil
+            axObservedPid = 0
+        }
+        var obs: AXObserver?
+        let cb: AXObserverCallback = { _, _, notif, refcon in
+            guard let refcon = refcon else { return }
+            let daemon = Unmanaged<HostFocusGuardDaemon>.fromOpaque(refcon).takeUnretainedValue()
+            let n = notif as String
+            daemon.suppressHostIntrusion(reason: "ax:\(n)")
+        }
+        guard AXObserverCreate(pid, cb, &obs) == .success, let observer = obs else { return }
+        let appEl = appElement(pid)
+        let ptr = Unmanaged.passUnretained(self).toOpaque()
+        let notifs: [String] = [
+            kAXApplicationActivatedNotification as String,
+            kAXWindowCreatedNotification as String,
+            kAXMainWindowChangedNotification as String,
+            kAXFocusedWindowChangedNotification as String,
+        ]
+        var added = 0
+        for n in notifs {
+            let rc = AXObserverAddNotification(observer, appEl, n as CFString, ptr)
+            if rc == .success || rc == .notificationAlreadyRegistered { added += 1 }
+        }
+        guard added > 0 else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        axObserver = observer
+        axObservedPid = pid
+    }
+
+    func run() {
+        if !pidFilePath.isEmpty && Self.isExistingGuardAlive(pidFilePath: pidFilePath) {
+            out("guard-host already running for \(bundleId)")
+            return
+        }
+        if !pidFilePath.isEmpty {
+            let dir = URL(fileURLWithPath: pidFilePath).deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try? "\(getpid())\n".write(toFile: pidFilePath, atomically: true, encoding: .utf8)
+            chmod(pidFilePath, 0o600)
+        }
+        defer {
+            if !pidFilePath.isEmpty {
+                if let raw = try? String(contentsOfFile: pidFilePath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                   raw == "\(getpid())" {
+                    unlink(pidFilePath)
+                }
+            }
+            if let obs = axObserver {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            }
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        reloadConfigIfChanged()
+        let initialPid = resolveLiveTargetPid()
+        if let front = NSWorkspace.shared.frontmostApplication {
+            let fPid = front.processIdentifier
+            let fBundle = front.bundleIdentifier ?? ""
+            let frontMatches = (initialPid > 0) ? (fPid == initialPid) : (!bundleId.isEmpty && fBundle == bundleId)
+            if frontMatches {
+                userOwnsHostBrowser = true
+            } else if fPid != getpid() {
+                userOwnsHostBrowser = false
+                lastUserFrontFocus = FocusSnapshot.capture(
+                    excludingBundle: initialPid > 0 ? "" : bundleId,
+                    excludingPid: initialPid
+                )
+            }
+        }
+        if initialPid > 0 { installAXObserver(for: initialPid) }
+
+        let nc = NSWorkspace.shared.notificationCenter
+        let activateObs = nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self = self,
+                  let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let actPid = activated.processIdentifier
+            let actBundle = activated.bundleIdentifier ?? ""
+            let livePid = self.resolveLiveTargetPid()
+            let isTarget = (livePid > 0) ? (actPid == livePid) : (!self.bundleId.isEmpty && actBundle == self.bundleId)
+
+            if !isTarget {
+                if QuietLaunchGuard.switcherBundleIds.contains(actBundle) {
+                    self.lastSwitcherAtMs = QuietLaunchGuard.nowMs()
+                } else if actPid != getpid() {
+                    self.userOwnsHostBrowser = false
+                    if let snap = FocusSnapshot.capture(
+                        excludingBundle: livePid > 0 ? "" : self.bundleId,
+                        excludingPid: livePid
+                    ) {
+                        self.lastUserFrontFocus = snap
+                    }
+                }
+                return
+            }
+
+            if self.userOwnsHostBrowser {
+                return
+            }
+            if self.hasActiveShield(for: actPid) {
+                if QuietLaunchGuard.isGenuineUserSwitchGesture(targetPid: actPid, recentSwitcherAtMs: self.lastSwitcherAtMs) {
+                    self.userOwnsHostBrowser = true
+                } else {
+                    self.suppressHostIntrusion(reason: "workspace_activate")
+                }
+            } else {
+                // No active CDP shield -> normal user activation of everyday browser
+                self.userOwnsHostBrowser = true
+            }
+        }
+        defer { nc.removeObserver(activateObs) }
+
+        out("guard-host started bundle=\(bundleId) pid=\(initialPid) idleExitSec=\(Int(idleExitMs / 1000))")
+        while true {
+            reloadConfigIfChanged()
+            let livePid = resolveLiveTargetPid()
+            if livePid <= 0 {
+                out("guard-host target exited, stopping")
+                break
+            }
+            if livePid != axObservedPid {
+                installAXObserver(for: livePid)
+            }
+
+            let now = QuietLaunchGuard.nowMs()
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let frontPid = frontApp?.processIdentifier ?? 0
+            let frontBundle = frontApp?.bundleIdentifier ?? ""
+            let frontIsTarget = (livePid > 0) ? (frontPid == livePid) : (!bundleId.isEmpty && frontBundle == bundleId)
+
+            if !frontIsTarget && frontPid > 0 && frontPid != getpid() {
+                if QuietLaunchGuard.switcherBundleIds.contains(frontBundle) {
+                    lastSwitcherAtMs = now
+                } else {
+                    userOwnsHostBrowser = false
+                    if lastUserFrontFocus == nil || lastUserFrontFocus?.pid != frontPid {
+                        if let snap = FocusSnapshot.capture(
+                            excludingBundle: livePid > 0 ? "" : bundleId,
+                            excludingPid: livePid
+                        ) {
+                            lastUserFrontFocus = snap
+                        }
+                    }
+                }
+            }
+
+            let inShield = hasActiveShield(for: livePid)
+            if !agentWids.isEmpty && vdisplayRect != nil {
+                confineAgentWidsIfNeeded(livePid)
+            }
+
+            if inShield && !userOwnsHostBrowser {
+                mainRect = CGDisplayBounds(CGMainDisplayID())
+                if frontIsTarget {
+                    suppressHostIntrusion(reason: "poll_frontmost")
+                } else if let snap = lastUserFrontFocus, isTargetAboveUserFocus(targetPid: livePid, focusPid: snap.pid) {
+                    suppressHostIntrusion(reason: "poll_zorder_popover")
+                }
+            }
+
+            if !inShield && (now - lastActivityAtMs) > idleExitMs {
+                out("guard-host idle timeout reached, exiting cleanly")
+                break
+            }
+
+            let step = inShield ? 0.018 : 0.25
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: step))
+        }
+    }
+}
+
 /// 将处于虚拟屏或物理主屏外的窗口安全缩放并居中移回主屏可见区域。
 @discardableResult
 func bringBack(_ pid: pid_t, preferredWid: Int = 0, onlyIfOutsideMain: Bool = false) -> Int {
@@ -1611,6 +1987,61 @@ case "watchdisp":
     }
     if activePid > 0 { clearPausedOnMain(activePid) }
     out("target gone, watchdisp exits")
+
+case "movewid":
+    let pid = needPid()
+    guard argv.count > 6,
+          let wid = Int(argv[2]),
+          let x = Double(argv[3]), let y = Double(argv[4]),
+          let ww = Double(argv[5]), let hh = Double(argv[6]) else {
+        err("usage: quietwin movewid <pid|name> <wid> <x> <y> <w> <h>"); exit(2)
+    }
+    let n = moveWindowsByIds(pid, wids: [wid], area: CGRect(x: x, y: y, width: ww, height: hh), verbose: true)
+    out("pid \(pid) wid \(wid): confined \(n) window(s) into \(Int(x)),\(Int(y)) \(Int(ww))x\(Int(hh))")
+
+case "guard-host":
+    var bundleId = ""
+    var targetPid: pid_t = 0
+    var vdispStr = ""
+    var configPath = ""
+    var pidFilePath = ""
+    var idleSec: Double = 900.0
+    var i = 1
+    while i < argv.count {
+        let a = argv[i]
+        let next = (i + 1 < argv.count) ? argv[i + 1] : nil
+        if a == "--bundle", let v = next { bundleId = v; i += 2 }
+        else if a == "--pid", let v = next, let p = pid_t(v) { targetPid = p; i += 2 }
+        else if a == "--vdisplay", let v = next { vdispStr = v; i += 2 }
+        else if a == "--config", let v = next { configPath = v; i += 2 }
+        else if a == "--pid-file", let v = next { pidFilePath = v; i += 2 }
+        else if a == "--idle-sec", let v = next, let d = Double(v) { idleSec = d; i += 2 }
+        else { i += 1 }
+    }
+    let explicitPidPassed = (targetPid > 0)
+    if targetPid <= 0 && !bundleId.isEmpty {
+        targetPid = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first?.processIdentifier ?? 0
+    }
+    if bundleId.isEmpty && targetPid > 0 {
+        bundleId = NSRunningApplication(processIdentifier: targetPid)?.bundleIdentifier ?? ""
+    }
+    guard !bundleId.isEmpty || targetPid > 0 else {
+        err("usage: quietwin guard-host --bundle <bundleId> [--pid <pid>] [--vdisplay x,y,w,h] [--config <path>] [--pid-file <path>] [--idle-sec 900]")
+        exit(2)
+    }
+    let safeBid = (bundleId.isEmpty ? "pid-\(targetPid)" : bundleId).replacingOccurrences(of: "/", with: "_")
+    let resolvedCfg = configPath.isEmpty ? QuietLaunchGuard.dirURL.appendingPathComponent("host-guard-\(safeBid).json").path : configPath
+    let resolvedPidFile = pidFilePath.isEmpty ? QuietLaunchGuard.dirURL.appendingPathComponent("host-guard-\(safeBid).pid").path : pidFilePath
+    let daemon = HostFocusGuardDaemon(
+        bundleId: bundleId,
+        pid: targetPid,
+        pinnedPid: explicitPidPassed,
+        vdisplay: parseRectCSV(vdispStr),
+        configPath: resolvedCfg,
+        pidFilePath: resolvedPidFile,
+        idleExitSec: idleSec
+    )
+    daemon.run()
 
 default:
     err("unknown command: \(cmd)")
