@@ -77,7 +77,7 @@ jobs:
             fi
           done
 
-      - name: Check Python SDK syntax (ast.parse)
+      - name: Check Python syntax (ast.parse)
         shell: bash
         run: |
           set -euo pipefail
@@ -86,14 +86,20 @@ jobs:
           import pathlib
           import sys
 
-          files = sorted(pathlib.Path("sdk/python").rglob("*.py"))
+          files = sorted(pathlib.Path("sdk/python").rglob("*.py")) + sorted(pathlib.Path("tests").glob("*.py"))
           if not files:
-              print("::error::No Python SDK files found.")
+              print("::error::No Python files found.")
               sys.exit(1)
           for f in files:
               print(f"[check] ast.parse {f}")
               ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
           PY
+
+      - name: Run Python SDK unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
       - name: Validate workflow YAML files
         shell: bash
