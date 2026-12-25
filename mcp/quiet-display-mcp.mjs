@@ -31,6 +31,13 @@ import {
   dismissBuiltinBrowserDialogs,
   connectWs,
   isInternalModalDialogUrl,
+  VDISPLAY_DEFAULT_IDLE_SEC,
+  writeVdisplayLease,
+  removeVdisplayLease,
+  listLiveVdisplayLeases,
+  clearAllVdisplayLeases,
+  findRunningVdisplayPids,
+  maybeStopIdleVdisplay,
 } from "./platform.mjs";
 
 const execFileP = promisify(execFile);
@@ -187,11 +194,11 @@ function isDiagonalSafe(vScreen, safe) {
   return vScreen.x >= safe.maxRightX && vScreen.y >= safe.maxBottomY;
 }
 
+const DISPLAY_ENSURE_LEASE_KEY = `display-ensure-${process.pid}`;
+
 async function findRunningVdisplayPid() {
   if (IS_WIN) return null;
-  const r = await sh("/usr/bin/pgrep", ["-f", "bin/vdisplay"]);
-  if (!r.ok || !r.out) return null;
-  const pids = r.out.split("\n").map((x) => Number(x.trim())).filter((n) => n > 0 && pidAlive(n));
+  const pids = findRunningVdisplayPids();
   return pids[0] || null;
 }
 
@@ -257,6 +264,13 @@ async function ensureVirtualDisplay(width = 1920, height = 1080) {
         vScreen = screens.find((s) => s.displayID === vScreen.displayID) || vScreen;
       }
     }
+    writeVdisplayLease({
+      key: DISPLAY_ENSURE_LEASE_KEY,
+      kind: "display-ensure",
+      ttlMs: 45000,
+      pid: process.pid,
+      reason: "ensure_reuse_vdisplay",
+    });
     return {
       mode: "vdisplay",
       reused: true,
@@ -326,6 +340,13 @@ async function ensureVirtualDisplay(width = 1920, height = 1080) {
 
   if (created.error) throw new Error(created.error);
   try { writeFileSync(join(LOGDIR, "vdisplay.log"), JSON.stringify(created, null, 2)); } catch {}
+  writeVdisplayLease({
+    key: DISPLAY_ENSURE_LEASE_KEY,
+    kind: "display-ensure",
+    ttlMs: 45000,
+    pid: process.pid,
+    reason: "ensure_created_vdisplay",
+  });
 
   return {
     mode: "vdisplay",
@@ -703,6 +724,7 @@ export async function quietStart(opts = {}) {
     size,
   };
   writeJson(STATE, st);
+  removeVdisplayLease(DISPLAY_ENSURE_LEASE_KEY);
 
   notifyPiP(
     {
@@ -783,6 +805,7 @@ export async function quietStatus() {
       st.originY = activeScreen.y;
       st.diagonalSafe = isDiagonalSafe(activeScreen, safe);
       writeJson(STATE, st);
+  removeVdisplayLease(DISPLAY_ENSURE_LEASE_KEY);
     }
   }
 
@@ -827,6 +850,8 @@ export async function quietStatus() {
     cdpPort: st?.port || null,
     vdispAlive,
     vdisplayPid: vdispPid || null,
+    vdisplayAutoCloseIdleSec: IS_WIN ? null : VDISPLAY_DEFAULT_IDLE_SEC,
+    vdisplayLeases: IS_WIN ? [] : listLiveVdisplayLeases({ prune: true }),
     virtualDisplay: activeScreen
       ? {
           displayID: activeScreen.displayID,
@@ -861,6 +886,7 @@ export async function quietStop() {
     clearPausedMarkers(info?.target || k, appPid, info?.hwnds || []);
   }
   try { rmSync(APPS_STATE, { force: true }); } catch {}
+  clearAllVdisplayLeases();
 
   if (st) {
     await terminateProcess(st.guardPid, 0);
@@ -870,7 +896,12 @@ export async function quietStop() {
     }
     await terminateProcess(st.chromePid, 1000);
     if (st.mode !== "offscreen-sandbox") {
-      await terminateProcess(st.vdisplayPid, 500);
+      if (st.vdisplayPid && pidAlive(st.vdisplayPid)) {
+        await terminateProcess(st.vdisplayPid, 800);
+      }
+      for (const extraPid of findRunningVdisplayPids()) {
+        await terminateProcess(extraPid, 800);
+      }
     }
     // 只清端口文件：整个 profile 目录仍被子进程占用，Windows 上 rmSync 会报 EBUSY。
     if (st.profile) {
@@ -878,7 +909,9 @@ export async function quietStop() {
     }
     try { rmSync(STATE, { force: true }); } catch {}
   } else {
-    await terminateProcess(await findRunningVdisplayPid(), 0);
+    for (const extraPid of findRunningVdisplayPids()) {
+      await terminateProcess(extraPid, 800);
+    }
   }
   return { stopped: true };
 }
@@ -1002,6 +1035,7 @@ export async function quietConfineApp(target) {
     display: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height },
   };
   writeJson(APPS_STATE, appsMap);
+  removeVdisplayLease(DISPLAY_ENSURE_LEASE_KEY);
 
   clearPausedMarkers(target, resolvedPid);
   if (resolvedPid > 0) {
@@ -1154,6 +1188,7 @@ export async function quietLaunchApp(appName, extraArgs = [], opts = {}) {
       display: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height },
     };
     writeJson(APPS_STATE, appsMap);
+    removeVdisplayLease(DISPLAY_ENSURE_LEASE_KEY);
     clearPausedMarkers(appName, launchInfo.pid);
     notifyPiP(
       {
@@ -1327,6 +1362,7 @@ export async function quietRestartApp(target, opts = {}) {
       display: { x: disp.originX, y: disp.originY, w: disp.width, h: disp.height },
     };
     writeJson(APPS_STATE, appsMap);
+    removeVdisplayLease(DISPLAY_ENSURE_LEASE_KEY);
     clearPausedMarkers(target, res.pid);
     notifyPiP(
       {
@@ -1377,7 +1413,15 @@ export async function quietReleaseApp(target) {
   if (primaryPid) {
     notifyPiP({ cmd: "pip", action: "release", pid: primaryPid }, false).catch(() => {});
   }
-  return { ok: true, pid: primaryPid, message: showRes.out };
+  removeVdisplayLease(DISPLAY_ENSURE_LEASE_KEY);
+  const vdispCleanup = await maybeStopIdleVdisplay({ reason: `release_app:${target}` });
+  return {
+    ok: true,
+    pid: primaryPid,
+    message: showRes.out,
+    vdisplayClosed: vdispCleanup.closed,
+    ...(vdispCleanup.closed ? { vdisplayClosedPids: vdispCleanup.pids } : {}),
+  };
 }
 
 async function cdpEval(port, expression, timeoutMs = 8000) {
@@ -1461,6 +1505,7 @@ async function migrateSandboxIfNeeded() {
 
   st.updatedAt = new Date().toISOString();
   writeJson(STATE, st);
+  removeVdisplayLease(DISPLAY_ENSURE_LEASE_KEY);
   log(`sandbox migrated to (${st.originX},${st.originY})`);
 }
 

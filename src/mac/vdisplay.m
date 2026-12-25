@@ -85,18 +85,96 @@ static void clearParkedForPid(pid_t pid) {
     unlink([parkedMarkerPathForPid(pid) UTF8String]);
 }
 
+static NSString *guardDirPath(void) {
+    return [NSString stringWithFormat:@"/tmp/quiet-win-guard-%u", (unsigned)getuid()];
+}
+
+static NSString *vdisplayLeaseDirPath(void) {
+    return [guardDirPath() stringByAppendingPathComponent:@"vdisplay-leases"];
+}
+
 static NSString *launchLeasePathForBundle(NSString *bundleId) {
     if (!bundleId.length) return nil;
     NSString *safe = [bundleId stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-    return [NSString stringWithFormat:@"/tmp/quiet-win-guard-%u/%@.json", (unsigned)getuid(), safe];
+    return [NSString stringWithFormat:@"%@/%@.json", guardDirPath(), safe];
 }
 
 static NSString *actionShieldPath(void) {
-    return [NSString stringWithFormat:@"/tmp/quiet-win-guard-%u/cdp-action-shield.json", (unsigned)getuid()];
+    return [NSString stringWithFormat:@"%@/cdp-action-shield.json", guardDirPath()];
+}
+
+static NSString *quietStatePath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@".pi/agent/quietchrome/state.json"];
+}
+
+static NSString *confinedAppsPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@".pi/agent/quietchrome/confined-apps.json"];
 }
 
 static int64_t currentEpochMs(void) {
     return (int64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+}
+
+static BOOL pidIsAlive(pid_t pid) {
+    if (pid <= 0) return NO;
+    return kill(pid, 0) == 0 || errno == EPERM;
+}
+
+static BOOL hasLiveVdisplayLeaseFile(int64_t nowMs) {
+    NSString *dir = vdisplayLeaseDirPath();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
+    if (!names.count) return NO;
+    BOOL foundLive = NO;
+    for (NSString *name in names) {
+        if (![name hasSuffix:@".json"]) continue;
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        NSData *data = [NSData dataWithContentsOfFile:full];
+        if (!data) {
+            unlink([full UTF8String]);
+            continue;
+        }
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            unlink([full UTF8String]);
+            continue;
+        }
+        int64_t expiresAtMs = [obj[@"expiresAtMs"] longLongValue];
+        pid_t ownerPid = (pid_t)[obj[@"pid"] intValue];
+        if (expiresAtMs <= nowMs || (ownerPid > 0 && !pidIsAlive(ownerPid))) {
+            unlink([full UTF8String]);
+            continue;
+        }
+        foundLive = YES;
+    }
+    return foundLive;
+}
+
+static BOOL hasAnyActiveLaunchLease(int64_t nowMs) {
+    NSString *dir = guardDirPath();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *name in names) {
+        if (![name hasSuffix:@".json"]) continue;
+        if ([name isEqualToString:@"cdp-action-shield.json"] || [name hasPrefix:@"host-guard-"]) continue;
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        NSData *data = [NSData dataWithContentsOfFile:full];
+        if (!data) continue;
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) continue;
+        int64_t untilMs = [obj[@"suppressRecallUntilMs"] longLongValue];
+        if (untilMs > nowMs) return YES;
+        unlink([full UTF8String]);
+    }
+    return NO;
+}
+
+static BOOL hasAnyActiveActionShield(int64_t nowMs) {
+    NSData *data = [NSData dataWithContentsOfFile:actionShieldPath()];
+    if (!data) return NO;
+    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return NO;
+    return [obj[@"untilMs"] longLongValue] > nowMs;
 }
 
 static BOOL isSwitcherBundleId(NSString *bundle) {
@@ -326,7 +404,119 @@ static BOOL isCocoaPointInDockZone(NSPoint cocoaPt, CGDirectDisplayID vDid) {
     return NO;
 }
 
-static void recallAppWindowsFromVirtual(NSRunningApplication *app, CGDirectDisplayID vDid, NSString *reason) {
+static BOOL appHasAnyWindowOnVirtual(pid_t pid, CGDirectDisplayID vDid) {
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!rawList) return NO;
+    NSArray *list = CFBridgingRelease(rawList);
+    for (NSDictionary *w in list) {
+        NSNumber *owner = w[(NSString *)kCGWindowOwnerPID];
+        if (!owner || owner.intValue != pid) continue;
+        NSNumber *layer = w[(NSString *)kCGWindowLayer];
+        if (!layer || layer.intValue != 0) continue;
+        NSNumber *alpha = w[(NSString *)kCGWindowAlpha];
+        if (alpha && alpha.doubleValue <= 0.05) continue;
+        NSDictionary *bd = w[(NSString *)kCGWindowBounds];
+        if (!bd) continue;
+        CGRect r = CGRectMake([bd[@"X"] doubleValue], [bd[@"Y"] doubleValue], [bd[@"Width"] doubleValue], [bd[@"Height"] doubleValue]);
+        if (r.size.width < 120 || r.size.height < 80) continue;
+        CGRect vBounds = CGDisplayBounds(vDid);
+        if (!CGRectIsEmpty(vBounds)) {
+            CGRect inter = CGRectIntersection(vBounds, r);
+            if (!CGRectIsNull(inter) && inter.size.width > 20 && inter.size.height > 20) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static BOOL isPidInConfinedOrSandboxOrHostGuard(pid_t pid, int64_t nowMs, int64_t idleMs) {
+    if (pid <= 0) return NO;
+    // 1. confined-apps.json
+    NSData *appsData = [NSData dataWithContentsOfFile:confinedAppsPath()];
+    if (appsData) {
+        NSDictionary *apps = [NSJSONSerialization JSONObjectWithData:appsData options:0 error:nil];
+        if ([apps isKindOfClass:[NSDictionary class]]) {
+            for (NSString *k in apps) {
+                NSDictionary *info = apps[k];
+                pid_t entryPid = (pid_t)[k intValue];
+                if (entryPid <= 0 && [info isKindOfClass:[NSDictionary class]] && [info[@"ownerPids"] isKindOfClass:[NSArray class]]) {
+                    NSArray *owners = info[@"ownerPids"];
+                    if (owners.count > 0) entryPid = (pid_t)[owners[0] intValue];
+                }
+                if (entryPid == pid) return YES;
+            }
+        }
+    }
+    // 2. state.json sandbox chrome
+    NSData *stData = [NSData dataWithContentsOfFile:quietStatePath()];
+    if (stData) {
+        NSDictionary *st = [NSJSONSerialization JSONObjectWithData:stData options:0 error:nil];
+        if ([st isKindOfClass:[NSDictionary class]] && (pid_t)[st[@"chromePid"] intValue] == pid) {
+            return YES;
+        }
+    }
+    // 3. host-guard-*.json (only while active within idleMs and holding agentWids)
+    NSString *dir = guardDirPath();
+    NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *name in names) {
+        if (![name hasPrefix:@"host-guard-"] || ![name hasSuffix:@".json"]) continue;
+        NSData *hd = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:name]];
+        if (!hd) continue;
+        NSDictionary *cfg = [NSJSONSerialization JSONObjectWithData:hd options:0 error:nil];
+        if (![cfg isKindOfClass:[NSDictionary class]]) continue;
+        if ((pid_t)[cfg[@"pid"] intValue] != pid) continue;
+        NSArray *wids = cfg[@"agentWids"];
+        int64_t updatedAtMs = [cfg[@"updatedAtMs"] longLongValue];
+        if ([wids isKindOfClass:[NSArray class]] && wids.count > 0 &&
+            (idleMs <= 0 || (nowMs - updatedAtMs) <= idleMs)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL isPidManagedByQuietSystem(pid_t pid, NSString *bundleId, int64_t nowMs, int64_t idleMs) {
+    if (isParkedForPid(pid)) return YES;
+    if (hasActiveLaunchLeaseForBundle(bundleId)) return YES;
+    if (hasActiveActionShield(pid, bundleId)) return YES;
+    return isPidInConfinedOrSandboxOrHostGuard(pid, nowMs, idleMs);
+}
+
+static BOOL hasActiveManagedWindowOnVirtual(CGDirectDisplayID vDid) {
+    // 1. Live unpaused confined apps with a window still on vDid
+    NSData *appsData = [NSData dataWithContentsOfFile:confinedAppsPath()];
+    if (appsData) {
+        NSDictionary *apps = [NSJSONSerialization JSONObjectWithData:appsData options:0 error:nil];
+        if ([apps isKindOfClass:[NSDictionary class]]) {
+            for (NSString *k in apps) {
+                NSDictionary *info = apps[k];
+                pid_t entryPid = (pid_t)[k intValue];
+                if (entryPid <= 0 && [info isKindOfClass:[NSDictionary class]] && [info[@"ownerPids"] isKindOfClass:[NSArray class]]) {
+                    NSArray *owners = info[@"ownerPids"];
+                    if (owners.count > 0) entryPid = (pid_t)[owners[0] intValue];
+                }
+                if (entryPid > 0 && pidIsAlive(entryPid) && !isPausedForPid(entryPid) && appHasAnyWindowOnVirtual(entryPid, vDid)) {
+                    return YES;
+                }
+            }
+        }
+    }
+    // 2. Live unpaused sandbox Chrome with a window still on vDid
+    NSData *stData = [NSData dataWithContentsOfFile:quietStatePath()];
+    if (stData) {
+        NSDictionary *st = [NSJSONSerialization JSONObjectWithData:stData options:0 error:nil];
+        if ([st isKindOfClass:[NSDictionary class]] && ![st[@"mode"] isEqualToString:@"offscreen-sandbox"]) {
+            pid_t chromePid = (pid_t)[st[@"chromePid"] intValue];
+            if (chromePid > 0 && pidIsAlive(chromePid) && !isPausedForPid(chromePid) && appHasAnyWindowOnVirtual(chromePid, vDid)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void recallAppWindowsFromVirtualWithOptions(NSRunningApplication *app, CGDirectDisplayID vDid, NSString *reason, BOOL raiseToTop, BOOL writePause) {
     if (!app) return;
     pid_t pid = app.processIdentifier;
     if (pid <= 0 || pid == getpid()) return;
@@ -336,11 +526,13 @@ static void recallAppWindowsFromVirtual(NSRunningApplication *app, CGDirectDispl
         [bundle isEqualToString:@"com.apple.UserNotificationCenter"]) {
         return;
     }
-    if (isParkedForPid(pid)) return;
-    if (!appHasWindowsStuckOnVirtual(pid, vDid)) return;
+    if (raiseToTop && isParkedForPid(pid)) return;
+    if (raiseToTop && !appHasWindowsStuckOnVirtual(pid, vDid)) return;
     if (!AXIsProcessTrusted()) return;
 
-    markPauseForPid(pid, reason);
+    if (writePause) {
+        markPauseForPid(pid, reason);
+    }
 
     CGRect vis = mainVisibleQuartzRect();
     CGFloat margin = 28.0;
@@ -349,8 +541,10 @@ static void recallAppWindowsFromVirtual(NSRunningApplication *app, CGDirectDispl
 
     AXUIElementRef appEl = AXUIElementCreateApplication(pid);
     if (!appEl) return;
-    AXUIElementSetAttributeValue(appEl, CFSTR("AXHidden"), kCFBooleanFalse);
-    if (app.isHidden) [app unhide];
+    if (raiseToTop) {
+        AXUIElementSetAttributeValue(appEl, CFSTR("AXHidden"), kCFBooleanFalse);
+        if (app.isHidden) [app unhide];
+    }
 
     CFTypeRef winsRef = NULL;
     int moved = 0;
@@ -372,17 +566,19 @@ static void recallAppWindowsFromVirtual(NSRunningApplication *app, CGDirectDispl
             BOOL okSz = AXValueGetValue((AXValueRef)szRef, kAXValueCGSizeType, &sz);
             CFRelease(ptRef);
             CFRelease(szRef);
-            if (!okPt || !okSz || sz.width < 150 || sz.height < 100) continue;
+            if (!okPt || !okSz || sz.width < 120 || sz.height < 80) continue;
 
             CGRect r = CGRectMake(pt.x, pt.y, sz.width, sz.height);
             if (!isRectOnVirtualOrOffPhysical(r, vDid)) continue;
 
-            CFTypeRef minRef = NULL;
-            if (AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute, &minRef) == kAXErrorSuccess && minRef) {
-                if (CFBooleanGetValue((CFBooleanRef)minRef)) {
-                    AXUIElementSetAttributeValue(w, kAXMinimizedAttribute, kCFBooleanFalse);
+            if (raiseToTop) {
+                CFTypeRef minRef = NULL;
+                if (AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute, &minRef) == kAXErrorSuccess && minRef) {
+                    if (CFBooleanGetValue((CFBooleanRef)minRef)) {
+                        AXUIElementSetAttributeValue(w, kAXMinimizedAttribute, kCFBooleanFalse);
+                    }
+                    CFRelease(minRef);
                 }
-                CFRelease(minRef);
             }
 
             CGSize targetSz = sz;
@@ -412,7 +608,7 @@ static void recallAppWindowsFromVirtual(NSRunningApplication *app, CGDirectDispl
                 CFRelease(newPt);
             }
         }
-        if (firstRaised) {
+        if (raiseToTop && firstRaised) {
             AXUIElementSetAttributeValue(firstRaised, kAXMainAttribute, kCFBooleanTrue);
             AXUIElementPerformAction(firstRaised, kAXRaiseAction);
         }
@@ -420,9 +616,62 @@ static void recallAppWindowsFromVirtual(NSRunningApplication *app, CGDirectDispl
     CFRelease(appEl);
 
     if (moved > 0) {
-        fprintf(stderr, "vdisplay: recalled %d window(s) of %s (pid=%d) to main screen (%s)\n",
+        fprintf(stderr, "vdisplay: %s %d window(s) of %s (pid=%d) to main screen (%s)\n",
+                raiseToTop ? "recalled" : "evacuated",
                 moved, [(app.localizedName ?: @"?") UTF8String], (int)pid, [reason UTF8String]);
+        fflush(stderr);
     }
+}
+
+static void recallAppWindowsFromVirtual(NSRunningApplication *app, CGDirectDisplayID vDid, NSString *reason) {
+    recallAppWindowsFromVirtualWithOptions(app, vDid, reason, YES, YES);
+}
+
+static void evacuateAllWindowsFromVirtual(CGDirectDisplayID vDid) {
+    if (!AXIsProcessTrusted()) return;
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!rawList) return;
+    NSArray *list = CFBridgingRelease(rawList);
+    NSMutableSet<NSNumber *> *pids = [NSMutableSet set];
+    for (NSDictionary *w in list) {
+        NSNumber *owner = w[(NSString *)kCGWindowOwnerPID];
+        if (!owner) continue;
+        pid_t pid = (pid_t)owner.intValue;
+        if (pid <= 0 || pid == getpid()) continue;
+        NSNumber *layer = w[(NSString *)kCGWindowLayer];
+        if (!layer || layer.intValue != 0) continue;
+        NSNumber *alpha = w[(NSString *)kCGWindowAlpha];
+        if (alpha && alpha.doubleValue <= 0.05) continue;
+        NSDictionary *bd = w[(NSString *)kCGWindowBounds];
+        if (!bd) continue;
+        CGRect r = CGRectMake([bd[@"X"] doubleValue], [bd[@"Y"] doubleValue], [bd[@"Width"] doubleValue], [bd[@"Height"] doubleValue]);
+        if (r.size.width < 120 || r.size.height < 80) continue;
+        if (isRectOnVirtualOrOffPhysical(r, vDid)) {
+            [pids addObject:@(pid)];
+        }
+    }
+    for (NSNumber *pidNum in pids) {
+        pid_t pid = (pid_t)pidNum.intValue;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!app || app.isTerminated) continue;
+        recallAppWindowsFromVirtualWithOptions(app, vDid, @"vdisplay teardown silent evacuation", NO, NO);
+    }
+}
+
+static void postAppKitWakeEvent(NSApplication *nsApp) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [nsApp stop:nil];
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                           location:NSZeroPoint
+                                      modifierFlags:0
+                                          timestamp:0
+                                       windowNumber:0
+                                            context:nil
+                                            subtype:0
+                                              data1:0
+                                              data2:0];
+        [nsApp postEvent:wake atStart:YES];
+    });
 }
 
 int main(int argc, const char **argv) {
@@ -431,6 +680,17 @@ int main(int argc, const char **argv) {
         double HZ = 60.0;
         int originX = INT32_MIN, originY = INT32_MIN;
         unsigned int serialNum = 3;
+        int idleSec = 210;
+        int graceSec = 10;
+        NSDictionary *env = [[NSProcessInfo processInfo] environment];
+        if (env[@"QUIET_VDISPLAY_IDLE_SEC"]) {
+            int parsed = [env[@"QUIET_VDISPLAY_IDLE_SEC"] intValue];
+            if (parsed >= 0) idleSec = parsed;
+        }
+        if (env[@"QUIET_VDISPLAY_GRACE_SEC"]) {
+            int parsed = [env[@"QUIET_VDISPLAY_GRACE_SEC"] intValue];
+            if (parsed >= 1) graceSec = parsed;
+        }
         NSString *customName = nil;
 
         for (int i = 1; i < argc; i++) {
@@ -443,7 +703,11 @@ int main(int argc, const char **argv) {
             else if ([a isEqualToString:@"--y"] && next) { originY = next.intValue; i++; }
             else if ([a isEqualToString:@"--serial"] && next) { serialNum = (unsigned int)next.intValue; i++; }
             else if ([a isEqualToString:@"--name"] && next) { customName = next; i++; }
+            else if ([a isEqualToString:@"--idle-sec"] && next) { idleSec = MAX(0, next.intValue); i++; }
+            else if ([a isEqualToString:@"--grace-sec"] && next) { graceSec = MAX(1, next.intValue); i++; }
         }
+        int64_t idleMs = (int64_t)idleSec * 1000;
+        int64_t graceMs = (int64_t)graceSec * 1000;
 
         Class descC = NSClassFromString(@"CGVirtualDisplayDescriptor");
         Class dispC = NSClassFromString(@"CGVirtualDisplay");
@@ -513,6 +777,8 @@ int main(int argc, const char **argv) {
         printf("displayID=%u\n", did);
         printf("bounds=%.0f,%.0f %.0fx%.0f\n", b.origin.x, b.origin.y, b.size.width, b.size.height);
         printf("name=%s\n", [dispName UTF8String]);
+        printf("idleSec=%d\n", idleSec);
+        printf("graceSec=%d\n", graceSec);
         fflush(stdout);
 
         // Initialize prohibited AppKit AFTER virtual display is live (invisible in Dock/Cmd+Tab, 0% idle CPU)
@@ -563,6 +829,7 @@ int main(int argc, const char **argv) {
                         }
 
                         BOOL userSwitched = isGenuineUserSwitchGestureHID((CGDirectDisplayID)did, lastSwitcherAtMs);
+                        BOOL managed = isPidManagedByQuietSystem(pid, bundle, currentEpochMs(), idleMs);
                         if (hasActiveLaunchLeaseForBundle(bundle)) {
                             if (userSwitched) {
                                 clearLaunchLeaseForBundle(bundle);
@@ -575,14 +842,18 @@ int main(int argc, const char **argv) {
                                 restorePreviousUserFocusPid(lastUserFrontPid);
                                 return;
                             }
-                        } else if (app.launchDate && [[NSDate date] timeIntervalSinceDate:app.launchDate] < 4.5 && !userSwitched) {
+                        } else if (managed && app.launchDate && [[NSDate date] timeIntervalSinceDate:app.launchDate] < 4.5 && !userSwitched) {
                             restorePreviousUserFocusPid(lastUserFrontPid);
                             return;
-                        } else if (!userSwitched) {
-                            // Full-lifecycle gate: suppress background Qt/Electron/Chromium self-activation
+                        } else if (managed && !userSwitched) {
+                            // Full-lifecycle gate: suppress background Qt/Electron/Chromium self-activation ONLY for managed apps
                             restorePreviousUserFocusPid(lastUserFrontPid);
                             fprintf(stderr, "vdisplay: suppressed self-activation of %s (pid=%d); restored focus to pid=%d\n",
                                     [(app.localizedName ?: @"?") UTF8String], (int)pid, (int)lastUserFrontPid);
+                            return;
+                        } else if (!managed) {
+                            // Unmanaged user app (e.g. WPS Office) accidentally restored/opened on virtual display: rescue immediately!
+                            recallAppWindowsFromVirtual(app, (CGDirectDisplayID)did, @"vdisplay unmanaged app rescue");
                             return;
                         }
 
@@ -603,49 +874,64 @@ int main(int argc, const char **argv) {
             });
         }];
 
-        // Clean SIGTERM/SIGINT shutdown while running standard AppKit event loop (0% idle CPU + live Dock/activation events)
+        // Clean SIGTERM/SIGINT shutdown + idle watchdog auto-close (0% idle CPU + silent window evacuation)
+        __block int64_t lastActiveAtMs = currentEpochMs();
+        __block BOOL stopping = NO;
+        dispatch_source_t idleTimer = NULL;
+        if (idleSec > 0) {
+            double intervalSec = MIN(3.0, MAX(0.5, (double)graceSec / 4.0));
+            uint64_t intervalNs = (uint64_t)(intervalSec * (double)NSEC_PER_SEC);
+            idleTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(idleTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs), intervalNs, (uint64_t)(250 * NSEC_PER_MSEC));
+            dispatch_source_set_event_handler(idleTimer, ^{
+                if (stopping) return;
+                int64_t nowMs = currentEpochMs();
+                BOOL busy = hasLiveVdisplayLeaseFile(nowMs) ||
+                            hasAnyActiveActionShield(nowMs) ||
+                            hasAnyActiveLaunchLease(nowMs) ||
+                            hasActiveManagedWindowOnVirtual((CGDirectDisplayID)did);
+                if (busy) {
+                    lastActiveAtMs = nowMs;
+                    return;
+                }
+                if ((nowMs - lastActiveAtMs) >= graceMs) {
+                    stopping = YES;
+                    fprintf(stderr, "vdisplay: auto-closing after %llds idle (no active leases or confined windows)\n",
+                            (long long)((nowMs - lastActiveAtMs) / 1000));
+                    fflush(stderr);
+                    postAppKitWakeEvent(nsApp);
+                }
+            });
+            dispatch_resume(idleTimer);
+        }
+
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);
         dispatch_source_t sigTerm = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(sigTerm, ^{
-            [nsApp stop:nil];
-            // Post a synthetic empty event so [nsApp run] exits immediately
-            NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                               location:NSZeroPoint
-                                          modifierFlags:0
-                                              timestamp:0
-                                           windowNumber:0
-                                                context:nil
-                                                subtype:0
-                                                  data1:0
-                                                  data2:0];
-            [nsApp postEvent:wake atStart:YES];
+            stopping = YES;
+            postAppKitWakeEvent(nsApp);
         });
         dispatch_resume(sigTerm);
 
         dispatch_source_t sigInt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(sigInt, ^{
-            [nsApp stop:nil];
-            NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                               location:NSZeroPoint
-                                          modifierFlags:0
-                                              timestamp:0
-                                           windowNumber:0
-                                                context:nil
-                                                subtype:0
-                                                  data1:0
-                                                  data2:0];
-            [nsApp postEvent:wake atStart:YES];
+            stopping = YES;
+            postAppKitWakeEvent(nsApp);
         });
         dispatch_resume(sigInt);
 
         [nsApp run];
 
+        if (idleTimer) dispatch_source_cancel(idleTimer);
         dispatch_source_cancel(sigTerm);
         dispatch_source_cancel(sigInt);
         if (dockMon) [NSEvent removeMonitor:dockMon];
         if (activateObs) [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:activateObs];
+        // Unconditionally rescue any windows still stranded on the virtual display silently (zero focus theft!)
+        evacuateAllWindowsFromVirtual((CGDirectDisplayID)did);
         fprintf(stderr, "vdisplay: stopping (display %u destroyed)\n", did);
+        fflush(stderr);
         // Keep strong ref to disp until right before exit
         (void)disp;
     }
