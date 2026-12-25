@@ -18,7 +18,7 @@ import { createConnection } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { writeActionShieldLease } from "./platform.mjs";
+import { connectWs, writeActionShieldLease } from "./platform.mjs";
 
 const IS_MAC = process.platform === "darwin";
 const IS_WIN = process.platform === "win32";
@@ -176,46 +176,88 @@ export function normalizeBrowserId(raw) {
 /**
  * Lightweight single-shot CDP WebSocket JSON-RPC helper for Windows host-browser queries/eval
  * (compatible with both classic --remote-debugging-port and Chrome 136+ DevToolsActivePort WS).
+ * Uses the zero-dependency RFC 6455 client from `platform.mjs` for Node >= 18 compatibility.
  */
-async function cdpWsSession(wsUrl, fn, timeoutMs = 8000) {
-  if (typeof WebSocket === "undefined") {
-    throw new Error("Global WebSocket unavailable in this Node runtime (requires Node >= 22)");
-  }
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
-    const pending = new Map();
-    let seq = 0;
-    let settled = false;
+export async function cdpWsSession(wsUrl, fn, timeoutMs = 8000) {
+  const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 8000;
+  let ws = null;
+  const pending = new Map();
+  let seq = 0;
+  let settled = false;
+  let closed = false;
+  let didOpen = false;
+  let timer = null;
 
-    const timer = setTimeout(() => {
+  const rejectAllPending = (err) => {
+    for (const { rej } of pending.values()) {
+      rej(err);
+    }
+    pending.clear();
+  };
+
+  return new Promise((resolve, reject) => {
+    const finishOk = (value) => {
       if (settled) return;
       settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      rejectAllPending(new Error("Host CDP session completed"));
       try {
-        ws.close();
+        ws?.close();
       } catch {}
-      reject(new Error(`Host CDP session timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      try {
-        ws.close();
-      } catch {}
+      resolve(value);
     };
+
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      rejectAllPending(err);
+      try {
+        ws?.close();
+      } catch {}
+      reject(err);
+    };
+
+    timer = setTimeout(() => {
+      finishErr(new Error(`Host CDP session timed out after ${effectiveTimeout}ms`));
+    }, effectiveTimeout);
+    timer.unref?.();
 
     const sendCmd = (method, params = {}, sessionId = null) =>
       new Promise((res, rej) => {
+        if (settled || closed || !ws || !ws.open || ws.closed) {
+          rej(new Error("Host CDP WebSocket is closed"));
+          return;
+        }
         const id = ++seq;
         pending.set(id, { res, rej });
         const payload = { id, method, params };
         if (sessionId) payload.sessionId = sessionId;
-        ws.send(JSON.stringify(payload));
+        try {
+          ws.send(JSON.stringify(payload));
+        } catch (err) {
+          pending.delete(id);
+          rej(err);
+        }
       });
 
-    ws.addEventListener("message", (ev) => {
+    try {
+      ws = connectWs(wsUrl, { timeoutMs: effectiveTimeout });
+    } catch (err) {
+      finishErr(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    ws.on("message", (raw) => {
       let msg;
       try {
-        msg = JSON.parse(String(ev.data || ""));
+        msg = JSON.parse(String(raw || ""));
       } catch {
         return;
       }
@@ -227,29 +269,26 @@ async function cdpWsSession(wsUrl, fn, timeoutMs = 8000) {
       }
     });
 
-    ws.addEventListener("error", () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error("Host CDP WebSocket connection failed"));
-    });
-
-    ws.addEventListener("open", async () => {
-      try {
-        const out = await fn(sendCmd);
-        if (!settled) {
-          settled = true;
-          cleanup();
-          resolve(out);
-        }
-      } catch (e) {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(e);
-        }
+    ws.on("close", () => {
+      closed = true;
+      const err = new Error("Host CDP WebSocket closed");
+      rejectAllPending(err);
+      // Pre-handshake failures reject through ws.ready with the specific handshake/timeout error.
+      if (didOpen && !settled) {
+        finishErr(err);
       }
     });
+
+    ws.ready
+      .then(async () => {
+        didOpen = true;
+        if (settled || closed) return;
+        const out = await fn(sendCmd);
+        finishOk(out);
+      })
+      .catch((err) => {
+        finishErr(err instanceof Error ? err : new Error(String(err)));
+      });
   });
 }
 
