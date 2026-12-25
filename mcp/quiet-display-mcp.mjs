@@ -23,6 +23,7 @@ import {
   IS_WIN,
   QWIN,
   PLUGIN_ROOT,
+  PLUGIN_VERSION,
   resolveBrowserInfo,
   pidAlive,
   terminateProcess,
@@ -1690,7 +1691,7 @@ if (cliCmd && ["start", "status", "stop", "check", "confine", "release", "launch
           result: {
             protocolVersion: pv,
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "quiet-display", version: "2.2.0" },
+            serverInfo: { name: "quiet-display", version: PLUGIN_VERSION },
             instructions:
               "Manages the mouse-safe isolation area (macOS CGVirtualDisplay or Windows offscreen sandbox), invisible headful Chrome, and background confinement for any GUI app.",
           },

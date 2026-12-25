@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import {
   IS_WIN,
   PLUGIN_ROOT,
+  PLUGIN_VERSION,
   resolveBrowserInfo,
   terminateProcess,
   connectWs,
@@ -4415,7 +4416,7 @@ rl.on("line", async (line) => {
           result: {
             protocolVersion,
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "quiet-browser", version: "2.1.0" },
+            serverInfo: { name: "quiet-browser", version: PLUGIN_VERSION },
             instructions:
               "Drives a real Chrome. Loop: navigate -> snapshot -> click/type on @refs -> snapshot again. Refs expire after each snapshot.",
           },
