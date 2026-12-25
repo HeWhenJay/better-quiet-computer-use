@@ -14,3 +14,4 @@
 *.entitlements text eol=lf
 *.manifest text eol=lf
 *.ps1 text eol=crlf
+*.cmd text eol=crlf

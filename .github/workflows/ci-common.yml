@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(mcp/*.mjs cli/*.mjs sdk/ts/*.mjs)
+          files=(mcp/*.mjs cli/*.mjs sdk/ts/*.mjs tests/*.test.mjs)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::No *.mjs files found."
             exit 1
@@ -48,6 +48,18 @@ jobs:
             echo "[check] node --check $f"
             node --check "$f"
           done
+
+      - name: Run unit tests (node --test)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(tests/*.test.mjs)
+          if [ "${#tests[@]}" -eq 0 ]; then
+            echo "::error::No tests/*.test.mjs files found."
+            exit 1
+          fi
+          node --test "${tests[@]}"
 
       - name: Check shell script syntax (sh -n / bash -n)
         shell: bash
@@ -124,12 +136,42 @@ jobs:
           pyproject = pathlib.Path("sdk/python/pyproject.toml").read_text(encoding="utf-8")
           m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
           py_ver = m.group(1) if m else ""
-          if not (plugin_ver == ts_ver == py_ver):
-              errors.append(
-                  f"Version mismatch: plugin.json={plugin_ver}, sdk/ts/package.json={ts_ver}, sdk/python/pyproject.toml={py_ver}"
-              )
+
+          manifest = pathlib.Path("src/win/Common/app.manifest").read_text(encoding="utf-8")
+          m_manifest = re.search(r'<assemblyIdentity[^>]*\bversion="([^"]+)"', manifest)
+          manifest_ver = m_manifest.group(1) if m_manifest else ""
+
+          quiet_mac = pathlib.Path("src/mac/QuietMac.swift").read_text(encoding="utf-8")
+          m_mac = re.search(r'"serverInfo"\s*:\s*\["name"\s*:\s*"quiet-mac",\s*"version"\s*:\s*"([^"]+)"\]', quiet_mac)
+          mac_ver = m_mac.group(1) if m_mac else ""
+
+          gemini_mac = pathlib.Path("src/mac/GeminiDesktopMCP.swift").read_text(encoding="utf-8")
+          m_gemini = re.search(r'"serverInfo"\s*:\s*\["name"\s*:\s*"gemini-desktop",\s*"version"\s*:\s*"([^"]+)"\]', gemini_mac)
+          gemini_ver = m_gemini.group(1) if m_gemini else ""
+
+          quiet_win = pathlib.Path("src/win/DesktopMcp/QuietWinMcpMain.cs").read_text(encoding="utf-8")
+          m_win = re.search(r'new\s+McpStdioServer\(\s*"quiet-win",\s*"([^"]+)"', quiet_win)
+          win_ver = m_win.group(1) if m_win else ""
+
+          expected_manifest = f"{plugin_ver}.0"
+          checks = {
+              "plugin.json": (plugin_ver, plugin_ver),
+              "sdk/ts/package.json": (ts_ver, plugin_ver),
+              "sdk/python/pyproject.toml": (py_ver, plugin_ver),
+              "src/win/Common/app.manifest": (manifest_ver, expected_manifest),
+              "src/mac/QuietMac.swift": (mac_ver, plugin_ver),
+              "src/mac/GeminiDesktopMCP.swift": (gemini_ver, plugin_ver),
+              "src/win/DesktopMcp/QuietWinMcpMain.cs": (win_ver, plugin_ver),
+          }
+          mismatches = [
+              f"{name}={actual!r} (expected {expected!r})"
+              for name, (actual, expected) in checks.items()
+              if actual != expected
+          ]
+          if mismatches:
+              errors.append("Version mismatch: " + ", ".join(mismatches))
           else:
-              print(f"[ok] version alignment: {plugin_ver}")
+              print(f"[ok] version alignment: {plugin_ver} (manifest: {expected_manifest})")
 
           if errors:
               for err in errors:
@@ -137,7 +179,7 @@ jobs:
               sys.exit(1)
           PY
 
-      - name: Check line endings (LF for code/docs, CRLF for *.ps1)
+      - name: Check line endings (LF for code/docs, CRLF for *.ps1/*.cmd)
         shell: bash
         run: |
           python3 - <<'PY'
@@ -150,7 +192,7 @@ jobs:
               ".yml", ".yaml", ".toml", ".py", ".ts", ".entitlements", ".manifest",
           }
           lf_names = {"quiet-cli"}
-          crlf_exts = {".ps1"}
+          crlf_exts = {".ps1", ".cmd"}
 
           raw = subprocess.check_output(["git", "ls-files", "-z"])
           files = [p.decode("utf-8") for p in raw.split(b"\0") if p]
