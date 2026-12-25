@@ -1,0 +1,97 @@
+name: CI macOS
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/mac/**"
+      - "scripts/build.sh"
+      - "scripts/install.sh"
+      - "mcp/**"
+      - ".github/workflows/ci-macos.yml"
+  pull_request:
+    paths:
+      - "src/mac/**"
+      - "scripts/build.sh"
+      - "scripts/install.sh"
+      - "mcp/**"
+      - ".github/workflows/ci-macos.yml"
+  workflow_dispatch: {}
+
+# Note: Because this workflow uses `paths:` filtering to save macOS runner minutes,
+# do NOT mark it directly as a Required Status Check on `main` (docs-only or
+# Windows-only PRs would stay pending). Require `Cross-platform quick checks` instead.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: Build macOS binaries
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Show macOS toolchain info
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          swiftc --version
+          clang --version
+
+      - name: Build all macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build.sh
+
+      - name: Verify macOS build outputs and portability
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries=(
+            "bin/quiet-mac"
+            "bin/quiet-cursor"
+            "bin/quietwin"
+            "bin/gemini-desktop-mcp"
+            "bin/vdisplay"
+            "bin/quiet-vm"
+          )
+          for bin in "${binaries[@]}"; do
+            if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+              echo "::error::Missing or non-executable binary: $bin"
+              exit 1
+            fi
+            file "$bin"
+            ls -lh "$bin"
+            libs="$(otool -L "$bin")"
+            if printf '%s\n' "$libs" | grep -E '(/opt/homebrew/|/usr/local/|/Users/)'; then
+              echo "::error::Non-portable dynamic library linkage detected in $bin"
+              exit 1
+            fi
+          done
+          ./bin/quietwin | grep -q "usage: quietwin"
+
+      - name: Verify bin/quiet-vm code signature and entitlements
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign -dv --verbose=2 bin/quiet-vm 2>&1
+          codesign --verify --strict --verbose=2 bin/quiet-vm 2>&1
+          entitlements="$(codesign -d --entitlements - bin/quiet-vm 2>&1)"
+          echo "$entitlements"
+          if ! printf '%s\n' "$entitlements" | grep -q "com.apple.security.virtualization"; then
+            echo "::error::bin/quiet-vm is missing com.apple.security.virtualization entitlement."
+            exit 1
+          fi

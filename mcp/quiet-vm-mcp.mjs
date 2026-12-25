@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { cpus, homedir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { PLUGIN_VERSION } from "./platform.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = dirname(__dirname);
@@ -667,7 +668,7 @@ rl.on("line", async (line) => {
           result: {
             protocolVersion,
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "quiet-vm", version: "1.1.0" },
+            serverInfo: { name: "quiet-vm", version: PLUGIN_VERSION },
             instructions:
               "Cross-platform lazy on-demand VM/Sandbox strong-isolation MCP (macOS Apple Virtualization.framework + Lume; Windows WSL2 + Windows Sandbox + Hyper-V). Default OFF for normal tasks; call vm_assess_risk and ask the user before isolating high-risk tasks.",
           },

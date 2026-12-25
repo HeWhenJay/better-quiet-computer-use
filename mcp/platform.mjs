@@ -19,6 +19,14 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export const IS_WIN = process.platform === "win32";
 export const PLUGIN_ROOT = dirname(__dirname);
+export const PLUGIN_VERSION = (() => {
+  try {
+    const raw = JSON.parse(readFileSync(join(PLUGIN_ROOT, "plugin.json"), "utf8"));
+    const v = String(raw?.version || "").trim();
+    if (v) return v;
+  } catch {}
+  return "2.3.0";
+})();
 export const BIN_DIR = join(PLUGIN_ROOT, "bin");
 export const QWIN = join(BIN_DIR, IS_WIN ? "quietwin.exe" : "quietwin");
 
@@ -883,9 +891,11 @@ class Rfc6455WebSocket {
   close() {
     if (this.closed) return;
     if (!this.open) this._rejectReady(new Error("websocket closed"));
-    try {
-      this._frame(0x8, Buffer.alloc(0));
-    } catch {}
+    if (this.open) {
+      try {
+        this._frame(0x8, Buffer.alloc(0));
+      } catch {}
+    }
     this.closed = true;
     this.open = false;
     this._clearTimer();
@@ -895,6 +905,7 @@ class Rfc6455WebSocket {
     try {
       this.sock.destroy();
     } catch {}
+    this._emit("close");
   }
 
   _emit(event, arg) {
@@ -930,6 +941,14 @@ class Rfc6455WebSocket {
       this.buf = this.buf.subarray(idx + 4);
       if (!/^HTTP\/1\.1 101/.test(head)) {
         return this._fail(new Error(`websocket handshake failed: ${head.split("\r\n")[0]}`));
+      }
+      const acceptMatch = head.match(/\r\nsec-websocket-accept\s*:\s*([^\r\n]+)/i);
+      const expectedAccept = crypto
+        .createHash("sha1")
+        .update(this.key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      if (!acceptMatch || acceptMatch[1].trim() !== expectedAccept) {
+        return this._fail(new Error("websocket handshake failed: invalid Sec-WebSocket-Accept"));
       }
       this.open = true;
       this._clearTimer();

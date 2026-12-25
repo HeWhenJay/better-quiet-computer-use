@@ -1,0 +1,82 @@
+name: CI Windows
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/win/**"
+      - "scripts/build.ps1"
+      - "scripts/install.ps1"
+      - "mcp/**"
+      - ".github/workflows/ci-windows.yml"
+  pull_request:
+    paths:
+      - "src/win/**"
+      - "scripts/build.ps1"
+      - "scripts/install.ps1"
+      - "mcp/**"
+      - ".github/workflows/ci-windows.yml"
+  workflow_dispatch: {}
+
+# Note: Because this workflow uses `paths:` filtering, do NOT mark it directly
+# as a Required Status Check on `main` (docs-only or macOS-only PRs would stay
+# pending). Require `Cross-platform quick checks` instead.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows binaries
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Parse-check PowerShell scripts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Get-ChildItem -Path "scripts" -Filter "*.ps1" | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $msg = ($errors | ForEach-Object { "{0}:{1} {2}" -f $_.Extent.StartLineNumber, $_.Extent.StartColumnNumber, $_.Message }) -join "; "
+              throw "PowerShell syntax error in $($_.Name): $msg"
+            }
+            Write-Host ("[ok] ps1 parse: {0}" -f $_.Name)
+          }
+
+      - name: Build all Windows binaries
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Target all
+
+      - name: Verify Windows build outputs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outputs = @(
+            "bin\quietwin.exe",
+            "bin\quiet-win.exe",
+            "bin\quiet-cursor.exe"
+          )
+          foreach ($out in $outputs) {
+            if (-not (Test-Path -LiteralPath $out -PathType Leaf)) {
+              throw "Missing build output: $out"
+            }
+            $item = Get-Item -LiteralPath $out
+            if ($item.Length -le 0) {
+              throw "Empty build output: $out"
+            }
+            $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host ("[ok] {0} ({1} bytes) sha256={2}" -f $out, $item.Length, $hash)
+          }

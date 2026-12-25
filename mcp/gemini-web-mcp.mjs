@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import {
   IS_WIN,
   PLUGIN_ROOT,
+  PLUGIN_VERSION,
   BIN_DIR,
   resolveBrowserInfo,
   terminateProcess,
@@ -714,7 +715,7 @@ class DesktopFallbackClient {
       {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "gemini-web-fallback-bridge", version: "1.0.0" },
+        clientInfo: { name: "gemini-web-fallback-bridge", version: PLUGIN_VERSION },
       },
       15000
     );
@@ -1902,7 +1903,7 @@ rl.on("line", async (line) => {
         result: {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "gemini-web", version: "1.0.0" },
+          serverInfo: { name: "gemini-web", version: PLUGIN_VERSION },
         },
       });
       return;

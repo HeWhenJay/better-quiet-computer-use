@@ -1850,7 +1850,7 @@ func handleLine(_ line: String) {
         writeLine(["jsonrpc": "2.0", "id": id, "result": [
             "protocolVersion": protocolVersion,
             "capabilities": ["tools": ["listChanged": false]],
-            "serverInfo": ["name": "gemini-desktop", "version": "1.0.0"],
+            "serverInfo": ["name": "gemini-desktop", "version": "2.3.0"],
             "instructions": "Zero-intrusion native macOS Gemini.app (com.google.GeminiMacOS) MCP server. Encapsulates Chat/Task modes, Auto/Hydrogen/Neon/Carbon models, Low/Medium/High thinking intensity, Remote Browser (Cloud Computer), Deep Research, Canvas, Image/Video/Music generation, Screen Sharing, Attachments, Scheduled Actions, Gems, Mini Chat, Antigravity toggle, and lossless Markdown reply reading without stealing focus.",
         ]])
     case "ping":
