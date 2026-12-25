@@ -22,17 +22,70 @@ export class McpStdioClient {
     this.rl = null;
     this.nextId = 0;
     this.pending = new Map();
+    this.stderrBuf = "";
+    this._exitFallbackTimer = null;
     this.readyPromise = null;
   }
 
+  _rejectAllPending(err) {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  _handleProcEnd(code, signal) {
+    if (this._exitFallbackTimer) {
+      clearTimeout(this._exitFallbackTimer);
+      this._exitFallbackTimer = null;
+    }
+    if (this.rl) {
+      try {
+        this.rl.close();
+      } catch {}
+      this.rl = null;
+    }
+    this.proc = null;
+    const detail = this.stderrBuf.trim();
+    const err = new Error(
+      `MCP server exited unexpectedly (code=${code ?? "null"}, signal=${signal || "none"})${detail ? `: ${detail}` : ""}`
+    );
+    this._rejectAllPending(err);
+  }
+
   async start() {
-    if (this.proc && !this.proc.killed) return;
-    this.proc = spawn(this.command, this.args, {
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) return;
+    this.stderrBuf = "";
+    const proc = spawn(this.command, this.args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...(this.env || {}) },
       windowsHide: true,
     });
-    this.rl = createInterface({ input: this.proc.stdout });
+    this.proc = proc;
+    this.rl = createInterface({ input: proc.stdout });
+    proc.stderr?.on("data", (d) => {
+      this.stderrBuf = (this.stderrBuf + d.toString()).slice(-4096);
+    });
+    proc.stdin?.on("error", () => {});
+    proc.on("error", (err) => {
+      if (this.proc === proc) this.proc = null;
+      this._rejectAllPending(err);
+    });
+    proc.on("close", (code, signal) => {
+      if (this.proc === proc || this.pending.size > 0) {
+        this._handleProcEnd(code, signal);
+      }
+    });
+    proc.on("exit", (code, signal) => {
+      if (this._exitFallbackTimer || this.proc !== proc) return;
+      this._exitFallbackTimer = setTimeout(() => {
+        if (this.proc === proc || this.pending.size > 0) {
+          this._handleProcEnd(code, signal);
+        }
+      }, 50);
+      this._exitFallbackTimer.unref?.();
+    });
     this.rl.on("line", (line) => {
       const s = line.trim();
       if (!s) return;
@@ -43,34 +96,37 @@ export class McpStdioClient {
         return;
       }
       if (msg.id !== undefined && this.pending.has(msg.id)) {
-        const { resolve: res, reject: rej } = this.pending.get(msg.id);
+        const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);
-        if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
-        else res(msg.result);
+        clearTimeout(entry.timer);
+        if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else entry.resolve(msg.result);
       }
     });
     await this.request("initialize", { protocolVersion: "2025-11-25" });
   }
 
   async request(method, params = {}, timeoutMs = 25000) {
-    if (!this.proc || this.proc.killed) await this.start();
+    if (!this.proc || this.proc.killed || this.proc.exitCode !== null) await this.start();
     const id = ++this.nextId;
     return new Promise((res, rej) => {
+      if (!this.proc || this.proc.killed || this.proc.exitCode !== null) {
+        rej(new Error(`MCP server is not running: ${method}`));
+        return;
+      }
       const timer = setTimeout(() => {
         this.pending.delete(id);
         rej(new Error(`MCP request timed out after ${timeoutMs}ms: ${method}`));
       }, timeoutMs);
-      this.pending.set(id, {
-        resolve: (v) => {
-          clearTimeout(timer);
-          res(v);
-        },
-        reject: (e) => {
-          clearTimeout(timer);
-          rej(e);
-        },
-      });
-      this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      timer.unref?.();
+      this.pending.set(id, { resolve: res, reject: rej, timer });
+      try {
+        this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        rej(err);
+      }
     });
   }
 
@@ -90,6 +146,11 @@ export class McpStdioClient {
   }
 
   close() {
+    if (this._exitFallbackTimer) {
+      clearTimeout(this._exitFallbackTimer);
+      this._exitFallbackTimer = null;
+    }
+    this._rejectAllPending(new Error("MCP client closed"));
     if (this.rl) {
       try {
         this.rl.close();
@@ -102,7 +163,6 @@ export class McpStdioClient {
       } catch {}
       this.proc = null;
     }
-    this.pending.clear();
   }
 }
 
@@ -145,7 +205,14 @@ export class Computer {
           GEMINI_WEB_QUIET: "1",
           GEMINI_WEB_DESKTOP_FALLBACK: IS_WIN ? "0" : "1",
         }),
-      gemini: () => new McpStdioClient(join(this.root, "bin", "gemini-desktop-mcp")),
+      gemini: () =>
+        IS_WIN
+          ? nodeEntry("gemini-web-mcp.mjs", {
+              GEMINI_WEB_BROWSER_MODE: "host-first",
+              GEMINI_WEB_QUIET: "1",
+              GEMINI_WEB_DESKTOP_FALLBACK: "0",
+            })
+          : new McpStdioClient(join(this.root, "bin", "gemini-desktop-mcp")),
     };
     if (!map[key]) throw new Error(`Unknown server '${key}'`);
     const c = map[key]();

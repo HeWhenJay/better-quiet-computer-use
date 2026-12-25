@@ -12,7 +12,10 @@ from __future__ import annotations
 import json
 import os
 import platform
+import queue
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -24,11 +27,48 @@ class QuietError(RuntimeError):
 class McpStdioClient:
     """Persistent stdio JSON-RPC 2.0 client for a single local MCP server."""
 
-    def __init__(self, command: List[str], env: Optional[Dict[str, str]] = None) -> None:
+    def __init__(
+        self,
+        command: List[str],
+        env: Optional[Dict[str, str]] = None,
+        timeout: float = 30.0,
+    ) -> None:
         self.command = command
         self.env = env
+        self._timeout = float(timeout)
         self._proc: Optional[subprocess.Popen[str]] = None
         self._next_id = 0
+        self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._stderr_buf: List[str] = []
+        self._reader: Optional[threading.Thread] = None
+        self._stderr_reader: Optional[threading.Thread] = None
+
+    @staticmethod
+    def _pump_stdout(stream: Any, out_queue: "queue.Queue[Optional[str]]") -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                out_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            out_queue.put(None)
+
+    @staticmethod
+    def _pump_stderr(stream: Any, buf: List[str]) -> None:
+        total = 0
+        try:
+            for line in iter(stream.readline, ""):
+                buf.append(line)
+                total += len(line)
+                while total > 4096 and buf:
+                    total -= len(buf.pop(0))
+        except Exception:
+            pass
+
+    def _stderr_text(self) -> str:
+        if self._stderr_reader is not None:
+            self._stderr_reader.join(timeout=0.1)
+        return "".join(self._stderr_buf).strip()
 
     def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -47,37 +87,90 @@ class McpStdioClient:
         }
         if platform.system() == "Windows":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        self._proc = subprocess.Popen(self.command, **popen_kwargs)
-        self._request("initialize", {"protocolVersion": "2025-11-25"})
+        proc = subprocess.Popen(self.command, **popen_kwargs)
+        lines_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        stderr_buf: List[str] = []
+        self._proc = proc
+        self._lines = lines_q
+        self._stderr_buf = stderr_buf
+        self._reader = threading.Thread(
+            target=self._pump_stdout,
+            args=(proc.stdout, lines_q),
+            daemon=True,
+        )
+        self._stderr_reader = threading.Thread(
+            target=self._pump_stderr,
+            args=(proc.stderr, stderr_buf),
+            daemon=True,
+        )
+        self._reader.start()
+        self._stderr_reader.start()
+        self._request("initialize", {"protocolVersion": "2025-11-25"}, timeout=self._timeout)
 
-    def _request(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _request(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
         if self._proc is None or self._proc.poll() is not None:
             self.start()
-        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        assert self._proc is not None and self._proc.stdin is not None
+        effective_timeout = self._timeout if timeout is None else float(timeout)
+        deadline = time.monotonic() + effective_timeout
+        lines_q = self._lines
         self._next_id += 1
         req_id = self._next_id
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
-        self._proc.stdin.write(json.dumps(payload) + "\n")
-        self._proc.stdin.flush()
+        try:
+            self._proc.stdin.write(json.dumps(payload) + "\n")
+            self._proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            err = self._stderr_text()
+            self.close()
+            raise QuietError(f"MCP server write failed ({self.command}): {err or exc}") from exc
+
         while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                err = self._proc.stderr.read() if self._proc.stderr else ""
-                raise QuietError(f"MCP server exited unexpectedly ({self.command}): {err.strip()}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.close()
+                raise QuietError(
+                    f"MCP request timed out after {effective_timeout}s ({method}, {self.command})"
+                )
+            try:
+                line = lines_q.get(timeout=remaining)
+            except queue.Empty as exc:
+                self.close()
+                raise QuietError(
+                    f"MCP request timed out after {effective_timeout}s ({method}, {self.command})"
+                ) from exc
+
+            if line is None:
+                err = self._stderr_text()
+                self.close()
+                raise QuietError(f"MCP server exited unexpectedly ({self.command}): {err}")
             line = line.strip()
             if not line:
                 continue
-            msg = json.loads(line)
-            if msg.get("id") == req_id:
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == req_id:
                 if "error" in msg:
                     raise QuietError(str(msg["error"]))
                 return msg.get("result", {})
 
-    def list_tools(self) -> List[Dict[str, Any]]:
-        return self._request("tools/list", {}).get("tools", [])
+    def list_tools(self, timeout: Optional[float] = None) -> List[Dict[str, Any]]:
+        return self._request("tools/list", {}, timeout=timeout).get("tools", [])
 
-    def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> str:
-        res = self._request("tools/call", {"name": name, "arguments": arguments or {}})
+    def call_tool(
+        self,
+        name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> str:
+        res = self._request("tools/call", {"name": name, "arguments": arguments or {}}, timeout=timeout)
         parts = [c.get("text", "") for c in res.get("content", []) if c.get("type") == "text"]
         joined = "\n".join(parts)
         if res.get("isError"):
@@ -85,16 +178,43 @@ class McpStdioClient:
         return joined
 
     def close(self) -> None:
-        if self._proc is not None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=2)
-            except Exception:
+        proc = self._proc
+        reader = self._reader
+        stderr_reader = self._stderr_reader
+        self._proc = None
+        self._reader = None
+        self._stderr_reader = None
+        if proc is not None:
+            # Close stdin first (no reader thread holds its lock), then terminate the child
+            # BEFORE closing stdout/stderr so daemon readline() threads never deadlock on I/O locks.
+            if proc.stdin is not None:
                 try:
-                    self._proc.kill()
+                    proc.stdin.close()
                 except Exception:
                     pass
-            self._proc = None
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+            if reader is not None:
+                reader.join(timeout=0.3)
+            if stderr_reader is not None:
+                stderr_reader.join(timeout=0.3)
+            if proc.stdout is not None and (reader is None or not reader.is_alive()):
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if proc.stderr is not None and (stderr_reader is None or not stderr_reader.is_alive()):
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
 
 
 class Computer:

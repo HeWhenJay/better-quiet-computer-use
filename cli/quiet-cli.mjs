@@ -97,24 +97,48 @@ export async function invokeMcpOnce(serverName, method, params = {}, { timeoutMs
     const rl = createInterface({ input: child.stdout });
     const pending = new Map();
     let stderrBuf = "";
-    child.stderr.on("data", (d) => {
-      stderrBuf += d.toString();
-    });
+    let settled = false;
+    let exitFallbackTimer = null;
 
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGTERM");
-      } catch {}
-      reject(new Error(`MCP call timed out after ${timeoutMs}ms (${spec.name} ${method})`));
-    }, timeoutMs);
+    const clearTimers = () => {
+      clearTimeout(timer);
+      if (exitFallbackTimer) {
+        clearTimeout(exitFallbackTimer);
+        exitFallbackTimer = null;
+      }
+    };
 
     const cleanup = () => {
-      clearTimeout(timer);
+      clearTimers();
       rl.close();
       try {
         child.kill("SIGTERM");
       } catch {}
     };
+
+    const finishOk = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise(value);
+    };
+
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      finishErr(new Error(`MCP call timed out after ${timeoutMs}ms (${spec.name} ${method})`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stderr.on("data", (d) => {
+      stderrBuf += d.toString();
+    });
+    child.stdin.on("error", () => {});
 
     rl.on("line", (line) => {
       const s = line.trim();
@@ -132,30 +156,57 @@ export async function invokeMcpOnce(serverName, method, params = {}, { timeoutMs
       }
     });
 
+    const handleChildEnd = (code, signal) => {
+      if (settled) return;
+      const detail = stderrBuf.trim();
+      finishErr(
+        new Error(
+          `MCP server exited unexpectedly (${spec.name}, code=${code ?? "null"}, signal=${signal || "none"})${detail ? `\nstderr: ${detail}` : ""}`
+        )
+      );
+    };
+
     child.on("error", (err) => {
-      cleanup();
-      reject(err);
+      finishErr(err);
+    });
+    child.on("close", (code, signal) => {
+      handleChildEnd(code, signal);
+    });
+    child.on("exit", (code, signal) => {
+      if (settled || exitFallbackTimer) return;
+      exitFallbackTimer = setTimeout(() => handleChildEnd(code, signal), 50);
+      exitFallbackTimer.unref?.();
     });
 
     const sendReq = (id, m, p) =>
-      new Promise((res) => {
+      new Promise((res, rej) => {
+        if (settled) {
+          rej(new Error(`MCP call already settled (${spec.name})`));
+          return;
+        }
         pending.set(id, res);
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: m, params: p }) + "\n");
+        try {
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: m, params: p }) + "\n");
+        } catch (err) {
+          pending.delete(id);
+          rej(err);
+        }
       });
 
     (async () => {
       try {
         await sendReq(1, "initialize", { protocolVersion: "2025-11-25" });
         const resp = await sendReq(2, method, params);
-        cleanup();
         if (resp.error) {
-          reject(new Error(resp.error.message || JSON.stringify(resp.error)));
+          finishErr(new Error(resp.error.message || JSON.stringify(resp.error)));
         } else {
-          resolvePromise(resp.result);
+          finishOk(resp.result);
         }
       } catch (e) {
-        cleanup();
-        reject(new Error(`${e.message}${stderrBuf ? `\nstderr: ${stderrBuf.trim()}` : ""}`));
+        if (!settled) {
+          const detail = stderrBuf.trim();
+          finishErr(new Error(`${e.message}${detail ? `\nstderr: ${detail}` : ""}`));
+        }
       }
     })();
   });
@@ -229,7 +280,7 @@ function usage() {
   console.log(`quiet-cli — Unified CLI for quiet-computer-use
 
 Usage:
-  quiet-cli tools [desktop|display|browser|vm|gemini]
+  quiet-cli tools [desktop|display|browser|vm|gemini-web|gemini]
   quiet-cli call <server> <tool> ['{"arg":"value"}']
   quiet-cli apps
   quiet-cli windows <pid>
@@ -256,7 +307,7 @@ async function main() {
   if (cmd === "export-config") {
     const tIdx = argv.indexOf("--target");
     const target = tIdx >= 0 && argv[tIdx + 1] ? argv[tIdx + 1] : "mcp";
-    const withGemini = argv.includes("--with-gemini") || existsSync("/Applications/Gemini.app");
+    const withGemini = IS_MAC && (argv.includes("--with-gemini") || existsSync("/Applications/Gemini.app"));
     const withVm = !argv.includes("--no-vm");
     console.log(buildExportConfig(target, { withGemini, withVm }));
     return;
