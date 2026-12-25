@@ -942,6 +942,14 @@ class Rfc6455WebSocket {
       if (!/^HTTP\/1\.1 101/.test(head)) {
         return this._fail(new Error(`websocket handshake failed: ${head.split("\r\n")[0]}`));
       }
+      const acceptMatch = head.match(/\r\nsec-websocket-accept\s*:\s*([^\r\n]+)/i);
+      const expectedAccept = crypto
+        .createHash("sha1")
+        .update(this.key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        .digest("base64");
+      if (!acceptMatch || acceptMatch[1].trim() !== expectedAccept) {
+        return this._fail(new Error("websocket handshake failed: invalid Sec-WebSocket-Accept"));
+      }
       this.open = true;
       this._clearTimer();
       this._resolveReady(this);
