@@ -287,6 +287,45 @@ describe("platform.mjs connectWs (RFC 6455)", () => {
     }
   });
 
+  it("rejects ready on invalid or missing Sec-WebSocket-Accept header", async () => {
+    const mockBad = await startMockWsServer({
+      onHandshake(sock) {
+        sock.write(
+          "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: invalid-accept-value==\r\n\r\n"
+        );
+        return false;
+      },
+    });
+    const wsBad = connectWs(mockBad.url, { timeoutMs: 3000 });
+    try {
+      await assert.rejects(() => wsBad.ready, /invalid Sec-WebSocket-Accept/);
+    } finally {
+      wsBad.close();
+      await mockBad.close();
+    }
+
+    const mockMissing = await startMockWsServer({
+      onHandshake(sock) {
+        sock.write(
+          "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n\r\n"
+        );
+        return false;
+      },
+    });
+    const wsMissing = connectWs(mockMissing.url, { timeoutMs: 3000 });
+    try {
+      await assert.rejects(() => wsMissing.ready, /invalid Sec-WebSocket-Accept/);
+    } finally {
+      wsMissing.close();
+      await mockMissing.close();
+    }
+  });
+
   it("rejects ready on handshake timeout without hanging", async () => {
     const mock = await startMockWsServer({
       onHandshake() {
