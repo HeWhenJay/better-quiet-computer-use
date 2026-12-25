@@ -1133,8 +1133,29 @@ final class HostFocusGuardDaemon {
         return false
     }
 
+    private func isVirtualDisplayStillPresent(_ area: CGRect) -> Bool {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(32, &ids, &count) == .success, count > 0 else { return false }
+        let mainId = CGMainDisplayID()
+        for i in 0..<Int(count) {
+            if ids[i] == mainId { continue }
+            let b = CGDisplayBounds(ids[i])
+            if !b.intersection(area).isNull && b.intersection(area).width >= 100 && b.intersection(area).height >= 100 {
+                return true
+            }
+        }
+        return false
+    }
+
     private func confineAgentWidsIfNeeded(_ pid: pid_t) {
         guard let area = vdisplayRect, !agentWids.isEmpty, pid > 0 else { return }
+        if !isVirtualDisplayStillPresent(area) {
+            vdisplayRect = nil
+            agentWids.removeAll()
+            out("guard-host detected virtual display closed; cleared stale vdisplayRect")
+            return
+        }
         _ = moveWindowsByIds(pid, wids: agentWids, area: area)
     }
 
@@ -1327,7 +1348,7 @@ final class HostFocusGuardDaemon {
                 }
             }
 
-            if !inShield && (now - lastActivityAtMs) > idleExitMs {
+            if !inShield && ((now - lastActivityAtMs) > idleExitMs || (agentWids.isEmpty && (now - lastActivityAtMs) > 15_000)) {
                 out("guard-host idle timeout reached, exiting cleanly")
                 break
             }

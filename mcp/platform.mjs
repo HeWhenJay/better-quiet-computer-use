@@ -7,7 +7,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
@@ -305,6 +305,276 @@ export function writeHostGuardConfig({
   } catch {
     return false;
   }
+}
+
+export const VDISPLAY_DEFAULT_IDLE_SEC = (() => {
+  const raw = process.env.QUIET_VDISPLAY_IDLE_SEC;
+  if (raw === undefined || raw === "") return 210;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 210;
+})();
+
+export const VDISPLAY_DEFAULT_GRACE_SEC = (() => {
+  const raw = process.env.QUIET_VDISPLAY_GRACE_SEC;
+  if (raw === undefined || raw === "") return 10;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? n : 10;
+})();
+
+export function guardDirPath() {
+  if (IS_WIN) {
+    return join(tmpdir(), `quiet-win-guard-${getNormalizedUserName()}`);
+  }
+  return `/tmp/quiet-win-guard-${UID_NUM}`;
+}
+
+export function vdisplayLeaseDir() {
+  return join(guardDirPath(), "vdisplay-leases");
+}
+
+export function vdisplayLeasePath(key) {
+  const safe = String(key || "default").replace(/[^a-zA-Z0-9._-]/g, "_");
+  return join(vdisplayLeaseDir(), `${safe}.json`);
+}
+
+function atomicWriteJson(targetPath, data) {
+  const dir = dirname(targetPath);
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true, mode: IS_WIN ? undefined : 0o700 });
+  }
+  const now = Date.now();
+  const payload = JSON.stringify(data);
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${now}`;
+  writeFileSync(tmpPath, payload, { encoding: "utf8", mode: IS_WIN ? undefined : 0o600 });
+  try {
+    renameSync(tmpPath, targetPath);
+  } catch {
+    writeFileSync(targetPath, payload, "utf8");
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {}
+  }
+  if (!IS_WIN) {
+    try {
+      chmodSync(targetPath, 0o600);
+    } catch {}
+  }
+}
+
+/**
+ * 写入/续期 macOS `vdisplay` 活跃使用租约（每持有方独立文件，避免多 MCP 并发写覆盖）。
+ * 注意：由于 MCP 进程通常随宿主长期常驻，租约必须依赖滑动 `expiresAtMs` 判断活跃度。
+ */
+export function writeVdisplayLease({
+  key = `proc-${process.pid}`,
+  kind = "generic",
+  ttlMs = Math.max(5000, (VDISPLAY_DEFAULT_IDLE_SEC || 210) * 1000),
+  pid = process.pid,
+  targetPid = 0,
+  reason = "active_use",
+} = {}) {
+  if (IS_WIN) return false;
+  try {
+    const now = Date.now();
+    const clampedTtl = Math.max(2000, Math.min(86400 * 1000, Number(ttlMs) || 210000));
+    atomicWriteJson(vdisplayLeasePath(key), {
+      version: 1,
+      key: String(key || "default"),
+      kind: String(kind || "generic"),
+      pid: Number(pid) > 0 ? Number(pid) : 0,
+      targetPid: Number(targetPid) > 0 ? Number(targetPid) : 0,
+      reason: String(reason || "active_use"),
+      updatedAtMs: now,
+      expiresAtMs: now + clampedTtl,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function removeVdisplayLease(key) {
+  if (IS_WIN || !key) return false;
+  try {
+    rmSync(vdisplayLeasePath(key), { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function listLiveVdisplayLeases({ prune = true } = {}) {
+  if (IS_WIN) return [];
+  const dir = vdisplayLeaseDir();
+  if (!existsSync(dir)) return [];
+  const now = Date.now();
+  const live = [];
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const full = join(dir, name);
+    try {
+      const obj = JSON.parse(readFileSync(full, "utf8"));
+      const expiresAtMs = Number(obj?.expiresAtMs || 0);
+      const ownerPid = Number(obj?.pid || 0);
+      const expired = !(expiresAtMs > now);
+      const ownerDead = ownerPid > 0 && !pidAlive(ownerPid);
+      if (expired || ownerDead) {
+        if (prune) {
+          try { rmSync(full, { force: true }); } catch {}
+        }
+        continue;
+      }
+      live.push(obj);
+    } catch {
+      if (prune) {
+        try { rmSync(full, { force: true }); } catch {}
+      }
+    }
+  }
+  return live;
+}
+
+export function clearAllVdisplayLeases() {
+  if (IS_WIN) return;
+  const dir = vdisplayLeaseDir();
+  if (!existsSync(dir)) return;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.endsWith(".json")) {
+        try { rmSync(join(dir, name), { force: true }); } catch {}
+      }
+    }
+  } catch {}
+}
+
+export function findRunningVdisplayPids() {
+  if (IS_WIN) return [];
+  try {
+    const out = execFileSync("/usr/bin/pgrep", ["-x", "vdisplay"], {
+      timeout: 2500,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!out) return [];
+    const pids = [];
+    for (const line of out.split(/\r?\n/)) {
+      const pid = Number(line.trim());
+      if (!pid || !pidAlive(pid)) continue;
+      try {
+        const comm = execFileSync("/bin/ps", ["-p", String(pid), "-o", "command="], {
+          timeout: 1500,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (/(^|\/)vdisplay(\s|$)/.test(comm)) pids.push(pid);
+      } catch {
+        pids.push(pid);
+      }
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
+export function hasActiveVdisplayConsumers() {
+  if (IS_WIN) return false;
+  const now = Date.now();
+  // 1. Live sliding leases from quiet-browser / quiet-display / gemini-desktop
+  if (listLiveVdisplayLeases({ prune: true }).length > 0) return true;
+
+  // 2. Active CDP action shield
+  try {
+    const sp = actionShieldPath();
+    if (existsSync(sp)) {
+      const shield = JSON.parse(readFileSync(sp, "utf8"));
+      if (Number(shield?.untilMs || 0) > now) return true;
+    }
+  } catch {}
+
+  // 3. Active launch/restart guard lease (excluding host-guard-*.json and cdp-action-shield.json)
+  const gdir = guardDirPath();
+  if (existsSync(gdir)) {
+    try {
+      for (const name of readdirSync(gdir)) {
+        if (!name.endsWith(".json")) continue;
+        if (name === "cdp-action-shield.json" || name.startsWith("host-guard-")) continue;
+        try {
+          const obj = JSON.parse(readFileSync(join(gdir, name), "utf8"));
+          if (Number(obj?.suppressRecallUntilMs || 0) > now) return true;
+        } catch {}
+      }
+    } catch {}
+  }
+
+  const stateDir = join(homedir(), ".pi", "agent", "quietchrome");
+  // 4. Live unpaused confined apps
+  try {
+    const appsPath = join(stateDir, "confined-apps.json");
+    if (existsSync(appsPath)) {
+      const apps = JSON.parse(readFileSync(appsPath, "utf8"));
+      for (const [k, info] of Object.entries(apps || {})) {
+        const pid = Number(k) > 0 ? Number(k) : Number(info?.ownerPids?.[0] || 0);
+        if (pid > 0 && pidAlive(pid) && !existsSync(`/tmp/quiet-win-pause-${UID_NUM}-${pid}`)) {
+          return true;
+        }
+      }
+    }
+  } catch {}
+
+  // 5. Live unpaused sandbox browser
+  try {
+    const stPath = join(stateDir, "state.json");
+    if (existsSync(stPath)) {
+      const st = JSON.parse(readFileSync(stPath, "utf8"));
+      const chromePid = Number(st?.chromePid || 0);
+      if (
+        st?.mode !== "offscreen-sandbox" &&
+        chromePid > 0 &&
+        pidAlive(chromePid) &&
+        !existsSync(`/tmp/quiet-win-pause-${UID_NUM}-${chromePid}`)
+      ) {
+        return true;
+      }
+    }
+  } catch {}
+
+  return false;
+}
+
+/**
+ * 若当前已没有任何活跃的虚拟屏使用方（租约、护盾、未召回的隔离 App / 沙盒浏览器），
+ * 向所有残留 `vdisplay` 发送 SIGTERM，由 `vdisplay` 在销毁前静默疏散滞留窗口并退出。
+ */
+export async function maybeStopIdleVdisplay({ reason = "idle", graceMs = 900 } = {}) {
+  if (IS_WIN) return { closed: false, pids: [] };
+  if (hasActiveVdisplayConsumers()) return { closed: false, pids: [] };
+  const pids = findRunningVdisplayPids();
+  if (!pids.length) return { closed: false, pids: [] };
+  const closed = [];
+  for (const pid of pids) {
+    try {
+      process.kill(pid, "SIGTERM");
+      closed.push(pid);
+    } catch {}
+  }
+  if (closed.length && graceMs > 0) {
+    const deadline = Date.now() + graceMs;
+    while (Date.now() < deadline) {
+      if (closed.every((p) => !pidAlive(p))) break;
+      await sleep(80);
+    }
+  }
+  if (closed.length) {
+    console.error(`[quiet-vdisplay] requested auto-close for pid(s) ${closed.join(",")} (${reason})`);
+  }
+  return { closed: closed.length > 0, pids: closed };
 }
 
 export function cursorBinaryPath(rootDir = PLUGIN_ROOT) {

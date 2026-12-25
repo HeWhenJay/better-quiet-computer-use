@@ -347,8 +347,45 @@ func findQuietVirtualDisplayBounds() -> CGRect? {
     return fallback
 }
 
+func geminiVdisplayLeasePath() -> String {
+    return "/tmp/quiet-win-guard-\(getuid())/vdisplay-leases/gemini-desktop-\(getpid()).json"
+}
+
+func touchGeminiVdisplayLease(targetPid: pid_t = 0, reason: String = "gemini_desktop") {
+    let dir = "/tmp/quiet-win-guard-\(getuid())/vdisplay-leases"
+    let fm = FileManager.default
+    try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    var idleSec: Int64 = 210
+    if let raw = ProcessInfo.processInfo.environment["QUIET_VDISPLAY_IDLE_SEC"], let n = Int64(raw), n >= 0 {
+        idleSec = n > 0 ? n : 210
+    }
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+    let payload: [String: Any] = [
+        "version": 1,
+        "key": "gemini-desktop-\(getpid())",
+        "kind": "gemini-desktop",
+        "pid": Int(getpid()),
+        "targetPid": Int(targetPid),
+        "reason": reason,
+        "updatedAtMs": nowMs,
+        "expiresAtMs": nowMs + max(5000, idleSec * 1000),
+    ]
+    let path = geminiVdisplayLeasePath()
+    if let data = try? JSONSerialization.data(withJSONObject: payload) {
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        chmod(path, 0o600)
+    }
+}
+
+func clearGeminiVdisplayLease() {
+    unlink(geminiVdisplayLeasePath())
+}
+
 func ensureVirtualDisplayAvailable() -> CGRect? {
-    if let vd = findQuietVirtualDisplayBounds() { return vd }
+    if let vd = findQuietVirtualDisplayBounds() {
+        touchGeminiVdisplayLease(reason: "gemini_reuse_vdisplay")
+        return vd
+    }
     guard let vdispBin = siblingBinaryPath("vdisplay") else { return nil }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: vdispBin)
@@ -361,6 +398,7 @@ func ensureVirtualDisplayAvailable() -> CGRect? {
     } catch {
         return nil
     }
+    touchGeminiVdisplayLease(reason: "gemini_spawn_vdisplay")
     let deadline = Date().addingTimeInterval(2.5)
     while Date() < deadline {
         usleep(100_000)
@@ -402,6 +440,7 @@ func moveAXWindow(_ win: AXUIElement, into vd: CGRect) -> Bool {
 
 func confineGeminiToVirtualDisplay(_ ctx: GeminiContext) -> (ok: Bool, moved: Bool, ctx: GeminiContext, note: String) {
     if isRectOnVirtualDisplay(ctx.winFrame) {
+        touchGeminiVdisplayLease(targetPid: ctx.pid, reason: "gemini_already_on_vdisplay")
         markGeminiParkedOnVirtual(ctx.pid)
         return (true, false, ctx, "already on virtual display")
     }
@@ -419,10 +458,12 @@ func confineGeminiToVirtualDisplay(_ ctx: GeminiContext) -> (ok: Bool, moved: Bo
         movedAny = moveAXWindow(ctx.winEl, into: vd)
     }
     if movedAny {
+        touchGeminiVdisplayLease(targetPid: ctx.pid, reason: "gemini_confined")
         markGeminiParkedOnVirtual(ctx.pid)
         let refreshed = resolveGeminiContext().ctx ?? ctx
         return (true, true, refreshed, "shielded Gemini onto QuietVirtualDisplay (\(Int(vd.minX)),\(Int(vd.minY)))")
     }
+    clearGeminiVdisplayLease()
     return (false, false, ctx, "failed to move Gemini window onto QuietVirtualDisplay")
 }
 
@@ -1732,6 +1773,7 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
             return jsonResult(["ok": res.ok, "action": "confine_virtual", "moved": res.moved, "note": res.note, "state": inspectGeminiState(res.ctx)], isError: !res.ok)
         }
         if act == "bring_to_main" || act == "release" || act == "main" {
+            clearGeminiVdisplayLease()
             if let qwin = quietwinBinaryPath() {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: qwin)

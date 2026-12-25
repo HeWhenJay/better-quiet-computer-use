@@ -36,6 +36,10 @@ import {
   hostGuardConfigPath,
   hostGuardPidPath,
   writeHostGuardConfig,
+  VDISPLAY_DEFAULT_IDLE_SEC,
+  writeVdisplayLease,
+  removeVdisplayLease,
+  maybeStopIdleVdisplay,
 } from "./platform.mjs";
 import {
   HOST_BROWSERS,
@@ -105,6 +109,20 @@ const PIP_ENABLED = !["0", "false", "off", "no"].includes(
 const HOST_AGENT_WINDOW = !["0", "false", "off", "no"].includes(
   String(process.env.QUIET_HOST_AGENT_WINDOW || "1").trim().toLowerCase()
 );
+const HOST_WINDOW_IDLE_MS = (() => {
+  const raw = process.env.QUIET_HOST_IDLE_SEC;
+  if (raw !== undefined && raw !== "") {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n === 0) return 0;
+    if (Number.isFinite(n) && n >= 2) return Math.round(n * 1000);
+  }
+  return 180 * 1000;
+})();
+const HOST_VDISPLAY_LEASE_TTL_MS = Math.max(
+  5000,
+  (VDISPLAY_DEFAULT_IDLE_SEC > 0 ? VDISPLAY_DEFAULT_IDLE_SEC : 210) * 1000
+);
+const HOST_VDISPLAY_LEASE_KEY = `host-browser-${process.pid}`;
 const QWIN_BIN = join(PLUGIN_ROOT, "bin", IS_WIN ? "quietwin.exe" : "quietwin");
 const VDISP_BIN = join(PLUGIN_ROOT, "bin", "vdisplay");
 
@@ -260,8 +278,58 @@ async function resolveHostProcessMeta(bid, spec, cdpPort = state.port) {
   return getHostBrowserMeta();
 }
 
+function refreshHostVdisplayLease(reason = "host_cdp_active") {
+  if (IS_WIN) return false;
+  if (state.attachedMode !== "host-cdp" && !state.hostVirtualArea) return false;
+  return writeVdisplayLease({
+    key: HOST_VDISPLAY_LEASE_KEY,
+    kind: "host-cdp",
+    ttlMs: HOST_VDISPLAY_LEASE_TTL_MS,
+    pid: process.pid,
+    targetPid: state.hostBrowserPid || 0,
+    reason,
+  });
+}
+
+function isHostVirtualAreaStillLive(area) {
+  if (!area || !existsSync(QWIN_BIN)) return false;
+  if (IS_WIN) return true;
+  try {
+    const raw = execFileSync(QWIN_BIN, ["screens"], {
+      timeout: 2500,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    const screens = JSON.parse(raw || "[]");
+    return screens.some(
+      (s) =>
+        s.isVirtual &&
+        Math.abs(Number(s.x) - Number(area.x)) <= 16 &&
+        Math.abs(Number(s.y) - Number(area.y)) <= 16 &&
+        Number(s.w) >= 200 &&
+        Number(s.h) >= 150
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function ensureHostVirtualArea() {
-  if (state.hostVirtualArea) return state.hostVirtualArea;
+  if (state.hostVirtualArea) {
+    const now = Date.now();
+    if (IS_WIN || now - state.hostVirtualAreaCheckedAtMs < 1500) {
+      refreshHostVdisplayLease("host_area_cached");
+      return state.hostVirtualArea;
+    }
+    if (isHostVirtualAreaStillLive(state.hostVirtualArea)) {
+      state.hostVirtualAreaCheckedAtMs = now;
+      refreshHostVdisplayLease("host_area_live");
+      return state.hostVirtualArea;
+    }
+    log("host-cdp: cached virtual display closed externally; recreating");
+    state.hostVirtualArea = null;
+    state.hostVirtualAreaCheckedAtMs = 0;
+  }
   let screens = [];
   if (existsSync(QWIN_BIN)) {
     try {
@@ -294,6 +362,7 @@ async function ensureHostVirtualArea() {
           w: 1920,
           h: 1080,
         };
+    state.hostVirtualAreaCheckedAtMs = Date.now();
     return state.hostVirtualArea;
   }
 
@@ -315,6 +384,8 @@ async function ensureHostVirtualArea() {
       } catch {}
     }
     state.hostVirtualArea = { x: vScreen.x, y: vScreen.y, w: vScreen.w, h: vScreen.h };
+    state.hostVirtualAreaCheckedAtMs = Date.now();
+    refreshHostVdisplayLease("host_area_reused");
     return state.hostVirtualArea;
   }
 
@@ -353,11 +424,137 @@ async function ensureHostVirtualArea() {
     });
     if (created && created.w >= 200) {
       state.hostVirtualArea = created;
+      state.hostVirtualAreaCheckedAtMs = Date.now();
+      refreshHostVdisplayLease("host_area_created");
       log(`host-cdp: created diagonal-safe virtual display at ${created.x},${created.y} ${created.w}x${created.h}`);
       return state.hostVirtualArea;
     }
   } catch {}
   return null;
+}
+
+function stopHostGuardIfUnused() {
+  const meta = getHostBrowserMeta();
+  if (!meta.bundleId && !meta.pid) return;
+  const bundleId = meta.bundleId || "com.google.Chrome";
+  const guardKey = meta.pid > 0 ? `${bundleId}.${meta.pid}` : bundleId;
+  writeHostGuardConfig({
+    bundleId: guardKey,
+    pid: meta.pid || 0,
+    vdisplay: null,
+    agentWids: [],
+    mergeWids: false,
+  });
+  const pidPath = hostGuardPidPath(guardKey);
+  try {
+    if (existsSync(pidPath)) {
+      const existingPid = Number(readFileSync(pidPath, "utf8").trim());
+      if (isPidAliveFast(existingPid)) {
+        try { process.kill(existingPid, "SIGTERM"); } catch {}
+      }
+      try { rmSync(pidPath, { force: true }); } catch {}
+    }
+  } catch {}
+}
+
+function clearHostIdleTimer() {
+  if (state.hostIdleTimer) {
+    clearTimeout(state.hostIdleTimer);
+    state.hostIdleTimer = null;
+  }
+}
+
+function scheduleHostIdleCleanup() {
+  clearHostIdleTimer();
+  if (HOST_WINDOW_IDLE_MS <= 0) return;
+  if (state.attachedMode !== "host-cdp") return;
+  if (
+    state.hostOwnedAgentTabs.size === 0 &&
+    state.hostAgentWids.size === 0 &&
+    !state.hostVirtualArea
+  ) {
+    return;
+  }
+  state.hostIdleTimer = setTimeout(() => {
+    state.hostIdleTimer = null;
+    if (state.inFlightToolCalls > 0) {
+      scheduleHostIdleCleanup();
+      return;
+    }
+    cleanupHostAgentSession({
+      reason: "host_idle_timeout",
+      closeTabs: true,
+      disconnectCdp: false,
+    }).catch((e) => log("host-idle cleanup error:", (e && e.message) || e));
+  }, HOST_WINDOW_IDLE_MS);
+  state.hostIdleTimer.unref?.();
+}
+
+async function cleanupHostAgentSession({
+  reason = "host_cleanup",
+  closeTabs = true,
+  disconnectCdp = false,
+} = {}) {
+  if (state.hostCleaningUp) return;
+  state.hostCleaningUp = true;
+  clearHostIdleTimer();
+  try {
+    if (closeTabs && state.cdp && state.attachedMode === "host-cdp" && state.hostOwnedAgentTabs.size > 0) {
+      for (const targetId of [...state.hostOwnedAgentTabs]) {
+        try {
+          const wInfo = await Promise.race([
+            state.cdp.send("Browser.getWindowForTarget", { targetId }),
+            sleep(800).then(() => null),
+          ]);
+          const winId = Number(wInfo?.windowId || 0);
+          if (winId > 0 && state.hostUserWindowIds.has(winId)) {
+            // Never close a tab inside the user's personal window
+            state.hostOwnedAgentTabs.delete(targetId);
+            continue;
+          }
+          await Promise.race([
+            state.cdp.send("Target.closeTarget", { targetId }),
+            sleep(1200),
+          ]);
+        } catch {}
+        state.hostOwnedAgentTabs.delete(targetId);
+        state.agentTabs.delete(targetId);
+        state.sessions.delete(targetId);
+        state.tabSnapshots.delete(targetId);
+        if (state.active === targetId) state.active = null;
+      }
+    }
+    if (disconnectCdp && state.cdp) {
+      try { state.cdp.ws.close(); } catch {}
+    }
+    state.hostAgentWindowIds.clear();
+    state.hostAgentWids.clear();
+    state.hostVirtualArea = null;
+    state.hostVirtualAreaCheckedAtMs = 0;
+    stopHostGuardIfUnused();
+    if (disconnectCdp) {
+      state.cdp = null;
+      state.port = null;
+      state.sessions.clear();
+      state.agentTabs.clear();
+      state.hostOwnedAgentTabs.clear();
+      state.hostUserWindowIds.clear();
+      state.hostBrowserPid = 0;
+      state.hostBrowserBundleId = "";
+      state.active = null;
+      state.attachedMode = "sandbox";
+      state.hostTarget = null;
+    }
+    removeVdisplayLease(HOST_VDISPLAY_LEASE_KEY);
+    if (!IS_WIN) {
+      const res = await maybeStopIdleVdisplay({ reason });
+      if (res.closed) {
+        log(`host-cdp: auto-closed idle vdisplay pid(s)=${res.pids.join(",")} (${reason})`);
+      }
+    }
+  } finally {
+    state.hostCleaningUp = false;
+  }
 }
 
 function syncHostGuard(extraWids = []) {
@@ -464,6 +661,8 @@ function armActionShield(reason = "cdp_action", durationMs = 2200) {
       bundleId: meta.bundleId || "com.google.Chrome",
       reason: `host_${reason}`,
     });
+    refreshHostVdisplayLease(`shield_${reason}`);
+    scheduleHostIdleCleanup();
     syncHostGuard();
   }
 }
@@ -634,10 +833,15 @@ const state = {
   hostTarget: null,
   explicitSandbox: false,
   agentTabs: new Set(),
+  hostOwnedAgentTabs: new Set(),
   expectNewTabUntilMs: 0,
   hostBrowserPid: 0,
   hostBrowserBundleId: "",
   hostVirtualArea: null,
+  hostVirtualAreaCheckedAtMs: 0,
+  hostIdleTimer: null,
+  hostCleaningUp: false,
+  inFlightToolCalls: 0,
   hostUserWindowIds: new Set(),
   hostAgentWindowIds: new Set(),
   hostAgentWids: new Set(),
@@ -883,6 +1087,9 @@ async function createHostAgentTab(cdp, url = "about:blank") {
       : { url, background: true };
   const { targetId } = await cdp.send("Target.createTarget", createParams);
   state.agentTabs.add(targetId);
+  state.hostOwnedAgentTabs.add(targetId);
+  refreshHostVdisplayLease("create_agent_tab");
+  scheduleHostIdleCleanup();
   if (HOST_AGENT_WINDOW) {
     await confineHostTargetWindow(cdp, targetId, beforeOsWids);
   }
@@ -896,6 +1103,7 @@ async function finishAttach(ws) {
   state.cdp = cdp;
   state.sessions.clear();
   state.agentTabs.clear();
+  state.hostOwnedAgentTabs.clear();
   state.hostUserWindowIds.clear();
   state.hostAgentWindowIds.clear();
   state.hostAgentWids.clear();
@@ -903,18 +1111,27 @@ async function finishAttach(ws) {
 
     cdp.on(async (msg) => {
       if (msg.method === "__closed") {
+        clearHostIdleTimer();
+        stopHostGuardIfUnused();
+        removeVdisplayLease(HOST_VDISPLAY_LEASE_KEY);
         state.cdp = null;
         state.port = null;
         state.sessions.clear();
         state.agentTabs.clear();
+        state.hostOwnedAgentTabs.clear();
         state.hostUserWindowIds.clear();
         state.hostAgentWindowIds.clear();
         state.hostAgentWids.clear();
+        state.hostVirtualArea = null;
+        state.hostVirtualAreaCheckedAtMs = 0;
         state.hostBrowserPid = 0;
         state.hostBrowserBundleId = "";
         state.active = null;
         state.attachedMode = "sandbox";
         state.hostTarget = null;
+        if (!IS_WIN) {
+          maybeStopIdleVdisplay({ reason: "cdp_closed" }).catch(() => {});
+        }
         return;
       }
       if (msg.method === "Target.targetCreated" || msg.method === "Target.targetInfoChanged") {
@@ -922,6 +1139,7 @@ async function finishAttach(ws) {
         if (t && isInternalModalDialogUrl(t.url)) {
           state.sessions.delete(t.targetId);
           state.agentTabs.delete(t.targetId);
+          state.hostOwnedAgentTabs.delete(t.targetId);
           if (state.active === t.targetId) state.active = null;
           dismissBuiltinBrowserDialogs().catch(() => {});
           return;
@@ -930,12 +1148,16 @@ async function finishAttach(ws) {
           const isCreated = msg.method === "Target.targetCreated";
           if (state.attachedMode === "host-cdp") {
             const openedByAgent = Boolean(t.openerId && state.agentTabs.has(t.openerId));
+            const openedByOwnedAgent = Boolean(t.openerId && state.hostOwnedAgentTabs.has(t.openerId));
             const hasForeignOpener = Boolean(t.openerId && !state.agentTabs.has(t.openerId));
             const shouldClaimNewTab =
               isCreated &&
               (openedByAgent || (!hasForeignOpener && Date.now() <= state.expectNewTabUntilMs));
             if (shouldClaimNewTab) {
               state.agentTabs.add(t.targetId);
+              if (openedByOwnedAgent || (!hasForeignOpener && Date.now() <= state.expectNewTabUntilMs)) {
+                state.hostOwnedAgentTabs.add(t.targetId);
+              }
               armActionShield("new_agent_tab", 2000);
               await attach(t.targetId, true);
               if (HOST_AGENT_WINDOW) {
@@ -955,6 +1177,7 @@ async function finishAttach(ws) {
         if (id) {
           state.sessions.delete(id);
           state.agentTabs.delete(id);
+          state.hostOwnedAgentTabs.delete(id);
           state.tabSnapshots.delete(id);
           if (state.active === id) state.active = null;
         }
@@ -3575,19 +3798,11 @@ async function callTool(name, args = {}) {
     const mode = String(args.mode || "sandbox").trim().toLowerCase();
     if (mode === "sandbox") {
       if (state.attachedMode === "host-cdp" && state.cdp) {
-        try {
-          state.cdp.ws.close();
-        } catch {}
-        state.cdp = null;
-        state.port = null;
-        state.sessions.clear();
-        state.agentTabs.clear();
-        state.hostUserWindowIds.clear();
-        state.hostAgentWindowIds.clear();
-        state.hostAgentWids.clear();
-        state.hostBrowserPid = 0;
-        state.hostBrowserBundleId = "";
-        state.active = null;
+        await cleanupHostAgentSession({
+          reason: "switch_to_sandbox",
+          closeTabs: true,
+          disconnectCdp: true,
+        });
       }
       state.explicitSandbox = true;
       state.attachedMode = "sandbox";
@@ -4107,7 +4322,15 @@ async function callTool(name, args = {}) {
         await state.cdp.send("Target.closeTarget", { targetId: t.targetId });
         state.sessions.delete(t.targetId);
         state.agentTabs.delete(t.targetId);
+        state.hostOwnedAgentTabs.delete(t.targetId);
         if (state.active === t.targetId) state.active = null;
+        if (state.attachedMode === "host-cdp" && state.hostOwnedAgentTabs.size === 0) {
+          await cleanupHostAgentSession({
+            reason: "last_agent_tab_closed",
+            closeTabs: false,
+            disconnectCdp: false,
+          });
+        }
         return text(`closed tab ${args.index}`);
       }
       throw new Error(`unknown action: ${action}`);
@@ -4119,23 +4342,13 @@ async function callTool(name, args = {}) {
     case "quit": {
       // Safety guard: never terminate user's everyday host browser on quit!
       if (state.attachedMode === "host-cdp" || state.attachedMode === "host-applescript") {
-        try {
-          state.cdp && state.cdp.ws.close();
-        } catch {}
-        state.cdp = null;
-        state.port = null;
-        state.sessions.clear();
-        state.agentTabs.clear();
-        state.hostUserWindowIds.clear();
-        state.hostAgentWindowIds.clear();
-        state.hostAgentWids.clear();
-        state.hostBrowserPid = 0;
-        state.hostBrowserBundleId = "";
-        state.active = null;
-        state.attachedMode = "sandbox";
-        state.hostTarget = null;
+        await cleanupHostAgentSession({
+          reason: "quit_host",
+          closeTabs: true,
+          disconnectCdp: true,
+        });
         state.explicitSandbox = false;
-        return text("detached from host everyday browser safely (browser left running)");
+        return text("detached from host everyday browser safely (agent offscreen tabs closed, browser left running)");
       }
       try {
         if (state.cdp) await state.cdp.send("Browser.close").catch(() => {});
@@ -4155,8 +4368,13 @@ async function callTool(name, args = {}) {
       state.proc = null;
       state.sessions.clear();
       state.agentTabs.clear();
+      state.hostOwnedAgentTabs.clear();
       state.active = null;
       state.explicitSandbox = false;
+      removeVdisplayLease(HOST_VDISPLAY_LEASE_KEY);
+      if (!IS_WIN) {
+        await maybeStopIdleVdisplay({ reason: "quit_sandbox" });
+      }
       return text("browser closed");
     }
     default:
@@ -4210,8 +4428,13 @@ rl.on("line", async (line) => {
         send({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
         return;
       case "tools/call": {
+        const toolName = params && params.name;
+        state.inFlightToolCalls += 1;
+        if (state.attachedMode === "host-cdp" && toolName !== "quit" && toolName !== "host_tabs") {
+          refreshHostVdisplayLease(`tool_${toolName}`);
+        }
         try {
-          const result = await callTool(params && params.name, (params && params.arguments) || {});
+          const result = await callTool(toolName, (params && params.arguments) || {});
           send({ jsonrpc: "2.0", id, result });
         } catch (e) {
           send({
@@ -4222,6 +4445,12 @@ rl.on("line", async (line) => {
               isError: true,
             },
           });
+        } finally {
+          state.inFlightToolCalls = Math.max(0, state.inFlightToolCalls - 1);
+          if (state.attachedMode === "host-cdp" && toolName !== "quit" && toolName !== "host_tabs") {
+            refreshHostVdisplayLease(`tool_done_${toolName}`);
+            scheduleHostIdleCleanup();
+          }
         }
         return;
       }
@@ -4243,10 +4472,32 @@ rl.on("line", async (line) => {
 });
 
 async function shutdown() {
+  clearHostIdleTimer();
+  if (state.attachedMode === "host-cdp") {
+    try {
+      await Promise.race([
+        cleanupHostAgentSession({
+          reason: "mcp_shutdown",
+          closeTabs: true,
+          disconnectCdp: true,
+        }),
+        sleep(2500),
+      ]);
+    } catch {}
+    removeVdisplayLease(HOST_VDISPLAY_LEASE_KEY);
+    if (!IS_WIN) {
+      await maybeStopIdleVdisplay({ reason: "mcp_shutdown_fallback" }).catch(() => {});
+    }
+    process.exit(0);
+  }
+  removeVdisplayLease(HOST_VDISPLAY_LEASE_KEY);
   // 静默模式下的 Chrome 是常驻的共享实例（虚拟屏 + 守护进程），
   // 这里绝不能 Browser.close / kill，否则下一条工具调用就得重建一整套。
   if (QUIET) {
     try { state.cdp && state.cdp.ws.close(); } catch {}
+    if (!IS_WIN) {
+      await maybeStopIdleVdisplay({ reason: "mcp_quiet_shutdown" }).catch(() => {});
+    }
     process.exit(0);
   }
   try {
@@ -4257,6 +4508,9 @@ async function shutdown() {
     state.cdp && state.cdp.ws.close();
   } catch {}
   if (state.proc) await terminateProcess(state.proc.pid);
+  if (!IS_WIN) {
+    await maybeStopIdleVdisplay({ reason: "mcp_shutdown" }).catch(() => {});
+  }
   process.exit(0);
 }
 
