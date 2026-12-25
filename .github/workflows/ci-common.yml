@@ -1,0 +1,259 @@
+name: CI Common
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch: {}
+
+# Keep this workflow WITHOUT `paths:` filtering so it can safely be marked as a
+# Required Status Check on `main` (unlike ci-macos.yml / ci-windows.yml).
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  common-checks:
+    name: Cross-platform quick checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JavaScript/ESM syntax (node --check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(mcp/*.mjs cli/*.mjs sdk/ts/*.mjs)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No *.mjs files found."
+            exit 1
+          fi
+          # Note: `node --check` only inspects its first positional argument, so loop per file.
+          for f in "${files[@]}"; do
+            echo "[check] node --check $f"
+            node --check "$f"
+          done
+
+      - name: Check shell script syntax (sh -n / bash -n)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for f in scripts/*.sh; do
+            echo "[check] bash -n $f"
+            bash -n "$f"
+          done
+          for f in mcp/run-node.sh cli/quiet-cli; do
+            if [ -f "$f" ]; then
+              echo "[check] sh -n $f"
+              sh -n "$f"
+            fi
+          done
+
+      - name: Check Python SDK syntax (ast.parse)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ast
+          import pathlib
+          import sys
+
+          files = sorted(pathlib.Path("sdk/python").rglob("*.py"))
+          if not files:
+              print("::error::No Python SDK files found.")
+              sys.exit(1)
+          for f in files:
+              print(f"[check] ast.parse {f}")
+              ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
+          PY
+
+      - name: Validate workflow YAML files
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby -ryaml -e '
+            Dir.glob(".github/workflows/*.{yml,yaml}").sort.each do |f|
+              data = YAML.safe_load(File.read(f), aliases: true)
+              raise "#{f}: expected mapping" unless data.is_a?(Hash) && data.key?("jobs")
+              puts "[ok] yaml: #{f}"
+            end
+          '
+
+      - name: Validate JSON files and version alignment
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          raw = subprocess.check_output(["git", "ls-files", "-z", "--", "*.json"])
+          files = [p.decode("utf-8") for p in raw.split(b"\0") if p]
+          if not files:
+              print("::error::No tracked JSON files found.")
+              sys.exit(1)
+
+          errors = []
+          for f in files:
+              try:
+                  json.loads(pathlib.Path(f).read_text(encoding="utf-8"))
+                  print(f"[ok] json: {f}")
+              except Exception as exc:
+                  errors.append(f"{f}: {exc}")
+
+          plugin_ver = json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))["version"]
+          ts_ver = json.loads(pathlib.Path("sdk/ts/package.json").read_text(encoding="utf-8"))["version"]
+          pyproject = pathlib.Path("sdk/python/pyproject.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
+          py_ver = m.group(1) if m else ""
+          if not (plugin_ver == ts_ver == py_ver):
+              errors.append(
+                  f"Version mismatch: plugin.json={plugin_ver}, sdk/ts/package.json={ts_ver}, sdk/python/pyproject.toml={py_ver}"
+              )
+          else:
+              print(f"[ok] version alignment: {plugin_ver}")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          PY
+
+      - name: Check line endings (LF for code/docs, CRLF for *.ps1)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          lf_exts = {
+              ".sh", ".mjs", ".swift", ".m", ".md", ".json", ".cs",
+              ".yml", ".yaml", ".toml", ".py", ".ts", ".entitlements", ".manifest",
+          }
+          lf_names = {"quiet-cli"}
+          crlf_exts = {".ps1"}
+
+          raw = subprocess.check_output(["git", "ls-files", "-z"])
+          files = [p.decode("utf-8") for p in raw.split(b"\0") if p]
+
+          errors = []
+          checked = 0
+          for f in files:
+              p = pathlib.Path(f)
+              ext = p.suffix.lower()
+              if ext not in lf_exts and ext not in crlf_exts and p.name not in lf_names:
+                  continue
+              checked += 1
+              data = p.read_bytes()
+              has_crlf = b"\r\n" in data
+              without_crlf = data.replace(b"\r\n", b"")
+              has_bare_cr = b"\r" in without_crlf
+              has_bare_lf = b"\n" in without_crlf
+
+              if ext in crlf_exts:
+                  if has_bare_lf or has_bare_cr:
+                      errors.append(f"{f}: expected CRLF line endings")
+              else:
+                  if has_crlf or has_bare_cr:
+                      errors.append(f"{f}: expected LF line endings")
+
+          print(f"[info] Checked line endings for {checked} tracked files.")
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          PY
+
+      - name: Scan for hardcoded secrets and personal paths
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          skip_exts = {".gif", ".mp4", ".png", ".jpg", ".jpeg", ".ico", ".exe", ".dll", ".pdb"}
+          version_attr_re = re.compile(r'\bversion="\d+\.\d+\.\d+\.\d+"')
+
+          patterns = {
+              "mac_user_path": re.compile(
+                  r"(?<![A-Za-z0-9_])/Users/(?!<|\$|\{|\bUSER\b|\busername\b|\byour-?name\b|\brunner\b)[A-Za-z0-9._-]+"
+              ),
+              "linux_home_path": re.compile(
+                  r"(?<![A-Za-z0-9_])/home/(?!<|\$|\{|\bUSER\b|\busername\b|\byour-?name\b|\brunner\b)[A-Za-z0-9._-]+"
+              ),
+              "win_user_path": re.compile(
+                  r"[A-Za-z]:\\+Users\\+(?!<|%|\$|\bUSER\b|\busername\b|\byour-?name\b|\brunner\b|\bWDAGUtilityAccount\b)[A-Za-z0-9._-]+",
+                  re.I,
+              ),
+              "private_key": re.compile(
+                  r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----"
+              ),
+              "github_token": re.compile(
+                  r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+              ),
+              "api_key_sk": re.compile(
+                  r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b"
+              ),
+              "google_api_key": re.compile(
+                  r"\bAIza[0-9A-Za-z_-]{35}\b"
+              ),
+              "aws_access_key": re.compile(
+                  r"\bAKIA[0-9A-Z]{16}\b"
+              ),
+              "slack_token": re.compile(
+                  r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"
+              ),
+              "non_local_ipv4": re.compile(
+                  r"\b(?!(?:127\.0\.0\.1|0\.0\.0\.0|255\.255\.255\.255|192\.0\.2\.\d+|198\.51\.100\.\d+|203\.0\.113\.\d+)\b)"
+                  r"(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"
+              ),
+          }
+
+          raw = subprocess.check_output(["git", "ls-files", "-z"])
+          files = [p.decode("utf-8") for p in raw.split(b"\0") if p]
+
+          findings = []
+          scanned = 0
+          for f in files:
+              p = pathlib.Path(f)
+              if p.suffix.lower() in skip_exts:
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              scanned += 1
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  scrubbed = version_attr_re.sub("", line)
+                  for rule, rx in patterns.items():
+                      target = scrubbed if rule == "non_local_ipv4" else line
+                      if rx.search(target):
+                          findings.append((f, lineno, rule))
+
+          print(f"[info] Scanned {scanned} tracked text files.")
+          if findings:
+              for f, lineno, rule in findings:
+                  print(f"::error file={f},line={lineno}::Matched {rule} pattern (value redacted)")
+              sys.exit(1)
+          PY

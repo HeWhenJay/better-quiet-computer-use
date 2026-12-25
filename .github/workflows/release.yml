@@ -1,0 +1,231 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (e.g. v2.3.1). Leave empty to build artifacts only without publishing a Release."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    name: Build macOS release archive
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build all macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/build.sh
+
+      - name: Verify macOS binaries and quiet-vm signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          binaries=(
+            "bin/quiet-mac"
+            "bin/quiet-cursor"
+            "bin/quietwin"
+            "bin/gemini-desktop-mcp"
+            "bin/vdisplay"
+            "bin/quiet-vm"
+          )
+          for bin in "${binaries[@]}"; do
+            test -f "$bin"
+            test -x "$bin"
+            if otool -L "$bin" | grep -E '(/opt/homebrew/|/usr/local/|/Users/)'; then
+              echo "::error::Non-portable dynamic library linkage detected in $bin"
+              exit 1
+            fi
+          done
+          ./bin/quietwin | grep -q "usage: quietwin"
+          codesign -dv --verbose=2 bin/quiet-vm 2>&1
+          codesign --verify --strict --verbose=2 bin/quiet-vm 2>&1
+          codesign -d --entitlements - bin/quiet-vm 2>&1 | grep -q "com.apple.security.virtualization"
+
+      - name: Package macOS archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          arch="$(uname -m)"
+          archive="dist/quiet-computer-use-macos-${arch}.tar.gz"
+          tar -C bin -czf "$archive" \
+            quiet-mac \
+            quiet-cursor \
+            quietwin \
+            gemini-desktop-mcp \
+            vdisplay \
+            quiet-vm
+          tar -tzf "$archive"
+          ls -lh "$archive"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows release archive
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build all Windows binaries
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Target all
+
+      - name: Verify and package Windows archive
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outputs = @(
+            "bin\quietwin.exe",
+            "bin\quiet-win.exe",
+            "bin\quiet-cursor.exe"
+          )
+          foreach ($out in $outputs) {
+            if (-not (Test-Path -LiteralPath $out -PathType Leaf)) {
+              throw "Missing build output: $out"
+            }
+            if ((Get-Item -LiteralPath $out).Length -le 0) {
+              throw "Empty build output: $out"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "dist\quiet-computer-use-windows-anycpu.zip"
+          Compress-Archive -Path $outputs -DestinationPath $archive -Force
+          Get-Item -LiteralPath $archive | Format-Table Name, Length
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Checksums and GitHub Release
+    needs:
+      - build-macos
+      - build-windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          archives=(*.tar.gz *.zip)
+          if [ "${#archives[@]}" -lt 2 ]; then
+            echo "::error::Expected macOS and Windows release archives in release-assets/."
+            ls -la
+            exit 1
+          fi
+          sha256sum "${archives[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+          else
+            RELEASE_TAG="$INPUT_TAG"
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Invalid release tag format: $RELEASE_TAG"
+            exit 1
+          fi
+
+          PLUGIN_VERSION="$(python3 -c 'import json; print(json.load(open("plugin.json", encoding="utf-8"))["version"])')"
+          TAG_VERSION="${RELEASE_TAG#v}"
+          if [ "$TAG_VERSION" != "$PLUGIN_VERSION" ]; then
+            echo "::warning::Release tag ($RELEASE_TAG) does not match plugin.json version ($PLUGIN_VERSION)."
+          fi
+
+          shopt -s nullglob
+          assets=(release-assets/*.tar.gz release-assets/*.zip release-assets/SHA256SUMS.txt)
+          if [ "${#assets[@]}" -lt 3 ]; then
+            echo "::error::Missing expected release assets (archives + SHA256SUMS.txt)."
+            ls -la release-assets
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "[release] Release $RELEASE_TAG already exists; uploading assets with --clobber."
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            flags=(--title "$RELEASE_TAG" --generate-notes)
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            if [ "$EVENT_NAME" = "push" ]; then
+              flags+=(--verify-tag)
+            else
+              flags+=(--target "$TARGET_SHA")
+            fi
+            gh release create "$RELEASE_TAG" "${assets[@]}" "${flags[@]}"
+          fi
