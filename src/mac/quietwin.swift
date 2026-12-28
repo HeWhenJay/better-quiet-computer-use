@@ -308,9 +308,29 @@ struct FocusSnapshot {
         return FocusSnapshot(pid: front.processIdentifier, bundleId: front.bundleIdentifier, appAX: ax, focusedWindowAX: winAX)
     }
 
-    /// 仅用于立即撤销新重启/启动 App 的非法自发抢焦：通过 AX 特权通道绕过 macOS 15 Cooperative Activation 归还焦点给用户原前台窗口。
-    func restoreImmediately() {
-        guard NSRunningApplication(processIdentifier: pid) != nil else { return }
+    static func liveFrontmostPid() -> pid_t {
+        let sysWide = AXUIElementCreateSystemWide()
+        var focusedAppRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(sysWide, kAXFocusedApplicationAttribute as CFString, &focusedAppRef) == .success,
+           let raw = focusedAppRef {
+            let el = unsafeBitCast(raw, to: AXUIElement.self)
+            var p: pid_t = 0
+            if AXUIElementGetPid(el, &p) == .success, p > 0 {
+                return p
+            }
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    }
+
+    /// 仅在当前 WindowServer 实时前台应用确实不是 pid 时才归还焦点；若已是前台，直接返回 false，绝不重复触发激活/置顶。
+    @discardableResult
+    func restoreFocusIfNeeded() -> Bool {
+        guard pid > 0, pid != getpid(), let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated else {
+            return false
+        }
+        if Self.liveFrontmostPid() == pid {
+            return false
+        }
         _ = AXUIElementSetAttributeValue(appAX, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if let win = focusedWindowAX {
             _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
@@ -318,13 +338,26 @@ struct FocusSnapshot {
             _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
         }
         if #available(macOS 14.0, *) {
-            if let running = NSRunningApplication(processIdentifier: pid) {
-                NSApp.yieldActivation(to: running)
-                _ = running.activate()
-            }
+            _ = running.activate()
         } else {
-            _ = NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateIgnoringOtherApps])
+            _ = running.activate(options: [.activateIgnoringOtherApps])
         }
+        return true
+    }
+
+    /// 仅做最小 Z-order 窗口抬升（kAXRaiseAction），绝不调用 activate() 或 kAXFrontmostAttribute，用于解决 ShowInactive/弹层遮挡。
+    @discardableResult
+    func raiseWindowZOrderIfNeeded() -> Bool {
+        guard pid > 0, pid != getpid(), let win = focusedWindowAX,
+              let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated else {
+            return false
+        }
+        return AXUIElementPerformAction(win, kAXRaiseAction as CFString) == .success
+    }
+
+    /// 兼容旧调用方：等同于 restoreFocusIfNeeded()。
+    func restoreImmediately() {
+        _ = restoreFocusIfNeeded()
     }
 }
 
@@ -421,6 +454,8 @@ final class QuietLaunchEngine {
     private var savedMainFrames: [CGRect] = []
     private var unhiddenFallbackTriggered = false
     private var focusRestoredCount = 0
+    private var zOrderRaiseCount = 0
+    private var lastFocusRestoreAtMs: Int64 = 0
 
     init(bundleId: String, appURL: URL, appName: String, mode: QuietLaunchMode, vdisplayRect: CGRect, graceMs: Int64, shouldRestart: Bool) {
         self.bundleId = bundleId
@@ -590,8 +625,9 @@ final class QuietLaunchEngine {
             ))
         }
 
-        let afterFront = NSWorkspace.shared.frontmostApplication
-        let preserved = (baselineFocus == nil) || (afterFront?.processIdentifier == baselineFocus?.pid)
+        let afterFrontPid = FocusSnapshot.liveFrontmostPid()
+        let afterFront = (afterFrontPid > 0 ? NSRunningApplication(processIdentifier: afterFrontPid) : nil) ?? NSWorkspace.shared.frontmostApplication
+        let preserved = (baselineFocus == nil) || (afterFrontPid == baselineFocus?.pid)
         return [
             "ok": launchedPid > 0,
             "bundleId": bundleId,
@@ -601,6 +637,7 @@ final class QuietLaunchEngine {
             "pid": Int(launchedPid),
             "windowsCount": finalWinCount,
             "focusRestoredCount": focusRestoredCount,
+            "zOrderRaiseCount": zOrderRaiseCount,
             "frontmostBefore": baselineFocus?.bundleId ?? "",
             "frontmostAfter": afterFront?.localizedName ?? "",
             "frontmostPidAfter": Int(afterFront?.processIdentifier ?? -1),
@@ -609,10 +646,15 @@ final class QuietLaunchEngine {
     }
 
     private func restoreBaselineIfStolen(by pid: pid_t) {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        // 使用 WindowServer 实时 AX 前台查询，避免 NSWorkspace.frontmostApplication 缓存滞后导致连刷计数
+        guard FocusSnapshot.liveFrontmostPid() == pid else { return }
         guard !QuietLaunchGuard.isGenuineUserSwitchGesture() else { return }
-        baselineFocus?.restoreImmediately()
-        focusRestoredCount += 1
+        let now = QuietLaunchGuard.nowMs()
+        guard (now - lastFocusRestoreAtMs) >= 60 else { return }
+        if baselineFocus?.restoreFocusIfNeeded() == true {
+            lastFocusRestoreAtMs = now
+            focusRestoredCount += 1
+        }
     }
 
     @discardableResult
@@ -632,7 +674,15 @@ final class QuietLaunchEngine {
                 setSize(w, savedMainFrames[idx].size)
             }
             _ = AXUIElementSetAttributeValue(appEl, "AXHidden" as CFString, kCFBooleanFalse)
-            baselineFocus?.restoreImmediately()
+            if let base = baselineFocus {
+                if FocusSnapshot.liveFrontmostPid() == base.pid {
+                    if base.raiseWindowZOrderIfNeeded() {
+                        zOrderRaiseCount += 1
+                    }
+                } else {
+                    restoreBaselineIfStolen(by: pid)
+                }
+            }
         }
         restoreBaselineIfStolen(by: pid)
         return wins.count
@@ -1124,8 +1174,18 @@ final class HostFocusGuardDaemon {
                 return seenTargetOnMain
             }
             if owner == targetPid {
-                let wid = info[kCGWindowNumber as String] as? Int ?? 0
-                if mainRect.intersects(rect) || agentWids.contains(wid) {
+                // mainRect 与 vdisplayRect 均为 Quartz 全局左上原点坐标：
+                // 仅当窗口与主屏交集达到显著尺寸（>=80x60）且主体并不在虚拟屏内（vArea < mainArea）时，才判定为主屏侵扰。
+                let mainInter = mainRect.intersection(rect)
+                if !mainInter.isNull && mainInter.width >= 80 && mainInter.height >= 60 {
+                    if let area = vdisplayRect {
+                        let vInter = area.intersection(rect)
+                        let mainArea = mainInter.width * mainInter.height
+                        let vArea = vInter.isNull ? 0.0 : (vInter.width * vInter.height)
+                        if vArea >= mainArea {
+                            continue
+                        }
+                    }
                     seenTargetOnMain = true
                 }
             }
@@ -1174,11 +1234,18 @@ final class HostFocusGuardDaemon {
         }
 
         let now = QuietLaunchGuard.nowMs()
-        if (now - lastRestoreAtMs) < 35 { return }
+        if (now - lastRestoreAtMs) < 60 { return }
         if let snap = lastUserFrontFocus, NSRunningApplication(processIdentifier: snap.pid) != nil {
-            lastRestoreAtMs = now
-            snap.restoreImmediately()
-            out("guard-host suppressed \(bundleId) (pid=\(pid)) via \(reason); restored pid=\(snap.pid)")
+            let liveFront = FocusSnapshot.liveFrontmostPid()
+            if reason == "poll_zorder_popover" && liveFront == snap.pid {
+                if snap.raiseWindowZOrderIfNeeded() {
+                    lastRestoreAtMs = now
+                    out("guard-host raised z-order for pid=\(snap.pid) over \(bundleId) (pid=\(pid))")
+                }
+            } else if snap.restoreFocusIfNeeded() {
+                lastRestoreAtMs = now
+                out("guard-host suppressed \(bundleId) (pid=\(pid)) via \(reason); restored pid=\(snap.pid)")
+            }
         }
     }
 
@@ -1559,6 +1626,7 @@ func quieten(_ pid: pid_t, verbose: Bool = false) -> (Bool, Int) {
 }
 
 signal(SIGPIPE, SIG_IGN)
+NSApplication.shared.setActivationPolicy(.prohibited)
 
 let argv = Array(CommandLine.arguments.dropFirst())
 guard let cmd = argv.first else {

@@ -546,7 +546,11 @@ final class QuietDesktopFocusGuard {
     }
 
     private func restoreUserFocusNow() {
-        guard beforeFrontPid > 0, let prevApp = NSRunningApplication(processIdentifier: beforeFrontPid), !prevApp.isTerminated else {
+        guard beforeFrontPid > 0, beforeFrontPid != getpid(),
+              let prevApp = NSRunningApplication(processIdentifier: beforeFrontPid), !prevApp.isTerminated else {
+            return
+        }
+        if Self.liveFrontmostPid() == beforeFrontPid {
             return
         }
         let appEl = AXUIElementCreateApplication(beforeFrontPid)
@@ -577,19 +581,22 @@ final class QuietDesktopFocusGuard {
         let maxTotalMs: Int64 = 560
         var deadline = start + Int64(settleMs)
         var restoredCount = 0
+        var lastRestoreMs: Int64 = 0
 
         while Self.nowMs() < deadline && (Self.nowMs() - start) < maxTotalMs {
             if !wasPausedBeforeAction && FileManager.default.fileExists(atPath: pausePath) {
                 break
             }
-            if Self.liveFrontmostPid() == targetPid {
+            let now = Self.nowMs()
+            if Self.liveFrontmostPid() == targetPid && (now - lastRestoreMs) >= 35 {
                 if Self.isGenuineUserSwitchGestureHID() {
                     break
                 }
                 restoreUserFocusNow()
+                lastRestoreMs = now
                 restoredCount += 1
                 // Extend observation briefly to catch secondary Qt/Electron popup activation
-                deadline = max(deadline, Self.nowMs() + 120)
+                deadline = max(deadline, now + 120)
             }
             usleep(10_000)
         }
@@ -3613,6 +3620,7 @@ func handle(_ line: String) {
 enum QuietMacEntry {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        NSApplication.shared.setActivationPolicy(.prohibited)
 
         if CommandLine.arguments.contains("--selftest") {
             print(toolInfo(prompt: false))
