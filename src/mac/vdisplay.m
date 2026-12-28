@@ -188,6 +188,21 @@ static BOOL isSwitcherBundleId(NSString *bundle) {
            [bundle isEqualToString:@"com.runningwithcrayons.Alfred-3"];
 }
 
+static BOOL isLaunchEngineActivelyManagingBundle(NSString *bundleId) {
+    NSString *path = launchLeasePathForBundle(bundleId);
+    if (!path.length) return NO;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return NO;
+    NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return NO;
+    int64_t untilMs = [obj[@"suppressRecallUntilMs"] longLongValue];
+    if (currentEpochMs() > untilMs) return NO;
+    NSString *reason = [obj[@"reason"] isKindOfClass:[NSString class]] ? obj[@"reason"] : @"";
+    int64_t beforeFrontPid = [obj[@"beforeFrontPid"] longLongValue];
+    return (beforeFrontPid > 0) &&
+           ([reason isEqualToString:@"quiet_launch_app"] || [reason isEqualToString:@"quiet_restart_app"]);
+}
+
 static BOOL hasActiveLaunchLeaseForBundle(NSString *bundleId) {
     NSString *path = launchLeasePathForBundle(bundleId);
     if (!path.length) return NO;
@@ -281,8 +296,35 @@ static BOOL isGenuineUserSwitchGestureHID(CGDirectDisplayID vDid, int64_t lastSw
     return NO;
 }
 
-static void restorePreviousUserFocusPid(pid_t prevPid) {
+static BOOL appHasWindowsStuckOnVirtual(pid_t pid, CGDirectDisplayID vDid);
+
+static pid_t liveFocusedAppPid(void) {
+    AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+    if (sysWide) {
+        CFTypeRef appRef = NULL;
+        if (AXUIElementCopyAttributeValue(sysWide, kAXFocusedApplicationAttribute, &appRef) == kAXErrorSuccess && appRef) {
+            pid_t p = 0;
+            if (AXUIElementGetPid((AXUIElementRef)appRef, &p) == kAXErrorSuccess && p > 0) {
+                CFRelease(appRef);
+                CFRelease(sysWide);
+                return p;
+            }
+            CFRelease(appRef);
+        }
+        CFRelease(sysWide);
+    }
+    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    return front ? front.processIdentifier : 0;
+}
+
+static void restorePreviousUserFocusPid(pid_t prevPid, CGDirectDisplayID vDid) {
     if (prevPid <= 0 || prevPid == getpid()) return;
+    if (liveFocusedAppPid() == prevPid) return;
+    if (appHasWindowsStuckOnVirtual(prevPid, vDid)) return;
+    static int64_t sLastRestoreMs = 0;
+    int64_t nowMs = currentEpochMs();
+    if ((nowMs - sLastRestoreMs) < 60) return;
+    sLastRestoreMs = nowMs;
     NSRunningApplication *prevApp = [NSRunningApplication runningApplicationWithProcessIdentifier:prevPid];
     if (!prevApp || prevApp.isTerminated) return;
     AXUIElementRef appEl = AXUIElementCreateApplication(prevPid);
@@ -819,7 +861,9 @@ int main(int argc, const char **argv) {
 
                         // Normal user app on physical screen -> remember as restore target and do nothing
                         if (!appHasWindowsStuckOnVirtual(pid, (CGDirectDisplayID)did)) {
-                            lastUserFrontPid = pid;
+                            if (!hasActiveActionShield(pid, bundle) && !hasActiveLaunchLeaseForBundle(bundle)) {
+                                lastUserFrontPid = pid;
+                            }
                             return;
                         }
 
@@ -834,20 +878,23 @@ int main(int argc, const char **argv) {
                             if (userSwitched) {
                                 clearLaunchLeaseForBundle(bundle);
                             } else {
-                                restorePreviousUserFocusPid(lastUserFrontPid);
+                                // 若 QuietLaunchEngine 正在主动运行（quiet_launch_app / quiet_restart_app），由其单控制面统一恢复焦点，避免并发激活抖动
+                                if (!isLaunchEngineActivelyManagingBundle(bundle)) {
+                                    restorePreviousUserFocusPid(lastUserFrontPid, (CGDirectDisplayID)did);
+                                }
                                 return;
                             }
                         } else if (hasActiveActionShield(pid, bundle)) {
                             if (!userSwitched) {
-                                restorePreviousUserFocusPid(lastUserFrontPid);
+                                restorePreviousUserFocusPid(lastUserFrontPid, (CGDirectDisplayID)did);
                                 return;
                             }
                         } else if (managed && app.launchDate && [[NSDate date] timeIntervalSinceDate:app.launchDate] < 4.5 && !userSwitched) {
-                            restorePreviousUserFocusPid(lastUserFrontPid);
+                            restorePreviousUserFocusPid(lastUserFrontPid, (CGDirectDisplayID)did);
                             return;
                         } else if (managed && !userSwitched) {
                             // Full-lifecycle gate: suppress background Qt/Electron/Chromium self-activation ONLY for managed apps
-                            restorePreviousUserFocusPid(lastUserFrontPid);
+                            restorePreviousUserFocusPid(lastUserFrontPid, (CGDirectDisplayID)did);
                             fprintf(stderr, "vdisplay: suppressed self-activation of %s (pid=%d); restored focus to pid=%d\n",
                                     [(app.localizedName ?: @"?") UTF8String], (int)pid, (int)lastUserFrontPid);
                             return;

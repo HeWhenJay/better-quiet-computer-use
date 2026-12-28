@@ -1867,6 +1867,7 @@ func handleLine(_ line: String) {
 }
 
 signal(SIGPIPE, SIG_IGN)
+NSApplication.shared.setActivationPolicy(.prohibited)
 if CommandLine.arguments.contains("--selftest") {
     let r = resolveGeminiContext()
     if let ctx = r.ctx {
