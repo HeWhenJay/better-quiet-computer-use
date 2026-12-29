@@ -17,9 +17,10 @@ description: "[macOS only — 降级/原生专属通道，常规场景优先使�
    - 经 200Hz CoreGraphics WindowServer 实测确认：当 `Gemini.app` 留在**主屏后台**时，触发原生 AppKit `NSMenu` 的按钮（如 `附加 (+)`、`共享屏幕`、`更多`）会弹出 `layer=101` 菜单并顺带把 `Gemini` 主窗口（`layer=0`）永久提升到主屏最顶层（即使 `frontmost` 未变）。
    - **内置自动虚拟屏防置顶护盾**：当 `Gemini.app` 不在前台却停留在主屏时，调用任何会触发 `NSMenu` 或模态弹窗的操作（`gemini_set_tool` 开启工具、`gemini_attach`、`gemini_screen_share` 选窗/框选、`gemini_navigate` 进入 `gems`/`videos`/`settings`、`gemini_window_mode` 开启迷你对话）前，MCP 会**自动将 Gemini 静默迁入斜对角 `QuietVirtualDisplay`**（若虚拟屏未开则自动拉起 `vdisplay`），再执行菜单点击——主屏 **0 帧置顶、0 帧弹窗侵入、0 帧抢焦点**。
    - 同时写入 `/tmp/quiet-win-parked-<uid>-<pid>`，用户随时点击 Dock 图标、`Cmd+Tab` 或画中画主体仍可一键拉回主屏；若当前用户正在前台查看 Gemini（`frontmost == Gemini`），护盾绝不会把窗口从用户眼前拽走。
-2. **高阶模型优先**：执行架构分析、底层排障、方案设计或代码评审时，默认选用 `model: "carbon", thinking: "high"` 或 `model: "neon", thinking: "high"` / `"medium"`，避免用 `hydrogen` 处理复杂任务。
-3. **长思考异步读取**：复杂问题用 `gemini_send(..., wait_for_reply: false)` 异步提交，随后用 `gemini_read_reply(wait: false, save_to: "<path>")` 拉取无损 Markdown；需提前出结论可调 `gemini_control_generation(action: "answer_now")`。
-4. **一次性问答用临时对话**：测试或轻量查询优先 `temporary: true`（不污染侧边栏历史）。
+2. **默认优先开启「任务」按钮（`mode: "task"`）**：在普通对话（`chat`）模式下，Gemini 偶尔会对复杂/代理类请求回复「我是一个语言模型，这超出了我的设计用途」。因此**发起新会话与发送提示词时默认优先使用非临时对话并开启「任务」按钮（`mode: "task"`）**——`gemini_new_chat` 与 `gemini_send` 在未显式传 `mode` 且 `temporary: false` 时会自动优先点击「任务」按钮；仅在明确要求纯对话或临时无痕对话时才传 `mode: "chat"` 或 `temporary: true`。
+3. **高阶模型优先**：执行架构分析、底层排障、方案设计或代码评审时，默认选用 `model: "carbon", thinking: "high"` 或 `model: "neon", thinking: "high"` / `"medium"`，避免用 `hydrogen` 处理复杂任务。
+4. **长思考异步读取**：复杂问题用 `gemini_send(..., wait_for_reply: false)` 异步提交，随后用 `gemini_read_reply(wait: false, save_to: "<path>")` 拉取无损 Markdown；需提前出结论可调 `gemini_control_generation(action: "answer_now")`。
+5. **临时对话与任务模式取舍**：临时对话（`temporary: true`）界面没有「任务」模式开关；若任务需要避免语言模型拒答或使用本地文件夹/多步执行，请保持 `temporary: false` 以启用「任务」模式。
 
 ---
 
@@ -34,7 +35,7 @@ description: "[macOS only — 降级/原生专属通道，常规场景优先使�
 ### 2. 对话、模式、模型与思考强度
 | 工具名 | 作用 | 常用参数 |
 | :--- | :--- | :--- |
-| `gemini_new_chat` | 发起新对话或临时对话，可一步指定模式、模型、思考强度与工具 | `temporary`；`mode`: `"chat"`/`"task"`；`model`: `"auto"`/`"hydrogen"`/`"neon"`/`"carbon"`；`thinking`: `"low"`/`"medium"`/`"high"`；`tool` |
+| `gemini_new_chat` | 发起新对话或临时对话，可一步指定模式（非临时对话默认自动优先开启 `task` 任务模式）、模型、思考强度与工具 | `temporary`；`mode`: `"task"`（默认）/`"chat"`；`model`: `"auto"`/`"hydrogen"`/`"neon"`/`"carbon"`；`thinking`: `"low"`/`"medium"`/`"high"`；`tool` |
 | `gemini_set_mode` | 精确切换**对话模式（`chat`）**与**任务模式（`task`）**（仅严格匹配按钮主标题，绝不误触搜索框） | `mode`: `"chat"` 或 `"task"` |
 | `gemini_set_model` | 静默切换模型与思考强度（仅搜索模型选择按钮子树的弹层项，自动等待 SwiftUI 动画收敛） | `model`: `"auto"` \| `"hydrogen"` \| `"neon"` \| `"carbon"`；`thinking`: `"low"` \| `"medium"` \| `"high"` |
 

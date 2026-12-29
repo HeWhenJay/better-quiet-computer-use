@@ -18,8 +18,9 @@ description: 静默操控 Google Gemini 网页版（https://gemini.google.com/ap
    - 若用户主浏览器未开启远程调试，自动回退到 `quiet-display` 管理的虚拟屏 Chrome/Edge（固定持久化 Profile，登录一次即可长期免登）。
 3. **第三优先：macOS 原生 `gemini-desktop` 自动降级（`desktop_fallback`）**：
    - 当 `backend: "auto"`（默认）且网页版出现 `BROWSER_UNAVAILABLE`、`LOGIN_REQUIRED` 或超时时，若本机为 macOS 且存在 `bin/gemini-desktop-mcp`，自动降级调用原生桌面端并在结果中标注 `"backend": "desktop_fallback"` 与 `fallbackReason`。
-4. **长驻内存防膨胀**：
-   - 一次性查询优先 `temporary: true`；批量任务结束后可调用 `gemini_web_control(action: "close_tab")` 释放标签页内存。
+4. **优先开启任务模式防拒答**：若在网页版普通对话中遇到「我是一个语言模型，这超出了我的设计用途」类拒答，在 macOS 上请改传 `backend: "desktop", mode: "task"`（或直接调用 `gemini-desktop`）开启原生「任务」按钮重试；通过 `gemini-web` 自动降级到桌面端时（非临时对话），默认已自动透传 `mode: "task"`。
+5. **长驻内存防膨胀**：
+   - 批量任务结束后可调用 `gemini_web_control(action: "close_tab")` 释放标签页内存；轻量纯查询可用 `temporary: true`（注：桌面端临时对话不支持「任务」按钮）。
 
 ---
 
@@ -29,10 +30,10 @@ description: 静默操控 Google Gemini 网页版（https://gemini.google.com/ap
 | :--- | :--- | :--- |
 | `gemini_web_status` | 检查网页版登录状态、当前模型、是否生成中、激活工具及降级通道可用性 | `backend`: `"auto"` \| `"web"` \| `"desktop"` |
 | `gemini_web_open` | 在静默浏览器中打开或复用 `gemini.google.com/app` 标签页 | `url`; `new_tab`; `reload` |
-| `gemini_web_new_chat` | 发起新对话或临时对话，可一步切模型/开工具 | `temporary`; `model`; `tool`; `backend` |
+| `gemini_web_new_chat` | 发起新对话或临时对话，可一步切模式/模型/开工具 | `temporary`; `mode`: `"task"`（桌面降级默认）\|`"chat"`; `model`; `tool`; `backend` |
 | `gemini_web_set_model` | 模糊匹配切换网页版模型（如 `pro` / `thinking` / `flash` / `carbon` / `neon`） | `model`（必填）; `thinking`; `backend` |
 | `gemini_web_set_tool` | 开启或取消网页版扩展工具 | `tool`: `"deep_research"` \| `"canvas"` \| `"image"` \| `"video"` \| `"music"` \| `"guided_learning"` \| `"none"` |
-| `gemini_web_send` | 静默输入并提交提示词，可选等待完整 Markdown 回复或异步返回 | `prompt`（必填）; `submit`; `new_chat`; `temporary`; `model`; `tool`; `wait_for_reply`; `timeout_sec`; `save_to`; `backend` |
+| `gemini_web_send` | 静默输入并提交提示词，可选等待完整 Markdown 回复或异步返回 | `prompt`（必填）; `submit`; `new_chat`; `temporary`; `mode`: `"task"`（桌面降级默认）\|`"chat"`; `model`; `tool`; `wait_for_reply`; `timeout_sec`; `save_to`; `backend` |
 | `gemini_web_read_reply` | 直接从 DOM 无损提取最新回复为标准 Markdown（不动系统剪贴板） | `wait`; `timeout_sec`; `save_to`; `backend` |
 | `gemini_web_control` | 控制生成或释放标签页内存 | `action`: `"stop"` \| `"regenerate"` \| `"scroll_bottom"` \| `"reload"` \| `"close_tab"` |
 | `gemini_web_chats` | 列出或打开侧边栏历史对话、切换侧边栏 | `action`: `"list"` \| `"open"` \| `"toggle_sidebar"`; `title`; `url` |

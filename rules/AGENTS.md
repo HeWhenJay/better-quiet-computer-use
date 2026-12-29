@@ -25,9 +25,10 @@
   - 默认用当前宿主主模型执行，充分利用动作增量 `delta`、条件宏 `batch` 与双通道自动分流（语义通道 vs 热帧视觉通道）提速；**执行过程中严禁中途打断用户询问是否更换模型**。
   - 仅当本轮任务全部完成后、且工具返回值携带了 `fast_brain_tip` 时，在最终回复末尾自然补充一句轻量提示（告知用户可指定/配置专门的快速视觉模型来进一步提速，支持 OpenAI 兼容 / Gemini 含 Live / Anthropic / 本机 Ollama·MLX）。
   - 若用户已配置或明确指定快脑模型，可调用 `fast_run` 执行多步/纯视觉高速微循环（硬编码分级门控：支付/永久删除/系统安全永久拦截，投简历/表单提交仅在用户当次明确授权时放行，全局双击 `Esc` 随时秒停）。
-- **静默操控 Gemini（网页版优先，桌面端作降级）**：
-  - **优先通道（`gemini-web` MCP，跨平台 macOS / Windows）**：日常问答、代码/文档分析、Deep Research、Canvas、多媒体生成与文件上传，**一律优先调用 `gemini-web` MCP**（默认 `GEMINI_WEB_BROWSER_MODE=host-first`：优先附着用户日常已开启远程调试的 Chrome/Edge/Brave 复用现有 Google 登录态并便于实时查看进度，未开启时自动回退至 `quiet-display` 静默虚拟屏浏览器；由浏览器统一回收内存，避免原生桌面客户端长时运行卡顿或抢占桌面点击；闲置后可调用 `gemini_web_control(action: "close_tab")` 释放标签页内存）。
-  - **降级通道（`gemini-desktop` MCP，仅 macOS）**：当 `gemini-web` 因未登录/浏览器不可用而自动触发降级（`backend: "auto"` 默认启用），或明确需要 macOS 原生桌面端专属能力（如任务模式本地文件夹挂载、屏幕共享、迷你对话）时，再降级使用 `gemini-desktop` MCP（15 个语义工具，严禁手工用底层 `quiet-mac` 拼装点击操作 Gemini 菜单；深度推理优先 `carbon`/`neon`，长思考采用 `wait_for_reply: false` 异步读取）。Windows 环境下仅使用 `gemini-web`。
+- **静默操控 Gemini（优先开启任务按钮，网页版与桌面端协同）**：
+  - **优先开启任务模式（`任务` 按钮 / `mode: "task"`）**：调用 Gemini 执行任务、代码分析、排障、网页/文件处理或复杂推理时，**默认优先使用非临时对话并开启「任务」按钮（`mode: "task"`）**，避免普通对话模式下触发「我是一个语言模型，这超出了我的设计用途」类拒答（`gemini_new_chat` 与 `gemini_send` 在非临时新对话下已默认自动优先开启 `task` 模式；仅在明确需要无痕临时问答 `temporary: true` 或纯闲聊时才传 `mode: "chat"`）。若在网页版或普通对话中遇到此类拒答，在 macOS 上应立即改走 `gemini-desktop` 并以 `mode: "task"`（开启「任务」按钮）重试。
+  - **优先通道（`gemini-web` MCP，跨平台 macOS / Windows）**：常规网页问答、Deep Research、Canvas、多媒体生成与文件上传可走 `gemini-web` MCP（默认 `GEMINI_WEB_BROWSER_MODE=host-first`：复用日常 Chrome/Edge/Brave 登录态，未开启时回退至 `quiet-display` 静默虚拟屏浏览器；闲置后可调用 `gemini_web_control(action: "close_tab")` 释放内存）；触发自动降级至桌面端时默认透传 `mode: "task"`。
+  - **原生桌面端与降级通道（`gemini-desktop` MCP，仅 macOS）**：需要原生「任务」模式（含本地文件夹挂载、避免普通对话拒答）、屏幕共享、迷你对话，或 `gemini-web` 不可用/拒答时，直接调用 `gemini-desktop` MCP（15 个语义工具，严禁手工用底层 `quiet-mac` 拼装点击操作 Gemini 菜单；新建对话与发送默认优先开启 `mode: "task"`，深度推理优先 `carbon`/`neon`，长思考采用 `wait_for_reply: false` 异步读取）。Windows 环境下仅使用 `gemini-web`。
 
 ## 3. 虚拟机强隔离双保险纪律（默认关闭，高风险必须先询问用户）
 - **默认绝不启用虚拟机**：对于常规桌面/浏览器/办公自动化任务，只要用户未明确提出「虚拟机隔离 / 沙盒隔离」，**严禁自行创建或拉起 `quiet-vm` 虚拟机**，直接在本机静默通道完成任务。

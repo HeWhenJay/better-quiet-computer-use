@@ -1658,7 +1658,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        temporary: { type: "boolean", description: "Start a temporary chat that does not pollute chat history." },
+        temporary: { type: "boolean", description: "Start a temporary chat that does not pollute chat history (chat-only on desktop)." },
+        mode: { type: "string", enum: ["task", "chat"], description: "Preferred mode when using/falling back to macOS gemini-desktop: defaults to 'task' (任务) for non-temporary chats to avoid Chat-mode refusals." },
         model: { type: "string", description: "Optional model name or alias (e.g. 'pro', 'thinking', 'flash', 'carbon', 'neon', 'auto')." },
         tool: { type: "string", description: "Optional tool to enable (deep_research, canvas, image, video, guided_learning, none)." },
         backend: { type: "string", enum: ["auto", "web", "desktop"] },
@@ -1702,7 +1703,8 @@ const TOOLS = [
         prompt: { type: "string", description: "Prompt text to send." },
         submit: { type: "boolean", description: "Submit immediately (default true)." },
         new_chat: { type: "boolean", description: "Start a new chat before sending." },
-        temporary: { type: "boolean", description: "Use a temporary chat when new_chat=true." },
+        temporary: { type: "boolean", description: "Use a temporary chat when new_chat=true (chat-only on desktop)." },
+        mode: { type: "string", enum: ["task", "chat"], description: "Preferred mode when using/falling back to macOS gemini-desktop: defaults to 'task' (任务) for non-temporary chats to avoid Chat-mode refusals." },
         model: { type: "string", description: "Optional model to select before sending." },
         thinking: { type: "string", enum: ["low", "medium", "high"], description: "Optional thinking level for desktop fallback." },
         tool: { type: "string", description: "Optional tool to enable before sending." },
@@ -1790,6 +1792,7 @@ async function handleToolCall(name, args = {}) {
         () =>
           desktopFallback.callTool("gemini_new_chat", {
             temporary: args.temporary,
+            ...(args.mode ? { mode: args.mode } : {}),
             model: args.model,
             tool: args.tool,
           })
@@ -1822,6 +1825,7 @@ async function handleToolCall(name, args = {}) {
               submit: args.submit,
               new_chat: args.new_chat,
               temporary: args.temporary,
+              ...(args.mode ? { mode: args.mode } : {}),
               model: args.model,
               thinking: args.thinking,
               tool: args.tool,
@@ -1903,6 +1907,8 @@ rl.on("line", async (line) => {
           protocolVersion: "2024-11-05",
           capabilities: { tools: {} },
           serverInfo: { name: "gemini-web", version: "1.0.0" },
+          instructions:
+            "Zero-intrusion Gemini Web MCP with automatic macOS gemini-desktop fallback. When using desktop fallback (or if Web chat replies with a 'language model' refusal), prefer Task mode (`mode: 'task'` / 任务按钮, non-temporary chat).",
         },
       });
       return;

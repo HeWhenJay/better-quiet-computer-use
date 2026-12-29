@@ -1249,12 +1249,12 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "gemini_new_chat",
-        "description": "Start a brand-new Gemini conversation (or incognito temporary chat) and optionally configure mode (chat/task), model (auto/hydrogen/neon/carbon), thinking level (low/medium/high), and built-in tool (remote_browser/deep_research/canvas/image/video/music/guided_learning) in one call.",
+        "description": "Start a brand-new Gemini conversation (or incognito temporary chat) and optionally configure mode (defaults to 'task' / 任务 for non-temporary chats to avoid Chat-mode 'language model' refusals), model (auto/hydrogen/neon/carbon), thinking level (low/medium/high), and built-in tool (remote_browser/deep_research/canvas/image/video/music/guided_learning) in one call.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "temporary": ["type": "boolean", "description": "If true, starts a Temporary Chat (临时对话: not saved to history or training)"],
-                "mode": ["type": "string", "description": "Optional mode: 'chat' (对话) | 'task' (任务)"],
+                "temporary": ["type": "boolean", "description": "If true, starts a Temporary Chat (临时对话: chat-only, not saved to history or training). Leave false to use preferred Task mode."],
+                "mode": ["type": "string", "description": "Optional mode: 'task' (任务, default for non-temporary new chats) | 'chat' (对话)"],
                 "model": ["type": "string", "description": "Optional model: 'auto' | 'hydrogen' | 'neon' | 'carbon'"],
                 "thinking": ["type": "string", "description": "Optional thinking intensity (chat mode): 'low' | 'medium' | 'high'"],
                 "tool": ["type": "string", "description": "Optional built-in tool: 'remote_browser' (云端电脑/远程浏览器) | 'deep_research' | 'canvas' | 'image' | 'video' | 'music' | 'guided_learning' | 'none'"],
@@ -1319,15 +1319,15 @@ let TOOLS: [[String: Any]] = [
     ],
     [
         "name": "gemini_send",
-        "description": "Write and submit a prompt to Gemini silently (zero focus theft). Optionally switches mode/model/thinking/tool first, and optionally waits for completion (`wait_for_reply: true`) to return the full lossless Markdown response.",
+        "description": "Write and submit a prompt to Gemini silently (zero focus theft). Prefers Task mode ('task' / 任务按钮) automatically on fresh non-temporary chats to avoid Chat-mode 'language model' refusals (pass mode:'chat' to force Chat mode). Optionally switches model/thinking/tool first, and optionally waits for completion (`wait_for_reply: true`) to return the full lossless Markdown response.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "prompt": ["type": "string", "description": "Prompt text to send to Gemini"],
                 "submit": ["type": "boolean", "description": "Whether to press Submit immediately (default true; set false to only draft text)"],
                 "new_chat": ["type": "boolean", "description": "Start a fresh conversation before sending (default false)"],
-                "temporary": ["type": "boolean", "description": "If new_chat=true, use Temporary Chat (临时对话)"],
-                "mode": ["type": "string", "description": "Optional mode before sending: 'chat' | 'task'"],
+                "temporary": ["type": "boolean", "description": "If new_chat=true, use Temporary Chat (临时对话: chat-only). Leave false to enable preferred Task mode."],
+                "mode": ["type": "string", "description": "Optional mode before sending: 'task' (任务, preferred default on fresh non-temporary chats) | 'chat' (对话)"],
                 "model": ["type": "string", "description": "Optional model before sending: 'auto' | 'hydrogen' | 'neon' | 'carbon'"],
                 "thinking": ["type": "string", "description": "Optional thinking level: 'low' | 'medium' | 'high'"],
                 "tool": ["type": "string", "description": "Optional tool: 'remote_browser' | 'deep_research' | 'canvas' | 'image' | 'video' | 'music' | 'guided_learning' | 'none'"],
@@ -1468,6 +1468,10 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
         if !mode.isEmpty {
             let r = doSetMode(ctx, mode: mode)
             steps.append("mode:\(r.message)")
+        } else if !temporary {
+            // Prefer Task mode ("任务") by default on non-temporary new chats to avoid Chat-mode refusals.
+            let r = doSetMode(ctx, mode: "task")
+            steps.append("auto_mode:\(r.message)")
         }
         let model = str("model")
         let thinking = str("thinking")
@@ -1580,9 +1584,10 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
             return jsonResult(["ok": false, "error": "prompt is empty"], isError: true)
         }
         var curCtx = ctx
-        if flag("new_chat", false) {
-            let temp = flag("temporary", false)
-            let menuPaths = temp
+        let wantNewChat = flag("new_chat", false)
+        let wantTemp = flag("temporary", false)
+        if wantNewChat {
+            let menuPaths = wantTemp
                 ? [["文件", "发起新的临时对话"], ["File", "New Temporary Chat"]]
                 : [["文件", "发起新对话"], ["File", "New Chat"]]
             let ncRes = invokeGeminiMenu(curCtx, candidatePaths: menuPaths)
@@ -1591,10 +1596,23 @@ func callTool(_ name: String, _ a: [String: Any]) -> [String: Any] {
             }
             usleep(450_000)
         }
-        if !str("mode").isEmpty {
-            let modeRes = doSetMode(curCtx, mode: str("mode"))
+        let explicitMode = str("mode")
+        if !explicitMode.isEmpty {
+            let modeRes = doSetMode(curCtx, mode: explicitMode)
             if !modeRes.ok {
                 return jsonResult(["ok": false, "error": "set_mode failed: \(modeRes.message)"], isError: true)
+            }
+        } else if wantNewChat && !wantTemp {
+            // Prefer Task mode ("任务") automatically on fresh non-temporary chats.
+            _ = doSetMode(curCtx, mode: "task")
+        } else if !wantNewChat && !wantTemp {
+            // If currently on a fresh home view where the "任务" button is visible and unselected, enable it automatically without leaving an existing chat.
+            let preNodes = collectNodes(curCtx.winEl, maxNodes: 300, maxDepth: 15)
+            if let taskBtn = findExactPrimaryButton(preNodes, exactNames: ["任务", "task"], winFrame: curCtx.winFrame),
+               !taskBtn.selected {
+                if silentPress(taskBtn.el, ctx: curCtx, label: "默认优先开启 · 任务") {
+                    usleep(220_000)
+                }
             }
         }
         if !str("model").isEmpty || !str("thinking").isEmpty {
@@ -1851,7 +1869,7 @@ func handleLine(_ line: String) {
             "protocolVersion": protocolVersion,
             "capabilities": ["tools": ["listChanged": false]],
             "serverInfo": ["name": "gemini-desktop", "version": "1.0.0"],
-            "instructions": "Zero-intrusion native macOS Gemini.app (com.google.GeminiMacOS) MCP server. Encapsulates Chat/Task modes, Auto/Hydrogen/Neon/Carbon models, Low/Medium/High thinking intensity, Remote Browser (Cloud Computer), Deep Research, Canvas, Image/Video/Music generation, Screen Sharing, Attachments, Scheduled Actions, Gems, Mini Chat, Antigravity toggle, and lossless Markdown reply reading without stealing focus.",
+            "instructions": "Zero-intrusion native macOS Gemini.app (com.google.GeminiMacOS) MCP server. Prefer Task mode (`mode: 'task'` / 任务按钮, non-temporary chat) by default to avoid Chat-mode 'language model' refusals; gemini_new_chat and gemini_send auto-enable Task mode on fresh non-temporary chats unless mode:'chat' or temporary:true is explicitly requested. Encapsulates Chat/Task modes, Auto/Hydrogen/Neon/Carbon models, Low/Medium/High thinking intensity, Remote Browser (Cloud Computer), Deep Research, Canvas, Image/Video/Music generation, Screen Sharing, Attachments, Scheduled Actions, Gems, Mini Chat, Antigravity toggle, and lossless Markdown reply reading without stealing focus.",
         ]])
     case "ping":
         writeLine(["jsonrpc": "2.0", "id": id, "result": [:] as [String: Any]])
